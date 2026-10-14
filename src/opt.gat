@@ -101,6 +101,54 @@ fn opt_constant_fold(fn_obj: IRFunc) {
                             const_val[inst.dest] = res;
                         }
                     }
+                } else if is_const[s1] == 1 && is_const[s2] == 0 {
+                    let a = const_val[s1];
+                    let op_s = inst.str_val;
+                    if str_eq(op_s, "+") && a == 0 {
+                        inst.op = IR_OP_COPY;
+                        inst.src1 = s2;
+                        inst.src2 = 0;
+                        inst.str_val = "";
+                    } else if str_eq(op_s, "*") && a == 1 {
+                        inst.op = IR_OP_COPY;
+                        inst.src1 = s2;
+                        inst.src2 = 0;
+                        inst.str_val = "";
+                    } else if str_eq(op_s, "*") && a == 0 {
+                        inst.op = IR_OP_CONST_INT;
+                        inst.int_val = 0;
+                        inst.src1 = 0;
+                        inst.src2 = 0;
+                        inst.str_val = "";
+                        if inst.dest > 0 && inst.dest < fn_obj.max_local + 64 {
+                            is_const[inst.dest] = 1;
+                            const_val[inst.dest] = 0;
+                        }
+                    }
+                } else if is_const[s1] == 0 && is_const[s2] == 1 {
+                    let b = const_val[s2];
+                    let op_s = inst.str_val;
+                    if (str_eq(op_s, "+") || str_eq(op_s, "-")) && b == 0 {
+                        inst.op = IR_OP_COPY;
+                        inst.src1 = s1;
+                        inst.src2 = 0;
+                        inst.str_val = "";
+                    } else if str_eq(op_s, "*") && b == 1 {
+                        inst.op = IR_OP_COPY;
+                        inst.src1 = s1;
+                        inst.src2 = 0;
+                        inst.str_val = "";
+                    } else if str_eq(op_s, "*") && b == 0 {
+                        inst.op = IR_OP_CONST_INT;
+                        inst.int_val = 0;
+                        inst.src1 = 0;
+                        inst.src2 = 0;
+                        inst.str_val = "";
+                        if inst.dest > 0 && inst.dest < fn_obj.max_local + 64 {
+                            is_const[inst.dest] = 1;
+                            const_val[inst.dest] = 0;
+                        }
+                    }
                 }
             }
         } else if inst.op == IR_OP_UN_OP {

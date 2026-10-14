@@ -309,9 +309,9 @@ function getDocumentSymbols(uri) {
 // Autocomplete provider
 function getCompletions(uri, line, character) {
   const keywords = [
-    'fn', 'let', 'struct', 'class', 'enum', 'match', 'deinit', 'return',
+    'fn', 'async', 'await', 'let', 'struct', 'class', 'enum', 'match', 'deinit', 'return',
     'if', 'else', 'while', 'for', 'in', 'new', 'raw', 'weak', 'import',
-    'true', 'false', 'nil', 'i8', 'i64', 'bool', 'string', 'void', 'array'
+    'true', 'false', 'nil', 'i8', 'i32', 'i64', 'bool', 'string', 'void', 'array'
   ];
 
   const builtins = [
@@ -321,7 +321,8 @@ function getCompletions(uri, line, character) {
     'thread_spawn', 'thread_join', 'mutex_new', 'mutex_lock', 'mutex_unlock',
     'option_some', 'option_none', 'option_unwrap', 'option_map',
     'result_ok', 'result_err', 'result_unwrap', 'result_map',
-    'weak_from', 'weak_upgrade', 'weak_is_alive'
+    'weak_from', 'weak_upgrade', 'weak_is_alive',
+    'simd_add_i32', 'simd_mul_i32', 'simd_add_i64'
   ];
 
   const items = [];

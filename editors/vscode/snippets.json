@@ -60,5 +60,15 @@
       "}"
     ],
     "description": "Pattern match statement"
+  },
+  "Async Function": {
+    "prefix": "async",
+    "body": [
+      "async fn ${1:name}(${2:params}) -> ${3:i64} {",
+      "\t${0:// body}",
+      "\treturn ${4:0};",
+      "}"
+    ],
+    "description": "Asynchronous function definition"
   }
 }

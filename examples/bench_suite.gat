@@ -1,0 +1,61 @@
+import "std/simd.gat";
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn bench_simd(iterations: i64) -> i64 {
+    let a: raw i64 = alloc_mem(16);
+    let b: raw i64 = alloc_mem(16);
+    let out: raw i64 = alloc_mem(16);
+    a[0] = 1; a[1] = 2;
+    b[0] = 3; b[1] = 4;
+
+    let i: i64 = 0;
+    while i < iterations {
+        simd_add_i64(a, b, out);
+        i = i + 1;
+    }
+    let res = out[0] + out[1];
+    free_mem(a);
+    free_mem(b);
+    free_mem(out);
+    return res;
+}
+
+fn bench_scalar(iterations: i64) -> i64 {
+    let a0: i64 = 1; let a1: i64 = 2;
+    let b0: i64 = 3; let b1: i64 = 4;
+    let out0: i64 = 0; let out1: i64 = 0;
+
+    let i: i64 = 0;
+    while i < iterations {
+        out0 = a0 + b0;
+        out1 = a1 + b1;
+        i = i + 1;
+    }
+    return out0 + out1;
+}
+
+fn main() -> i64 {
+    print("=== Gat Computational & SIMD Benchmark Suite ===\n");
+
+    // 1. Recursive Fibonacci (CPU recursion & stack frame)
+    print("Running Fibonacci(32)...\n");
+    let f = fib(32);
+    print("Fib(32) = ", f, "\n");
+
+    // 2. SIMD Throughput (10,000,000 vector ops)
+    print("Running 10M SIMD i64x2 additions...\n");
+    let s_res = bench_simd(10000000);
+    print("SIMD sum = ", s_res, "\n");
+
+    // 3. Scalar Throughput (10,000,000 scalar ops)
+    print("Running 10M Scalar additions...\n");
+    let sc_res = bench_scalar(10000000);
+    print("Scalar sum = ", sc_res, "\n");
+
+    print("[PASS] Benchmark suite completed successfully!\n");
+    return 0;
+}

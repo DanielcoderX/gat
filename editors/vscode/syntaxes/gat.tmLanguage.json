@@ -72,11 +72,11 @@
       "patterns": [
         {
           "name": "keyword.control.gat",
-          "match": "\\b(if|else|while|for|in|return|match|import)\\b"
+          "match": "\\b(if|else|while|for|in|return|match|import|await)\\b"
         },
         {
           "name": "storage.type.gat",
-          "match": "\\b(struct|class|enum|fn|let|deinit)\\b"
+          "match": "\\b(struct|class|enum|fn|async|let|deinit)\\b"
         },
         {
           "name": "storage.modifier.gat",
@@ -88,7 +88,7 @@
       "patterns": [
         {
           "name": "support.type.primitive.gat",
-          "match": "\\b(i8|i64|bool|string|void|array)\\b"
+          "match": "\\b(i8|i32|i64|bool|string|void|array)\\b"
         },
         {
           "name": "entity.name.type.gat",
@@ -100,7 +100,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.gat",
-          "match": "\\b(print|alloc_mem|free_mem|read_file|write_file|str_len|str_eq|str_char|str_sub|str_concat|str_from_int|get_cmd_arg|delete_file|sleep|get_temp_dir|exec_cmd|exit_process|get_pid|file_size|thread_spawn|thread_join|mutex_new|mutex_lock|mutex_unlock|option_some|option_none|option_unwrap|option_map|result_ok|result_err|result_unwrap|result_map|weak_from|weak_upgrade|weak_is_alive)\\b"
+          "match": "\\b(print|alloc_mem|free_mem|read_file|write_file|str_len|str_eq|str_char|str_sub|str_concat|str_from_int|get_cmd_arg|delete_file|sleep|get_temp_dir|exec_cmd|exit_process|get_pid|file_size|thread_spawn|thread_join|mutex_new|mutex_lock|mutex_unlock|option_some|option_none|option_unwrap|option_map|result_ok|result_err|result_unwrap|result_map|weak_from|weak_upgrade|weak_is_alive|simd_add_i32|simd_mul_i32|simd_add_i64)\\b"
         },
         {
           "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()",
