@@ -154,6 +154,8 @@ fn run_build() -> i64 {
         } else if str_starts_with_prefix(opt, "--target=") {
             let tname = str_sub(opt, 9, str_len(opt) - 9);
             target_backend = target_from_name(tname);
+        } else if str_eq(opt, "-g") || str_eq(opt, "--debug") {
+            // debug mode flag
         }
         arg_idx = arg_idx + 1;
         opt = get_cmd_arg(arg_idx);

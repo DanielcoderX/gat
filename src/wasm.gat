@@ -33,6 +33,11 @@ fn wasm_write_i64_leb(bb: ByteBuffer, val: i64) {
     }
 }
 
+fn wasm_local_idx(val_id: i64) -> i64 {
+    if val_id <= 0 { return 0; }
+    return val_id - 1;
+}
+
 fn wasm_write_section(out: ByteBuffer, sec_id: i64, content: ByteBuffer) {
     bb_write_u8(out, sec_id);
     wasm_write_u32_leb(out, content.size);
@@ -157,11 +162,12 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
     while fn_cur != nil {
         let fn_body = bb_new(512);
 
-        // Locals vector: allocate locals for registers
-        let total_locals = fn_cur.max_local + 8;
-        if total_locals > 0 {
+        // Locals vector: allocate locals for registers beyond parameters
+        let extra_locals = fn_cur.max_local - fn_cur.param_count;
+        if extra_locals < 0 { extra_locals = 0; }
+        if extra_locals > 0 {
             wasm_write_u32_leb(fn_body, 1); // 1 local entry
-            wasm_write_u32_leb(fn_body, total_locals); // count
+            wasm_write_u32_leb(fn_body, extra_locals); // count
             bb_write_u8(fn_body, 0x7E); // i64 type
         } else {
             wasm_write_u32_leb(fn_body, 0);
@@ -174,17 +180,17 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
                 bb_write_u8(fn_body, 0x42); // i64.const
                 wasm_write_i64_leb(fn_body, inst.int_val);
                 bb_write_u8(fn_body, 0x21); // local.set
-                wasm_write_u32_leb(fn_body, inst.dest);
+                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
             } else if inst.op == 7 { // IR_OP_COPY
                 bb_write_u8(fn_body, 0x20); // local.get
-                wasm_write_u32_leb(fn_body, inst.src1);
+                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
                 bb_write_u8(fn_body, 0x21); // local.set
-                wasm_write_u32_leb(fn_body, inst.dest);
+                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
             } else if inst.op == 11 { // IR_OP_BIN_OP
                 bb_write_u8(fn_body, 0x20); // local.get src1
-                wasm_write_u32_leb(fn_body, inst.src1);
+                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
                 bb_write_u8(fn_body, 0x20); // local.get src2
-                wasm_write_u32_leb(fn_body, inst.src2);
+                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src2));
 
                 if inst.int_val == 30 {      // TOK_PLUS
                     bb_write_u8(fn_body, 0x7C); // i64.add
@@ -209,11 +215,11 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
                 }
 
                 bb_write_u8(fn_body, 0x21); // local.set dest
-                wasm_write_u32_leb(fn_body, inst.dest);
+                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
             } else if inst.op == 17 { // IR_OP_RETURN
                 if inst.src1 > 0 {
                     bb_write_u8(fn_body, 0x20); // local.get
-                    wasm_write_u32_leb(fn_body, inst.src1);
+                    wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
                 } else {
                     bb_write_u8(fn_body, 0x42); // i64.const 0
                     wasm_write_i64_leb(fn_body, 0);
