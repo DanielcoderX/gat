@@ -1962,8 +1962,52 @@ fn cg_emit_net_linux(cg: CodeGen) {
 fn cg_emit_runtime(cg: CodeGen) {
     if cg_is_linux(cg) {
         cg_emit_runtime_linux(cg);
+
+        // Linux x86_64 SIMD: rdi = a, rsi = b, rdx = out
+        cg_define_sym(cg, "__gat_simd_i32x4_add");
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x07);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x0E);
+        bb_write_u8(cg.code, 0x66); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0xFE); bb_write_u8(cg.code, 0xC1);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x7F); bb_write_u8(cg.code, 0x02);
+        bb_write_u8(cg.code, 0xC3);
+
+        cg_define_sym(cg, "__gat_simd_i32x4_mul");
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x07);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x0E);
+        bb_write_u8(cg.code, 0x66); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x38); bb_write_u8(cg.code, 0x40); bb_write_u8(cg.code, 0xC1);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x7F); bb_write_u8(cg.code, 0x02);
+        bb_write_u8(cg.code, 0xC3);
+
+        cg_define_sym(cg, "__gat_simd_i64x2_add");
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x07);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x0E);
+        bb_write_u8(cg.code, 0x66); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0xD4); bb_write_u8(cg.code, 0xC1);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x7F); bb_write_u8(cg.code, 0x02);
+        bb_write_u8(cg.code, 0xC3);
     } else {
         cg_emit_runtime_windows(cg);
+
+        // Windows x86_64 SIMD: rcx = a, rdx = b, r8 = out
+        cg_define_sym(cg, "__gat_simd_i32x4_add");
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x01);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x0A);
+        bb_write_u8(cg.code, 0x66); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0xFE); bb_write_u8(cg.code, 0xC1);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x7F); bb_write_u8(cg.code, 0x00);
+        bb_write_u8(cg.code, 0xC3);
+
+        cg_define_sym(cg, "__gat_simd_i32x4_mul");
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x01);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x0A);
+        bb_write_u8(cg.code, 0x66); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x38); bb_write_u8(cg.code, 0x40); bb_write_u8(cg.code, 0xC1);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x7F); bb_write_u8(cg.code, 0x00);
+        bb_write_u8(cg.code, 0xC3);
+
+        cg_define_sym(cg, "__gat_simd_i64x2_add");
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x01);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x6F); bb_write_u8(cg.code, 0x0A);
+        bb_write_u8(cg.code, 0x66); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0xD4); bb_write_u8(cg.code, 0xC1);
+        bb_write_u8(cg.code, 0xF3); bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x7F); bb_write_u8(cg.code, 0x00);
+        bb_write_u8(cg.code, 0xC3);
     }
 }
 
@@ -2396,6 +2440,9 @@ fn cg_emit_function(cg: CodeGen, fn_obj: IRFunc) {
             else if str_eq(callee, "net_send") { callee = "__gat_net_send"; }
             else if str_eq(callee, "net_recv") { callee = "__gat_net_recv"; }
             else if str_eq(callee, "net_close") { callee = "__gat_net_close"; }
+            else if str_eq(callee, "simd_i32x4_add") { callee = "__gat_simd_i32x4_add"; }
+            else if str_eq(callee, "simd_i32x4_mul") { callee = "__gat_simd_i32x4_mul"; }
+            else if str_eq(callee, "simd_i64x2_add") { callee = "__gat_simd_i64x2_add"; }
             cg_call_sym(cg, callee);
             if inst.dest != 0 {
                 cg_mov_local_reg(cg, inst.dest, 0, ra_res);

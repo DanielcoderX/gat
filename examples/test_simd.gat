@@ -1,0 +1,27 @@
+import "std/simd.gat";
+
+fn main() -> i64 {
+    let a: raw i64 = alloc_mem(16);
+    let b: raw i64 = alloc_mem(16);
+    let out: raw i64 = alloc_mem(16);
+
+    a[0] = 100;
+    a[1] = 200;
+
+    b[0] = 350;
+    b[1] = 650;
+
+    simd_add_i64(a, b, out);
+
+    print("SIMD i64x2 add result:\n");
+    print("out[0] = ", out[0], "\n");
+    print("out[1] = ", out[1], "\n");
+
+    if out[0] == 450 && out[1] == 850 {
+        print("[PASS] SIMD NEON/SSE intrinsics test passed!\n");
+        return 0;
+    }
+
+    print("[FAIL] SIMD test FAILED!\n");
+    return 1;
+}

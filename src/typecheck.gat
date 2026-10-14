@@ -213,7 +213,11 @@ fn tc_is_builtin(name: string) -> bool {
        str_eq(name, "__gat_net_socket") || str_eq(name, "__gat_net_connect") ||
        str_eq(name, "__gat_net_bind") || str_eq(name, "__gat_net_listen") ||
        str_eq(name, "__gat_net_accept") || str_eq(name, "__gat_net_send") ||
-       str_eq(name, "__gat_net_recv") || str_eq(name, "__gat_net_close") {
+       str_eq(name, "__gat_net_recv") || str_eq(name, "__gat_net_close") ||
+       str_eq(name, "simd_i32x4_add") || str_eq(name, "simd_i32x4_mul") ||
+       str_eq(name, "simd_i64x2_add") ||
+       str_eq(name, "__gat_simd_i32x4_add") || str_eq(name, "__gat_simd_i32x4_mul") ||
+       str_eq(name, "__gat_simd_i64x2_add") {
         return true;
     }
     return false;

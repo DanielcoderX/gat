@@ -91,6 +91,7 @@ To earn this promise honestly, this document outlines the exact boundaries of wh
 - **`std/map.gat`**: Key-value hash map associative container.
 - **`std/weak.gat`**: Weak reference lifecycle management (`weak_from`, `weak_upgrade`, count inspection).
 - **`std/net.gat`**: Low-level TCP socket primitives (`socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `close`) and `TcpStream`/`TcpListener` abstractions.
+- **`std/simd.gat`**: 128-bit vector arithmetic intrinsics (`simd_add_i32`, `simd_mul_i32`, `simd_add_i64`) for ARM64 NEON and x86_64 SSE.
 - **`std/json.gat`**: Streaming JSON tokenizer, AST parser, and serializer.
 - **`std/http.gat`**: HTTP/1.1 client request parser, router, sequential server (`http_server_handle_one`), and response serializers.
 

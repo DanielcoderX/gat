@@ -1,0 +1,15 @@
+// ============================================================================
+// std/simd.gat - SIMD 128-bit Vector Intrinsics
+// ============================================================================
+
+fn simd_add_i32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_i32x4_add(a, b, out);
+}
+
+fn simd_mul_i32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_i32x4_mul(a, b, out);
+}
+
+fn simd_add_i64(a: raw i8, b: raw i8, out: raw i8) {
+    simd_i64x2_add(a, b, out);
+}

@@ -125,6 +125,7 @@ fn print_usage() {
     print("  fmt <file.gat>                   Format Gat source file\n");
     print("  explain [code|list]              Explain diagnostic error codes and fixes\n");
     print("  lsp                              Start Language Server Protocol (LSP 3.17) server\n");
+    print("  repl                             Start interactive Gat REPL\n");
     print("  version                          Show version information\n");
     print("  help                             Display this help message\n");
 }
@@ -420,8 +421,14 @@ fn main() -> i64 {
 
     if str_eq(cmd, "lsp") || str_eq(cmd, "--lsp") {
         let server_path = "editors/vscode/server.js";
-        let cmd = str_concat("node ", server_path);
-        return proc_exec(cmd);
+        let lsp_cmd = str_concat("PATH=$PATH:~/.nvm/versions/node/$(ls ~/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/opt/homebrew/bin node ", server_path);
+        return proc_exec(lsp_cmd);
+    }
+
+    if str_eq(cmd, "repl") || str_eq(cmd, "--repl") {
+        let repl_path = "cli/repl.js";
+        let repl_cmd = str_concat("PATH=$PATH:~/.nvm/versions/node/$(ls ~/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/opt/homebrew/bin node ", repl_path);
+        return proc_exec(repl_cmd);
     }
 
     print("[Error] Unknown command '", cmd, "'. Run 'gat help' for usage.\n");

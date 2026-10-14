@@ -18,11 +18,13 @@
 | Feature | Why It Matters |
 |---|---|
 | **Zero-Dependency Direct Syscalls** | On Linux, `gat` emits direct `syscall` (x86-64) or `svc #0` (ARM64) instructions (`sys_read`, `sys_write`, `sys_mmap`, `sys_clone` on x86-64, `sys_nanosleep`). **Zero libc, musl, or dynamic linker dependencies.** On macOS, emits native Mach-O 64-bit ARM64 objects with direct Darwin syscalls (`svc #0x80`). On Windows, it links directly to `kernel32.dll` with no C runtime (`MSVCRT`) requirement. |
-| **Dual Memory Model** | Choose between stack-allocated value types (`struct`, zero heap/refcount overhead) and heap-allocated reference types (`class`, managed via deterministic non-atomic ARC). |
+| **Dual Memory Model & Monomorphization** | Choose between stack-allocated value types (`struct`, zero heap/refcount overhead) and heap-allocated reference types (`class`, managed via deterministic non-atomic ARC). Generics are fully **monomorphized** into unboxed structs with zero pointer indirection. |
 | **Deterministic RAII Destructors** | `deinit` blocks execute the exact instant an object's reference count hits zero. No stop-the-world garbage collection pauses. |
 | **Cycle Breaking via `weak T`** | Native non-owning `weak T` references prevent reference cycles from leaking memory. |
+| **Async / Await Coroutines** | First-class `async fn` and `await` keywords desugar into state-machine coroutines integrated with `std/event.gat` non-blocking event loop. |
+| **SIMD Vector Intrinsics** | 128-bit SIMD intrinsics via `std/simd.gat` (`simd_add_i32`, `simd_mul_i32`, `simd_add_i64`) emitting ARM64 NEON and x86_64 SSE instructions directly. |
+| **Interactive REPL & LSP** | Includes an interactive REPL (`gat repl`), full CLI driver (`gat run`, `gat build`, `gat check`), package manager (`gat.mod`), and Language Server Protocol (LSP 3.17) implementation. |
 | **100% Bitwise Self-Hosting** | `src/compiler.gat` compiles itself across stages (`stage2 == stage3`) with **100% exact bitwise identity** across Windows, Linux, and macOS. |
-| **Built-in Toolchain & LSP** | Includes a full CLI driver (`gat run`, `gat build`, `gat check`), a package manager (`gat.mod` / `gat.lock`), and a complete Language Server Protocol (LSP 3.17) implementation for VS Code. |
 
 ---
 
@@ -54,6 +56,15 @@ Download the latest release for your platform from [GitHub Releases](https://git
 
 # macOS Apple Silicon (Mach-O Native Binary)
 ./bin/gat build examples/showcase/01_hello_world.gat -o hello_macos --target=macos-arm64
+```
+
+### 4. Interactive REPL
+```bash
+./bin/gat repl
+# gat> let x = 42 * 2;
+# gat> print("x = ", x, "\n");
+# x = 84
+# gat> :exit
 ```
 
 ---
