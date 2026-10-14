@@ -217,9 +217,11 @@ fn tc_is_builtin(name: string) -> bool {
        str_eq(name, "simd_i32x4_add") || str_eq(name, "simd_i32x4_mul") ||
        str_eq(name, "simd_i64x2_add") ||
        str_eq(name, "simd_i32x4_and") || str_eq(name, "simd_i32x4_or") || str_eq(name, "simd_i32x4_xor") ||
+       str_eq(name, "simd_f32x4_add") || str_eq(name, "simd_f64x2_add") ||
        str_eq(name, "__gat_simd_i32x4_add") || str_eq(name, "__gat_simd_i32x4_mul") ||
        str_eq(name, "__gat_simd_i64x2_add") ||
-       str_eq(name, "__gat_simd_i32x4_and") || str_eq(name, "__gat_simd_i32x4_or") || str_eq(name, "__gat_simd_i32x4_xor") {
+       str_eq(name, "__gat_simd_i32x4_and") || str_eq(name, "__gat_simd_i32x4_or") || str_eq(name, "__gat_simd_i32x4_xor") ||
+       str_eq(name, "__gat_simd_f32x4_add") || str_eq(name, "__gat_simd_f64x2_add") {
         return true;
     }
     return false;

@@ -1365,3 +1365,58 @@ fn json_write_file_pretty(path: string, v: JsonValue, indent_size: i64) -> Resul
     return Result.Ok(true);
 }
 
+// ----------------------------------------------------------------------------
+// Zero-Copy Streaming Field Extraction
+// ----------------------------------------------------------------------------
+
+fn json_extract_string(json_str: string, key: string) -> string {
+    let key_pat = str_concat("\"", str_concat(key, "\""));
+    let pos = str_find(json_str, key_pat);
+    if pos < 0 { return ""; }
+    let colon_pos = pos + str_len(key_pat);
+    let len = str_len(json_str);
+    while colon_pos < len && str_char(json_str, colon_pos) != 58 {
+        colon_pos = colon_pos + 1;
+    }
+    colon_pos = colon_pos + 1;
+    while colon_pos < len && (str_char(json_str, colon_pos) == 32 || str_char(json_str, colon_pos) == 9) {
+        colon_pos = colon_pos + 1;
+    }
+    if colon_pos >= len || str_char(json_str, colon_pos) != 34 {
+        return "";
+    }
+    let start = colon_pos + 1;
+    let end = start;
+    while end < len && str_char(json_str, end) != 34 {
+        end = end + 1;
+    }
+    return str_sub(json_str, start, end - start);
+}
+
+fn json_extract_int(json_str: string, key: string) -> i64 {
+    let key_pat = str_concat("\"", str_concat(key, "\""));
+    let pos = str_find(json_str, key_pat);
+    if pos < 0 { return 0; }
+    let colon_pos = pos + str_len(key_pat);
+    let len = str_len(json_str);
+    while colon_pos < len && str_char(json_str, colon_pos) != 58 {
+        colon_pos = colon_pos + 1;
+    }
+    colon_pos = colon_pos + 1;
+    while colon_pos < len && (str_char(json_str, colon_pos) == 32 || str_char(json_str, colon_pos) == 9) {
+        colon_pos = colon_pos + 1;
+    }
+    let start = colon_pos;
+    let end = start;
+    while end < len && (str_char(json_str, end) >= 48 && str_char(json_str, end) <= 57 || str_char(json_str, end) == 45) {
+        end = end + 1;
+    }
+    if end <= start { return 0; }
+    let sub = str_sub(json_str, start, end - start);
+    let res = str_parse_int(sub);
+    if result_is_ok(res) {
+        return result_unwrap(res);
+    }
+    return 0;
+}
+

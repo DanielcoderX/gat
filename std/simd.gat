@@ -25,3 +25,11 @@ fn simd_or_i32(a: raw i8, b: raw i8, out: raw i8) {
 fn simd_xor_i32(a: raw i8, b: raw i8, out: raw i8) {
     simd_i32x4_xor(a, b, out);
 }
+
+fn simd_add_f32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f32x4_add(a, b, out);
+}
+
+fn simd_add_f64(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f64x2_add(a, b, out);
+}
