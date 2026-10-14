@@ -13,3 +13,15 @@ fn simd_mul_i32(a: raw i8, b: raw i8, out: raw i8) {
 fn simd_add_i64(a: raw i8, b: raw i8, out: raw i8) {
     simd_i64x2_add(a, b, out);
 }
+
+fn simd_and_i32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_i32x4_and(a, b, out);
+}
+
+fn simd_or_i32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_i32x4_or(a, b, out);
+}
+
+fn simd_xor_i32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_i32x4_xor(a, b, out);
+}

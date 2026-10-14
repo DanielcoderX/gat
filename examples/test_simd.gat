@@ -17,11 +17,38 @@ fn main() -> i64 {
     print("out[0] = ", out[0], "\n");
     print("out[1] = ", out[1], "\n");
 
-    if out[0] == 450 && out[1] == 850 {
-        print("[PASS] SIMD NEON/SSE intrinsics test passed!\n");
-        return 0;
+    if out[0] != 450 || out[1] != 850 {
+        print("[FAIL] SIMD add test FAILED!\n");
+        return 1;
     }
 
-    print("[FAIL] SIMD test FAILED!\n");
-    return 1;
+    // Test SIMD bitwise ops
+    a[0] = 15;
+    a[1] = 240;
+    b[0] = 7;
+    b[1] = 15;
+
+    // AND: 15 & 7 = 7, 240 & 15 = 0
+    simd_and_i32(a, b, out);
+    if out[0] != 7 || out[1] != 0 {
+        print("[FAIL] SIMD and test FAILED!\n");
+        return 1;
+    }
+
+    // OR: 15 | 7 = 15, 240 | 15 = 255
+    simd_or_i32(a, b, out);
+    if out[0] != 15 || out[1] != 255 {
+        print("[FAIL] SIMD or test FAILED!\n");
+        return 1;
+    }
+
+    // XOR: 15 ^ 7 = 8, 240 ^ 15 = 255
+    simd_xor_i32(a, b, out);
+    if out[0] != 8 || out[1] != 255 {
+        print("[FAIL] SIMD xor test FAILED!\n");
+        return 1;
+    }
+
+    print("[PASS] SIMD NEON/SSE intrinsics (add, and, or, xor) passed!\n");
+    return 0;
 }

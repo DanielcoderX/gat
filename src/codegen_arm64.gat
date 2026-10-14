@@ -1329,6 +1329,30 @@ fn cg_arm64_emit_thread_runtime(cg: CodeGen) {
     bb_write_u32(cg.code, 1323402240); // 0x4ee18400: add v0.2d, v0.2d, v1.2d
     bb_write_u32(cg.code, 1031798848); // 0x3d800040: str q0, [x2]
     a64_ret(cg.code, A64_LR);
+
+    // 10. __gat_simd_i32x4_and(x0: a, x1: b, x2: out)
+    cg_define_sym(cg, "__gat_simd_i32x4_and");
+    bb_write_u32(cg.code, 1035993088); // 0x3dc00000: ldr q0, [x0]
+    bb_write_u32(cg.code, 1035993121); // 0x3dc00021: ldr q1, [x1]
+    bb_write_u32(cg.code, 1310792704); // 0x4e211c00: and v0.16b, v0.16b, v1.16b
+    bb_write_u32(cg.code, 1031798848); // 0x3d800040: str q0, [x2]
+    a64_ret(cg.code, A64_LR);
+
+    // 11. __gat_simd_i32x4_or(x0: a, x1: b, x2: out)
+    cg_define_sym(cg, "__gat_simd_i32x4_or");
+    bb_write_u32(cg.code, 1035993088); // 0x3dc00000: ldr q0, [x0]
+    bb_write_u32(cg.code, 1035993121); // 0x3dc00021: ldr q1, [x1]
+    bb_write_u32(cg.code, 1319181312); // 0x4ea11c00: orr v0.16b, v0.16b, v1.16b
+    bb_write_u32(cg.code, 1031798848); // 0x3d800040: str q0, [x2]
+    a64_ret(cg.code, A64_LR);
+
+    // 12. __gat_simd_i32x4_xor(x0: a, x1: b, x2: out)
+    cg_define_sym(cg, "__gat_simd_i32x4_xor");
+    bb_write_u32(cg.code, 1035993088); // 0x3dc00000: ldr q0, [x0]
+    bb_write_u32(cg.code, 1035993121); // 0x3dc00021: ldr q1, [x1]
+    bb_write_u32(cg.code, 1847663616); // 0x6e211c00: eor v0.16b, v0.16b, v1.16b
+    bb_write_u32(cg.code, 1031798848); // 0x3d800040: str q0, [x2]
+    a64_ret(cg.code, A64_LR);
 }
 
 // ----------------------------------------------------------------------------
@@ -1542,6 +1566,9 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
             else if str_eq(callee, "simd_i32x4_add") { callee = "__gat_simd_i32x4_add"; }
             else if str_eq(callee, "simd_i32x4_mul") { callee = "__gat_simd_i32x4_mul"; }
             else if str_eq(callee, "simd_i64x2_add") { callee = "__gat_simd_i64x2_add"; }
+            else if str_eq(callee, "simd_i32x4_and") { callee = "__gat_simd_i32x4_and"; }
+            else if str_eq(callee, "simd_i32x4_or") { callee = "__gat_simd_i32x4_or"; }
+            else if str_eq(callee, "simd_i32x4_xor") { callee = "__gat_simd_i32x4_xor"; }
 
             cg_arm64_call_sym(cg, callee);
             if inst.dest != 0 {

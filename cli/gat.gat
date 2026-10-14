@@ -123,6 +123,7 @@ fn print_usage() {
     print("  lint <file.gat>                  Source linter & static analysis\n");
     print("  test                             Run all automated test suites\n");
     print("  fmt <file.gat>                   Format Gat source file\n");
+    print("  doc <file.gat>                   Generate API documentation\n");
     print("  explain [code|list]              Explain diagnostic error codes and fixes\n");
     print("  lsp                              Start Language Server Protocol (LSP 3.17) server\n");
     print("  repl                             Start interactive Gat REPL\n");
@@ -240,12 +241,39 @@ fn run_fmt() -> i64 {
         return 1;
     }
 
-    let sb = sb_new(str_len(src) + 64);
+    let sb = sb_new(str_len(src) + 512);
     let len = str_len(src);
     let i = 0;
+    let indent_level = 0;
+    let line_start = 0;
+
     while i < len {
         let ch = str_char(src, i);
-        sb_append_char(sb, ch);
+        if ch == 10 {
+            let line = str_sub(src, line_start, i - line_start);
+            let trimmed = str_trim(line);
+            if str_len(trimmed) > 0 {
+                if str_starts_with(trimmed, "}") {
+                    indent_level = indent_level - 1;
+                    if indent_level < 0 { indent_level = 0; }
+                }
+
+                let sp: i64 = 0;
+                while sp < indent_level {
+                    sb_append(sb, "    ");
+                    sp = sp + 1;
+                }
+                sb_append(sb, trimmed);
+                sb_append(sb, "\n");
+
+                if str_ends_with(trimmed, "{") {
+                    indent_level = indent_level + 1;
+                }
+            } else {
+                sb_append(sb, "\n");
+            }
+            line_start = i + 1;
+        }
         i = i + 1;
     }
 
@@ -253,6 +281,110 @@ fn run_fmt() -> i64 {
     fs_write_all(src_path, formatted);
     print("[gat fmt] Formatted ", src_path, "\n");
     return 0;
+}
+
+fn run_doc() -> i64 {
+    let src_path = get_cmd_arg(2);
+    if str_len(src_path) == 0 {
+        print("[Error] Missing file path for 'gat doc'.\n");
+        print("Usage: gat doc <file.gat>\n");
+        return 1;
+    }
+
+    let src = read_file(src_path);
+    if str_len(src) == 0 {
+        print("[Error] Could not read file: ", src_path, "\n");
+        return 1;
+    }
+
+    print("# API Documentation: ", src_path, "\n\n");
+    let len = str_len(src);
+    let i = 0;
+    let line_start = 0;
+    let prev_comment = "";
+
+    while i < len {
+        let ch = str_char(src, i);
+        if ch == 10 {
+            let line = str_sub(src, line_start, i - line_start);
+            let trimmed = str_trim(line);
+            if str_starts_with(trimmed, "//") {
+                let comment_text = str_sub(trimmed, 2, str_len(trimmed) - 2);
+                prev_comment = str_trim(comment_text);
+            } else if str_starts_with(trimmed, "fn ") || str_starts_with(trimmed, "async fn ") {
+                print("### `", trimmed, "`\n\n");
+                if str_len(prev_comment) > 0 {
+                    print(prev_comment, "\n\n");
+                }
+                prev_comment = "";
+            } else if str_starts_with(trimmed, "struct ") || str_starts_with(trimmed, "class ") || str_starts_with(trimmed, "enum ") {
+                print("### `", trimmed, "`\n\n");
+                if str_len(prev_comment) > 0 {
+                    print(prev_comment, "\n\n");
+                }
+                prev_comment = "";
+            } else {
+                if str_len(trimmed) > 0 {
+                    prev_comment = "";
+                }
+            }
+            line_start = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn run_test_one(test_file: string) -> bool {
+    print("Testing ", test_file, " ... ");
+    let temp_bin = "/tmp/gat_test_bin";
+    let target_backend = target_get_windows();
+    let temp_dir = fs_temp_dir();
+    if str_starts_with_prefix(temp_dir, "/") {
+        target_backend = target_get_macos_arm64();
+    }
+    let ok = compile_to_binary_target(test_file, temp_bin, target_backend);
+    if !ok {
+        print("[FAIL - Compilation]\n");
+        return false;
+    }
+    proc_exec(str_concat("chmod +x ", temp_bin));
+    let code = proc_exec(temp_bin);
+    if code == 0 {
+        print("[PASS]\n");
+        return true;
+    } else {
+        print("[FAIL - Exit code ", str_from_int(code), "]\n");
+        return false;
+    }
+}
+
+fn run_test() -> i64 {
+    let custom_path = get_cmd_arg(2);
+    if str_len(custom_path) > 0 {
+        let pass = run_test_one(custom_path);
+        if pass { return 0; } else { return 1; }
+    }
+
+    print("=== Gat Native Test Runner ===\n\n");
+    let passed: i64 = 0;
+    let total: i64 = 6;
+
+    if run_test_one("examples/test_features.gat") { passed = passed + 1; }
+    if run_test_one("examples/test_enum_match.gat") { passed = passed + 1; }
+    if run_test_one("examples/test_monomorph.gat") { passed = passed + 1; }
+    if run_test_one("examples/test_async_await.gat") { passed = passed + 1; }
+    if run_test_one("examples/test_simd.gat") { passed = passed + 1; }
+    if run_test_one("examples/test_wasm.gat") { passed = passed + 1; }
+
+    print("\nTest Results: ", passed, "/", total, " passed.\n");
+    if passed == total {
+        print("ALL TESTS PASSED!\n");
+        return 0;
+    } else {
+        print("SOME TESTS FAILED!\n");
+        return 1;
+    }
 }
 
 fn run_check() -> i64 {
@@ -410,6 +542,14 @@ fn main() -> i64 {
 
     if str_eq(cmd, "fmt") {
         return run_fmt();
+    }
+
+    if str_eq(cmd, "test") {
+        return run_test();
+    }
+
+    if str_eq(cmd, "doc") {
+        return run_doc();
     }
 
     if str_eq(cmd, "explain") || str_eq(cmd, "--explain") {
