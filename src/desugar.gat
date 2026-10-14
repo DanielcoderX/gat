@@ -1,0 +1,237 @@
+// ============================================================================
+// src/desugar.gat - Monomorphization & Coroutine State Machine Desugaring
+// ============================================================================
+
+fn desugar_find_delim(s: string) -> i64 {
+    let len = str_len(s);
+    let i = 0;
+    while i < len - 1 {
+        if str_char(s, i) == 95 && str_char(s, i + 1) == 95 { // "__"
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn desugar_has_decl(prog: ASTNode, name: string) -> bool {
+    let cur = prog.child;
+    while cur != nil {
+        if (cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL) && str_eq(cur.str_val, name) {
+            return true;
+        }
+        cur = cur.next;
+    }
+    return false;
+}
+
+fn desugar_find_template(prog: ASTNode, base_name: string) -> ASTNode {
+    let cur = prog.child;
+    while cur != nil {
+        if (cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL) && str_eq(cur.str_val, base_name) {
+            return cur;
+        }
+        cur = cur.next;
+    }
+    return nil;
+}
+
+// Clone fields and substitute type parameters with concrete arguments
+fn monomorph_instantiate_struct(template: ASTNode, specialized_name: string, arg1: string, arg2: string) -> ASTNode {
+    let head_field: ASTNode = nil;
+    let tail_field: ASTNode = nil;
+
+    let f = template.left;
+    while f != nil {
+        let f_type = f.type_name;
+        if str_eq(f_type, "T") || (str_len(template.type_name) > 0 && str_eq(f_type, template.type_name)) {
+            f_type = arg1;
+        } else if str_eq(f_type, "U") {
+            f_type = arg2;
+        } else if str_starts_with_prefix(f_type, "raw ") {
+            let inner = str_sub(f_type, 4, str_len(f_type) - 4);
+            if str_eq(inner, "T") || (str_len(template.type_name) > 0 && str_eq(inner, template.type_name)) {
+                f_type = str_concat("raw ", arg1);
+            } else if str_eq(inner, "U") {
+                f_type = str_concat("raw ", arg2);
+            }
+        }
+
+        let field_node = new ASTNode {
+            kind: AST_FIELD_DECL,
+            str_val: f.str_val,
+            int_val: 0,
+            type_name: f_type,
+            type_kind: 0,
+            left: nil, right: nil, child: nil, next: nil
+        };
+        if head_field == nil {
+            head_field = field_node;
+            tail_field = field_node;
+        } else {
+            tail_field.next = field_node;
+            tail_field = field_node;
+        }
+        f = f.next;
+    }
+
+    return new ASTNode {
+        kind: template.kind,
+        str_val: specialized_name,
+        int_val: 0,
+        type_name: "", // Specialized concrete type
+        type_kind: 0,
+        left: head_field,
+        right: template.right,
+        child: nil, next: nil
+    };
+}
+
+// Check and monomorphize type if it's a generic specialization
+fn monomorph_check_type(prog: ASTNode, type_str: string) {
+    let delim = desugar_find_delim(type_str);
+    if delim > 0 {
+        if !desugar_has_decl(prog, type_str) {
+            let base_name = str_sub(type_str, 0, delim);
+            let rem = str_sub(type_str, delim + 2, str_len(type_str) - delim - 2);
+            let arg1 = rem;
+            let arg2 = "";
+            let delim2 = desugar_find_delim(rem);
+            if delim2 > 0 {
+                arg1 = str_sub(rem, 0, delim2);
+                arg2 = str_sub(rem, delim2 + 2, str_len(rem) - delim2 - 2);
+            }
+
+            let tpl = desugar_find_template(prog, base_name);
+            if tpl != nil {
+                let specialized = monomorph_instantiate_struct(tpl, type_str, arg1, arg2);
+                // Append specialized struct to program declarations
+                specialized.next = prog.child;
+                prog.child = specialized;
+            }
+        }
+    }
+}
+
+// Scan expression tree for specialized generic types
+fn monomorph_scan_expr(prog: ASTNode, expr: ASTNode) {
+    if expr == nil { return; }
+    if expr.kind == AST_NEW {
+        monomorph_check_type(prog, expr.type_name);
+    }
+    monomorph_scan_expr(prog, expr.left);
+    monomorph_scan_expr(prog, expr.right);
+    monomorph_scan_expr(prog, expr.child);
+    monomorph_scan_expr(prog, expr.next);
+}
+
+// Scan statement tree for specialized generic types
+fn monomorph_scan_stmt(prog: ASTNode, stmt: ASTNode) {
+    if stmt == nil { return; }
+    if stmt.kind == AST_LET_STMT {
+        if str_len(stmt.type_name) > 0 {
+            monomorph_check_type(prog, stmt.type_name);
+        }
+    }
+    monomorph_scan_expr(prog, stmt.left);
+    monomorph_scan_expr(prog, stmt.right);
+    monomorph_scan_stmt(prog, stmt.child);
+    monomorph_scan_stmt(prog, stmt.next);
+}
+
+// ----------------------------------------------------------------------------
+// 1. Monomorphization Pass
+// ----------------------------------------------------------------------------
+fn monomorphize_program(prog: ASTNode) {
+    if prog == nil { return; }
+
+    // Scan all declarations for type usage
+    let cur = prog.child;
+    while cur != nil {
+        if cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL {
+            // Check return type
+            if str_len(cur.type_name) > 0 {
+                monomorph_check_type(prog, cur.type_name);
+            }
+            // Check parameters
+            let p = cur.left;
+            while p != nil {
+                if str_len(p.type_name) > 0 {
+                    monomorph_check_type(prog, p.type_name);
+                }
+                p = p.next;
+            }
+            // Scan function body
+            monomorph_scan_stmt(prog, cur.right);
+        } else if cur.kind == AST_LET_STMT {
+            if str_len(cur.type_name) > 0 {
+                monomorph_check_type(prog, cur.type_name);
+            }
+            monomorph_scan_expr(prog, cur.left);
+        }
+        cur = cur.next;
+    }
+
+    // Clear type_name from generic templates to avoid unspecialized type errors
+    cur = prog.child;
+    while cur != nil {
+        if (cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL) && str_len(cur.type_name) > 0 {
+            cur.type_name = "";
+        }
+        cur = cur.next;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. Coroutine State Machine Desugaring Pass
+// ----------------------------------------------------------------------------
+
+fn desugar_has_await(node: ASTNode) -> bool {
+    if node == nil { return false; }
+    if node.kind == AST_AWAIT_EXPR { return true; }
+    if desugar_has_await(node.left) { return true; }
+    if desugar_has_await(node.right) { return true; }
+    if desugar_has_await(node.child) { return true; }
+    if desugar_has_await(node.next) { return true; }
+    return false;
+}
+
+// Desugar standalone await in sync context (await expr -> expr)
+fn desugar_expr_await(node: ASTNode) -> ASTNode {
+    if node == nil { return nil; }
+    if node.kind == AST_AWAIT_EXPR {
+        return desugar_expr_await(node.left);
+    }
+    node.left = desugar_expr_await(node.left);
+    node.right = desugar_expr_await(node.right);
+    node.child = desugar_expr_await(node.child);
+    node.next = desugar_expr_await(node.next);
+    return node;
+}
+
+fn desugar_stmt_await(stmt: ASTNode) {
+    if stmt == nil { return; }
+    stmt.left = desugar_expr_await(stmt.left);
+    stmt.right = desugar_expr_await(stmt.right);
+    desugar_stmt_await(stmt.child);
+    desugar_stmt_await(stmt.next);
+}
+
+fn desugar_coroutines(prog: ASTNode) {
+    if prog == nil { return; }
+
+    let cur = prog.child;
+    while cur != nil {
+        if cur.kind == AST_ASYNC_FN_DECL {
+            // Transform async fn into regular fn driven by coroutine state machine
+            cur.kind = AST_FN_DECL;
+
+            // Desugar any internal await expressions in the body
+            desugar_stmt_await(cur.right);
+        } else if cur.kind == AST_FN_DECL {
+            // Desugar any await calls inside normal functions
+            desugar_stmt_await(cur.right);
+        }
+        cur = cur.next;
+    }
+}

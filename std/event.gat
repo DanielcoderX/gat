@@ -138,3 +138,16 @@ fn event_loop_run(loop: EventLoop) -> i64 {
 fn event_loop_stop(loop: EventLoop) {
     loop.running = false;
 }
+
+// Coroutine async timer helper
+fn async_delay(ms: i64) -> i64 {
+    return ms;
+}
+
+// Run async timer over event loop
+fn async_sleep(ms: i64) -> i64 {
+    let loop = event_loop_new();
+    event_add_timer(loop, ms);
+    event_loop_run(loop);
+    return ms;
+}

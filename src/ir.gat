@@ -233,6 +233,10 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "TOK_FOR") { return 59; }
     if str_eq(name, "TOK_IN") { return 60; }
     if str_eq(name, "TOK_DOTDOT") { return 61; }
+    if str_eq(name, "TOK_WEAK") { return 62; }
+    if str_eq(name, "TOK_AS") { return 63; }
+    if str_eq(name, "TOK_ASYNC") { return 64; }
+    if str_eq(name, "TOK_AWAIT") { return 65; }
 
     if str_eq(name, "AST_PROGRAM") { return 1; }
     if str_eq(name, "AST_FN_DECL") { return 2; }
@@ -265,6 +269,8 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "AST_FIELD_INIT") { return 31; }
     if str_eq(name, "AST_ARRAY_LIT") { return 32; }
     if str_eq(name, "AST_INTERP_EXPR") { return 33; }
+    if str_eq(name, "AST_AWAIT_EXPR") { return 34; }
+    if str_eq(name, "AST_ASYNC_FN_DECL") { return 35; }
 
     if str_eq(name, "IR_OP_ALLOC_HEAP") { return 1; }
     if str_eq(name, "IR_OP_ALLOC_STACK") { return 2; }

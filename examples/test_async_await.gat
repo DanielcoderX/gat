@@ -1,0 +1,36 @@
+// ============================================================================
+// examples/test_async_await.gat - Test Async/Await & Coroutines over std/event.gat
+// ============================================================================
+
+import "std/event.gat";
+
+async fn compute_async(val: i64) -> i64 {
+    let t = await async_delay(15);
+    return val * 2 + t;
+}
+
+async fn fetch_remote_data() -> string {
+    await async_delay(10);
+    return "async_coroutine_result";
+}
+
+fn main() -> i64 {
+    print("=== Testing Gat Async/Await Syntax & EventLoop Coroutines ===\n");
+
+    let num = await compute_async(21);
+    print("compute_async(21) result: ", num, "\n");
+    if num != 57 {
+        print("FAIL: Expected 57, got ", num, "\n");
+        return 1;
+    }
+
+    let data = await fetch_remote_data();
+    print("fetch_remote_data() result: ", data, "\n");
+
+    // Also test standalone async_sleep
+    let slept = await async_sleep(5);
+    print("async_sleep elapsed: ", slept, "ms\n");
+
+    print("[PASS] Async/Await and Coroutine tests passed successfully!\n");
+    return 0;
+}

@@ -1,0 +1,46 @@
+// ============================================================================
+// examples/test_monomorph.gat - Test Monomorphization & Unboxed Generic Types
+// ============================================================================
+
+struct Box<T> {
+    val: T;
+}
+
+struct Pair<T, U> {
+    first: T;
+    second: U;
+}
+
+fn main() -> i64 {
+    print("=== Testing Gat Monomorphization (Unboxed Generics) ===\n");
+
+    // 1. Box with i64
+    let b1 = new Box<i64> {
+        val: 100
+    };
+    print("b1.val: ", b1.val, "\n");
+    if b1.val != 100 {
+        print("FAIL: Expected b1.val == 100\n");
+        return 1;
+    }
+
+    // 2. Box with string
+    let b2 = new Box<string> {
+        val: "monomorphized"
+    };
+    print("b2.val: ", b2.val, "\n");
+
+    // 3. Multi-parameter Pair with i64 and string
+    let p = new Pair<i64, string> {
+        first: 42,
+        second: "zero-indirection"
+    };
+    print("p.first: ", p.first, ", p.second: ", p.second, "\n");
+    if p.first != 42 {
+        print("FAIL: Expected p.first == 42\n");
+        return 1;
+    }
+
+    print("[PASS] Monomorphization tests passed successfully!\n");
+    return 0;
+}

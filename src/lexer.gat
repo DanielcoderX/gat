@@ -121,6 +121,8 @@ fn lookup_keyword(ident: string) -> i64 {
     if str_eq(ident, "for") { return TOK_FOR; }
     if str_eq(ident, "in") { return TOK_IN; }
     if str_eq(ident, "as") { return TOK_AS; }
+    if str_eq(ident, "async") { return TOK_ASYNC; }
+    if str_eq(ident, "await") { return TOK_AWAIT; }
     return TOK_IDENT;
 }
 

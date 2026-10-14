@@ -121,8 +121,18 @@ fn parse_type_name(p: Parser) -> string {
     }
     if parser_peek_is(p, TOK_LT) {
         parser_next_token(p); // '<'
+        let arg_str = "";
+        let first = true;
         while !parser_cur_is(p, TOK_GT) && !parser_cur_is(p, TOK_EOF) {
+            if parser_cur_is(p, TOK_IDENT) || parser_cur_is(p, TOK_RAW) {
+                if !first { arg_str = str_concat(arg_str, "__"); }
+                arg_str = str_concat(arg_str, p.cur_tok.lit);
+                first = false;
+            }
             parser_next_token(p);
+        }
+        if str_len(arg_str) > 0 {
+            t_name = str_concat(t_name, str_concat("__", arg_str));
         }
     }
     return t_name;
@@ -378,8 +388,18 @@ fn parse_expression(p: Parser, prec: i64) -> ASTNode {
         }
         if parser_peek_is(p, TOK_LT) {
             parser_next_token(p);
+            let type_arg = "";
+            let first = true;
             while !parser_cur_is(p, TOK_GT) && !parser_cur_is(p, TOK_EOF) {
+                if parser_cur_is(p, TOK_IDENT) || parser_cur_is(p, TOK_RAW) {
+                    if !first { type_arg = str_concat(type_arg, "__"); }
+                    type_arg = str_concat(type_arg, p.cur_tok.lit);
+                    first = false;
+                }
                 parser_next_token(p);
+            }
+            if str_len(type_arg) > 0 {
+                type_name = str_concat(type_name, str_concat("__", type_arg));
             }
         }
         if !parser_expect_peek(p, TOK_LBRACE) { return nil; }
@@ -416,6 +436,18 @@ fn parse_expression(p: Parser, prec: i64) -> ASTNode {
             type_name: type_name,
             child: head_init,
             left: nil, right: nil, next: nil
+        };
+    } else if parser_cur_is(p, TOK_AWAIT) {
+        parser_next_token(p);
+        let target = parse_expression(p, PREC_PREFIX);
+        left = new ASTNode {
+            kind: AST_AWAIT_EXPR,
+            str_val: "await",
+            int_val: 0,
+            type_name: "",
+            type_kind: 0,
+            left: target,
+            right: nil, child: nil, next: nil
         };
     } else if parser_cur_is(p, TOK_PRINT) {
         if !parser_expect_peek(p, TOK_LPAREN) { return nil; }
@@ -1062,9 +1094,16 @@ fn parse_fn_decl(p: Parser) -> ASTNode {
 fn parse_struct_or_class(p: Parser, is_class: bool) -> ASTNode {
     if !parser_expect_peek(p, TOK_IDENT) { return nil; }
     let type_name = p.cur_tok.lit;
+    let type_params = "";
     if parser_peek_is(p, TOK_LT) {
         parser_next_token(p);
+        let first = true;
         while !parser_cur_is(p, TOK_GT) && !parser_cur_is(p, TOK_EOF) {
+            if parser_cur_is(p, TOK_IDENT) {
+                if !first { type_params = str_concat(type_params, ","); }
+                type_params = str_concat(type_params, p.cur_tok.lit);
+                first = false;
+            }
             parser_next_token(p);
         }
     }
@@ -1110,6 +1149,9 @@ fn parse_struct_or_class(p: Parser, is_class: bool) -> ASTNode {
     return new ASTNode {
         kind: k,
         str_val: type_name,
+        int_val: 0,
+        type_name: type_params,
+        type_kind: 0,
         left: head_field,
         right: deinit_block,
         child: nil, next: nil
@@ -1195,7 +1237,7 @@ fn parse_enum_decl(p: Parser) -> ASTNode {
 
 fn parser_synchronize_decl(p: Parser) {
     while !parser_cur_is(p, TOK_EOF) {
-        if parser_peek_is(p, TOK_FN) || parser_peek_is(p, TOK_STRUCT) ||
+        if parser_peek_is(p, TOK_FN) || parser_peek_is(p, TOK_ASYNC) || parser_peek_is(p, TOK_STRUCT) ||
            parser_peek_is(p, TOK_CLASS) || parser_peek_is(p, TOK_ENUM) ||
            parser_peek_is(p, TOK_IMPORT) {
             return;
@@ -1212,6 +1254,14 @@ fn parse_program(p: Parser) -> ASTNode {
         let decl: ASTNode = nil;
         if parser_cur_is(p, TOK_FN) {
             decl = parse_fn_decl(p);
+        } else if parser_cur_is(p, TOK_ASYNC) {
+            if parser_peek_is(p, TOK_FN) {
+                parser_next_token(p);
+                decl = parse_fn_decl(p);
+                if decl != nil {
+                    decl.kind = AST_ASYNC_FN_DECL;
+                }
+            }
         } else if parser_cur_is(p, TOK_STRUCT) {
             decl = parse_struct_or_class(p, false);
         } else if parser_cur_is(p, TOK_CLASS) {

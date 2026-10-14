@@ -61,6 +61,8 @@ let TOK_IN: i64 = 60;
 let TOK_DOTDOT: i64 = 61;
 let TOK_WEAK: i64 = 62;
 let TOK_AS: i64 = 63;
+let TOK_ASYNC: i64 = 64;
+let TOK_AWAIT: i64 = 65;
 
 fn token_kind_name(kind: i64) -> string {
     if kind == TOK_EOF { return "end of file"; }
@@ -89,6 +91,8 @@ fn token_kind_name(kind: i64) -> string {
     if kind == TOK_FOR { return "for"; }
     if kind == TOK_IN { return "in"; }
     if kind == TOK_AS { return "as"; }
+    if kind == TOK_ASYNC { return "async"; }
+    if kind == TOK_AWAIT { return "await"; }
     if kind == TOK_DOTDOT { return ".."; }
     if kind == TOK_PLUS { return "+"; }
     if kind == TOK_MINUS { return "-"; }
@@ -153,6 +157,8 @@ let AST_NEW: i64 = 30;
 let AST_FIELD_INIT: i64 = 31;
 let AST_ARRAY_LIT: i64 = 32;
 let AST_INTERP_EXPR: i64 = 33;
+let AST_AWAIT_EXPR: i64 = 34;
+let AST_ASYNC_FN_DECL: i64 = 35;
 
 // IR Opcode Kinds
 let IR_OP_ALLOC_HEAP: i64 = 1;
