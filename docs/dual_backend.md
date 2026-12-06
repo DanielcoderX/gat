@@ -28,7 +28,7 @@ gat build main.gat -o main --target=macos-arm64
     - `sys_mmap` (197) and `sys_munmap` (73)
     - `sys_write` (4), `sys_read` (3), `sys_open` (5), `sys_close` (6), `sys_lseek` (199)
     - `sys_getpid` (20)
-- **Native Linker Integration**: The compiler driver natively links standalone Mach-O executables (`MH_EXECUTE`) directly in memory with internal symbol/relocation resolution and ad-hoc code signing (`codesign`), removing external `clang`/`ld64` dependencies. Relocatable object files continue to be supported when `-o file.o` is specified.
+- **Native Linker Integration**: The compiler driver natively links standalone Mach-O executables (`MH_EXECUTE`) directly in memory with internal symbol/relocation resolution and ad-hoc code signing via macOS `codesign`, removing external `clang`/`ld64` dependencies. Relocatable object files continue to be supported when `-o file.o` is specified.
 
 ---
 
@@ -87,4 +87,4 @@ gat build main.gat -o main.exe --target=windows
 The compiler is written in Gat itself (`src/compiler.gat`) and self-hosts across all supported platforms:
 - **Windows**: `fc /b gatc-stage2.exe gatc-stage3.exe` produces 0 byte differences (100% bitwise identity).
 - **Linux**: `cmp gatc-gen2 gatc-gen3` produces 0 byte differences.
-- **macOS ARM64**: `cmp bin/gatc_stage2.o bin/gatc_stage3.o` produces 0 byte differences.
+- **macOS ARM64**: compiling with `gatc_stage2` vs `gatc_stage3` (`cmp bin/gatc_stage2.o bin/gatc_stage3.o`) produces 0 byte differences.

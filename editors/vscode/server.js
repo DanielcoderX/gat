@@ -40,12 +40,12 @@ function findGatBinary() {
 // Convert URI to file path
 function uriToPath(uri) {
   let decoded = decodeURIComponent(uri);
-  if (decoded.startsWith('file:///')) {
-    decoded = decoded.substring(8);
-    if (process.platform === 'win32' && decoded.match(/^[a-zA-Z]:/)) {
-      // e.g. C:/path...
-    } else if (process.platform === 'win32' && decoded.startsWith('/')) {
+  if (decoded.startsWith('file://')) {
+    decoded = decoded.substring(7);
+    if (process.platform === 'win32' && /^\/[a-zA-Z]:/.test(decoded)) {
       decoded = decoded.substring(1);
+    } else if (process.platform !== 'win32' && decoded.startsWith('//')) {
+      decoded = decoded.replace(/^\/+/, '/');
     }
   }
   return path.normalize(decoded);
@@ -87,7 +87,7 @@ function runDiagnostics(uri) {
   const gatBin = findGatBinary();
   const args = ['check', filePath];
 
-  const proc = spawn(gatBin, args, { cwd: workspaceRoot, shell: true });
+  const proc = spawn(gatBin, args, { cwd: workspaceRoot });
   let stdout = '';
   let stderr = '';
 

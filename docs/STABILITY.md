@@ -73,7 +73,7 @@ To earn this promise honestly, this document outlines the exact boundaries of wh
 
 > [!NOTE]
 > **macOS Mach-O Direct Native Linking**:
-> On macOS ARM64, `gatc` natively links standalone Mach-O executables (`MH_EXECUTE`) directly with automatic ad-hoc code signing, eliminating any external compiler or linker requirement. Relocatable Mach-O object files (`.o`) remain fully supported for custom toolchains when requested via `-o file.o`.
+> On macOS ARM64, `gatc` natively links standalone Mach-O executables (`MH_EXECUTE`) directly and invokes macOS `codesign` for ad-hoc signing, eliminating any external compiler or linker (`clang`/`ld64`) requirement. Relocatable Mach-O object files (`.o`) remain fully supported for custom toolchains when requested via `-o file.o`.
 
 ---
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -e
 
-echo "=== 1. Self-Host Verification (Object Bitwise Identity) ==="
-./bin/gatc src/compiler.gat -o bin/gatc_stage2.o
-./bin/gatc src/compiler.gat -o bin/gatc_stage3.o
+echo "=== 1. Self-Host Verification (Stage2 -> Stage3 Bitwise Identity) ==="
+./bin/gatc src/compiler.gat -o bin/gatc_stage2
+./bin/gatc_stage2 src/compiler.gat -o bin/gatc_stage3
+./bin/gatc_stage2 src/compiler.gat -o bin/gatc_stage2.o
+./bin/gatc_stage3 src/compiler.gat -o bin/gatc_stage3.o
 cmp bin/gatc_stage2.o bin/gatc_stage3.o
-rm -f bin/gatc_stage2.o bin/gatc_stage3.o
-echo "  -> Self-hosting Mach-O object bitwise identity verified: 100% exact match!"
+rm -f bin/gatc_stage2 bin/gatc_stage3 bin/gatc_stage2.o bin/gatc_stage3.o
+echo "  -> Self-hosting Stage2 -> Stage3 Mach-O object bitwise identity verified: 100% exact match!"
 
 echo "=== 2. Rebuild Native macOS Binaries ==="
 ./bin/gatc src/compiler.gat -o bin/gatc
@@ -44,8 +46,19 @@ run_test "examples/test_wf.gat" 0 "written: 12"
 run_test "examples/test_net.gat" 0 "All Socket & Networking tests completed successfully!"
 run_test "examples/test_http.gat" 0 "All HTTP 1.1 tests completed successfully!"
 run_test "examples/test_http_concurrent.gat" 0 "test_http_concurrent: PASS"
+run_test "examples/test_monomorph.gat" 0 "[PASS] Monomorphization tests passed successfully!"
+run_test "examples/test_async_await.gat" 0 "[PASS] Async/Await and Coroutine tests passed successfully!"
+run_test "examples/test_tls.gat" 0 "[PASS] TLS Record Framing, SNI & HTTPS URL Parsing Verified!"
+run_test "examples/test_event.gat" 0 "All event loop tests passed successfully!"
+run_test "examples/test_opt_inline.gat" 0 "All inlining and branch folding optimizations verified successfully!"
+run_test "examples/test_simd.gat" 0 "[PASS] SIMD NEON/SSE intrinsics (add, and, or, xor) passed!"
 
-rm -f /tmp/test_bin test_out.txt
+echo "=== 4. WASM 1.0 & LSP Verification ==="
+./bin/gatc examples/test_wasm_src.gat --target=wasm -o /tmp/test_wasm_src.wasm
+node -e "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync('/tmp/test_wasm_src.wasm')).then(r=>{const v=r.instance.exports.main(); if(v!==42n){console.error('FAIL WASM:',v);process.exit(1);} console.log('  [PASS] WASM test_wasm_src.gat main() =', v.toString());});"
+node editors/vscode/test_lsp.js
+
+rm -f /tmp/test_bin /tmp/test_wasm_src.wasm test_out.txt
 
 echo ""
 echo "=== All macOS ARM64 tests passed successfully! ==="

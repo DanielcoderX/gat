@@ -385,6 +385,27 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
     return written > 0;
 }
 
+fn macho_shell_quote(s: string) -> string {
+    let out = "'";
+    let len = str_len(s);
+    let i: i64 = 0;
+    let start: i64 = 0;
+    while i < len {
+        if str_char(s, i) == 39 { // '\''
+            if i > start {
+                out = str_concat(out, str_sub(s, start, i - start));
+            }
+            out = str_concat(out, "'\\''");
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if len > start {
+        out = str_concat(out, str_sub(s, start, len - start));
+    }
+    return str_concat(out, "'");
+}
+
 // ----------------------------------------------------------------------------
 // Minimal Mach-O 64-bit Direct Executable Linker for Darwin ARM64 (MH_EXECUTE)
 // ----------------------------------------------------------------------------
@@ -739,13 +760,14 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
         return false;
     }
 
-    let chmod_cmd = str_concat("chmod +x ", out_path);
+    let quoted_out = macho_shell_quote(out_path);
+    let chmod_cmd = str_concat("chmod -- +x ", quoted_out);
     exec_cmd(chmod_cmd);
 
-    let cs_cmd = str_concat("codesign -s - -f ", out_path);
+    let cs_cmd = str_concat("codesign -s - -f -- ", quoted_out);
     let rc = exec_cmd(cs_cmd);
     if rc != 0 {
-        let host_cs = str_concat("/usr/bin/codesign -s - -f ", out_path);
+        let host_cs = str_concat("/usr/bin/codesign -s - -f -- ", quoted_out);
         rc = exec_cmd(host_cs);
     }
     return true;

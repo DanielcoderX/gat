@@ -21,7 +21,7 @@
 | **Dual Memory Model & Monomorphization** | Choose between stack-allocated value types (`struct`, zero heap/refcount overhead) and heap-allocated reference types (`class`, managed via deterministic non-atomic ARC). Generics are fully **monomorphized** into unboxed structs with zero pointer indirection. |
 | **Deterministic RAII Destructors** | `deinit` blocks execute the exact instant an object's reference count hits zero. No stop-the-world garbage collection pauses. |
 | **Cycle Breaking via `weak T`** | Native non-owning `weak T` references prevent reference cycles from leaking memory. |
-| **Async / Await Coroutines** | First-class `async fn` and `await` keywords desugar into state-machine coroutines integrated with `std/event.gat` non-blocking event loop. |
+| **Async / Await Syntax** | `async fn` and `await` syntax with eager synchronous lowering (resumable coroutine state machines and non-blocking `std/event.gat` dispatch planned). |
 | **SIMD Vector Intrinsics** | 128-bit SIMD intrinsics via `std/simd.gat` (`simd_add_i32`, `simd_mul_i32`, `simd_add_i64`) emitting ARM64 NEON and x86_64 SSE instructions directly. |
 | **Interactive REPL & LSP** | Includes an interactive REPL (`gat repl`), full CLI driver (`gat run`, `gat build`, `gat check`), package manager (`gat.mod`), and Language Server Protocol (LSP 3.17) implementation. |
 | **100% Bitwise Self-Hosting** | `src/compiler.gat` compiles itself across stages (`stage2 == stage3`) with **100% exact bitwise identity** across Windows, Linux, and macOS. |
@@ -32,10 +32,10 @@
 
 ### 1. Download Pre-Built Binaries
 Download the latest release for your platform from [GitHub Releases](https://github.com/DanielcoderX/gat/releases/latest):
-- **Windows x86-64**: `gat-v1.1.0-windows-x64.zip`
-- **Linux x86-64**: `gat-v1.1.0-linux-x64.tar.gz`
-- **Linux ARM64**: `gat-v1.1.0-linux-arm64.tar.gz`
-- **macOS Apple Silicon (ARM64)**: `gat-v1.1.0-macos-arm64.tar.gz`
+- **Windows x86-64**: `gat-v1.2.0-windows-x64.zip`
+- **Linux x86-64**: `gat-v1.2.0-linux-x64.tar.gz`
+- **Linux ARM64**: `gat-v1.2.0-linux-arm64.tar.gz`
+- **macOS Apple Silicon (ARM64)**: `gat-v1.2.0-macos-arm64.tar.gz`
 
 ### 2. Run Hello World
 ```powershell
@@ -96,7 +96,7 @@ Explore our beginner-friendly tutorial gallery in [`examples/showcase/`](example
 
 - **macOS Apple Silicon (Mach-O ARM64)**:
   - Emits 64-bit Mach-O executables (`MH_EXECUTE`) directly with native linking, or relocatable object files (`MH_OBJECT`).
-  - Implements Darwin AArch64 ABI calling convention, direct syscalls via `SVC #0x80`, and native ad-hoc code signing without requiring external `clang` or `ld64`.
+  - Implements Darwin AArch64 ABI calling convention, direct syscalls via `SVC #0x80`, and ad-hoc code signing via macOS `codesign` without requiring external `clang` or `ld64`.
   - Zero external linker dependencies for executable production.
 
 - **Linux x86-64 & ARM64 (ELF64)**:
@@ -138,10 +138,12 @@ cmp gatc-gen2 gatc-gen3
 
 Native macOS ARM64 Mach-O:
 ```bash
-./bin/gatc src/compiler.gat -o bin/gatc_stage2.o
-./bin/gatc src/compiler.gat -o bin/gatc_stage3.o
+./bin/gatc src/compiler.gat -o bin/gatc_stage2
+./bin/gatc_stage2 src/compiler.gat -o bin/gatc_stage3
+./bin/gatc_stage2 src/compiler.gat -o bin/gatc_stage2.o
+./bin/gatc_stage3 src/compiler.gat -o bin/gatc_stage3.o
 cmp bin/gatc_stage2.o bin/gatc_stage3.o
-# Result: 0 differences (100% exact Mach-O object match)
+# Result: 0 differences (100% exact stage2 == stage3 Mach-O object match)
 ```
 
 ---

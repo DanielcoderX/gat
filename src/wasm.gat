@@ -38,6 +38,25 @@ fn wasm_local_idx(val_id: i64) -> i64 {
     return val_id - 1;
 }
 
+fn wasm_find_func_index(ir_ctx: IRContext, name: string) -> i64 {
+    let idx: i64 = 0;
+    let fn_cur = ir_ctx.funcs_head;
+    while fn_cur != nil {
+        if str_eq(fn_cur.name, name) {
+            return idx;
+        }
+        if str_starts_with_prefix(fn_cur.name, "__gat_user_") {
+            let stripped = str_sub(fn_cur.name, 11, str_len(fn_cur.name) - 11);
+            if str_eq(stripped, name) {
+                return idx;
+            }
+        }
+        idx = idx + 1;
+        fn_cur = fn_cur.next;
+    }
+    return 0 - 1;
+}
+
 fn wasm_write_section(out: ByteBuffer, sec_id: i64, content: ByteBuffer) {
     bb_write_u8(out, sec_id);
     wasm_write_u32_leb(out, content.size);
@@ -63,39 +82,23 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
     }
 
     // 2. Section 1: Type Section
-    // Define 4 function signatures:
-    // Type 0: () -> ()
-    // Type 1: () -> (i64)
-    // Type 2: (i64) -> (i64)
-    // Type 3: (i64, i64) -> (i64)
+    // Type k (k = 0..5): (k x i64) -> (i64)
     let sec_type = bb_new(256);
-    wasm_write_u32_leb(sec_type, 4); // 4 types
+    wasm_write_u32_leb(sec_type, 6); // 6 types
 
-    // Type 0: () -> ()
-    bb_write_u8(sec_type, 0x60); // func
-    wasm_write_u32_leb(sec_type, 0); // 0 params
-    wasm_write_u32_leb(sec_type, 0); // 0 results
-
-    // Type 1: () -> (i64)
-    bb_write_u8(sec_type, 0x60);
-    wasm_write_u32_leb(sec_type, 0); // 0 params
-    wasm_write_u32_leb(sec_type, 1); // 1 result
-    bb_write_u8(sec_type, 0x7E); // i64
-
-    // Type 2: (i64) -> (i64)
-    bb_write_u8(sec_type, 0x60);
-    wasm_write_u32_leb(sec_type, 1); // 1 param
-    bb_write_u8(sec_type, 0x7E); // i64
-    wasm_write_u32_leb(sec_type, 1); // 1 result
-    bb_write_u8(sec_type, 0x7E); // i64
-
-    // Type 3: (i64, i64) -> (i64)
-    bb_write_u8(sec_type, 0x60);
-    wasm_write_u32_leb(sec_type, 2); // 2 params
-    bb_write_u8(sec_type, 0x7E);
-    bb_write_u8(sec_type, 0x7E);
-    wasm_write_u32_leb(sec_type, 1); // 1 result
-    bb_write_u8(sec_type, 0x7E); // i64
+    let t_arity: i64 = 0;
+    while t_arity <= 5 {
+        bb_write_u8(sec_type, 0x60); // func
+        wasm_write_u32_leb(sec_type, t_arity);
+        let p_k: i64 = 0;
+        while p_k < t_arity {
+            bb_write_u8(sec_type, 0x7E); // i64
+            p_k = p_k + 1;
+        }
+        wasm_write_u32_leb(sec_type, 1); // 1 result
+        bb_write_u8(sec_type, 0x7E); // i64
+        t_arity = t_arity + 1;
+    }
 
     wasm_write_section(out, 1, sec_type);
 
@@ -104,13 +107,10 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
     wasm_write_u32_leb(sec_func, num_funcs);
     fn_cur = ir_ctx.funcs_head;
     while fn_cur != nil {
-        if fn_cur.param_count == 0 {
-            wasm_write_u32_leb(sec_func, 1); // Type 1: () -> i64
-        } else if fn_cur.param_count == 1 {
-            wasm_write_u32_leb(sec_func, 2); // Type 2: (i64) -> i64
-        } else {
-            wasm_write_u32_leb(sec_func, 3); // Type 3: (i64, i64) -> i64
-        }
+        let pcount = fn_cur.param_count;
+        if pcount < 0 { pcount = 0; }
+        if pcount > 5 { pcount = 5; }
+        wasm_write_u32_leb(sec_func, pcount);
         fn_cur = fn_cur.next;
     }
     wasm_write_section(out, 3, sec_func);
@@ -176,7 +176,7 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
         // Emit instructions
         let inst = fn_cur.inst_head;
         while inst != nil {
-            if inst.op == 8 { // IR_OP_CONST_INT
+            if inst.op == 8 || inst.op == 10 { // IR_OP_CONST_INT / IR_OP_CONST_BOOL
                 bb_write_u8(fn_body, 0x42); // i64.const
                 wasm_write_i64_leb(fn_body, inst.int_val);
                 bb_write_u8(fn_body, 0x21); // local.set
@@ -192,30 +192,100 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
                 bb_write_u8(fn_body, 0x20); // local.get src2
                 wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src2));
 
-                if inst.int_val == 30 {      // TOK_PLUS
+                let op_s = inst.str_val;
+                if str_eq(op_s, "+") {
                     bb_write_u8(fn_body, 0x7C); // i64.add
-                } else if inst.int_val == 31 { // TOK_MINUS
+                } else if str_eq(op_s, "-") {
                     bb_write_u8(fn_body, 0x7D); // i64.sub
-                } else if inst.int_val == 32 { // TOK_STAR
+                } else if str_eq(op_s, "*") {
                     bb_write_u8(fn_body, 0x7E); // i64.mul
-                } else if inst.int_val == 33 { // TOK_SLASH
+                } else if str_eq(op_s, "/") {
                     bb_write_u8(fn_body, 0x7F); // i64.div_s
-                } else if inst.int_val == 34 { // TOK_PERCENT
+                } else if str_eq(op_s, "%") {
                     bb_write_u8(fn_body, 0x81); // i64.rem_s
-                } else if inst.int_val == 40 { // TOK_EQ
+                } else if str_eq(op_s, "&&") {
+                    bb_write_u8(fn_body, 0x83); // i64.and
+                } else if str_eq(op_s, "||") {
+                    bb_write_u8(fn_body, 0x84); // i64.or
+                } else if str_eq(op_s, "==") {
                     bb_write_u8(fn_body, 0x51); // i64.eq
-                } else if inst.int_val == 41 { // TOK_NOT_EQ
+                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
+                } else if str_eq(op_s, "!=") {
                     bb_write_u8(fn_body, 0x52); // i64.ne
-                } else if inst.int_val == 42 { // TOK_LT
+                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
+                } else if str_eq(op_s, "<") {
                     bb_write_u8(fn_body, 0x53); // i64.lt_s
-                } else if inst.int_val == 44 { // TOK_GT
-                    bb_write_u8(fn_body, 0x54); // i64.gt_s
+                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
+                } else if str_eq(op_s, "<=") {
+                    bb_write_u8(fn_body, 0x57); // i64.le_s
+                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
+                } else if str_eq(op_s, ">") {
+                    bb_write_u8(fn_body, 0x55); // i64.gt_s
+                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
+                } else if str_eq(op_s, ">=") {
+                    bb_write_u8(fn_body, 0x59); // i64.ge_s
+                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
                 } else {
                     bb_write_u8(fn_body, 0x7C); // fallback i64.add
                 }
 
                 bb_write_u8(fn_body, 0x21); // local.set dest
                 wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
+            } else if inst.op == 12 { // IR_OP_UN_OP
+                if str_eq(inst.str_val, "-") {
+                    bb_write_u8(fn_body, 0x42); // i64.const 0
+                    wasm_write_i64_leb(fn_body, 0);
+                    bb_write_u8(fn_body, 0x20); // local.get src1
+                    wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
+                    bb_write_u8(fn_body, 0x7D); // i64.sub
+                } else if str_eq(inst.str_val, "!") {
+                    bb_write_u8(fn_body, 0x20); // local.get src1
+                    wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
+                    bb_write_u8(fn_body, 0x50); // i64.eqz
+                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
+                } else {
+                    bb_write_u8(fn_body, 0x20); // local.get src1
+                    wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
+                }
+                bb_write_u8(fn_body, 0x21); // local.set dest
+                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
+            } else if inst.op == 13 { // IR_OP_CALL
+                let callee_idx = wasm_find_func_index(ir_ctx, inst.str_val);
+                if callee_idx >= 0 {
+                    if inst.arg_count >= 1 {
+                        bb_write_u8(fn_body, 0x20);
+                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
+                    }
+                    if inst.arg_count >= 2 {
+                        bb_write_u8(fn_body, 0x20);
+                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src2));
+                    }
+                    if inst.arg_count >= 3 {
+                        bb_write_u8(fn_body, 0x20);
+                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.offset));
+                    }
+                    if inst.arg_count >= 4 {
+                        bb_write_u8(fn_body, 0x20);
+                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.int_val));
+                    }
+                    if inst.arg_count >= 5 {
+                        bb_write_u8(fn_body, 0x20);
+                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.extra));
+                    }
+                    bb_write_u8(fn_body, 0x10); // call
+                    wasm_write_u32_leb(fn_body, callee_idx);
+                    if inst.dest > 0 {
+                        bb_write_u8(fn_body, 0x21); // local.set
+                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
+                    } else {
+                        bb_write_u8(fn_body, 0x1A); // drop
+                    }
+                } else if inst.dest > 0 {
+                    bb_write_u8(fn_body, 0x42); // i64.const 0
+                    wasm_write_i64_leb(fn_body, 0);
+                    bb_write_u8(fn_body, 0x21); // local.set
+                    wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
+                }
             } else if inst.op == 17 { // IR_OP_RETURN
                 if inst.src1 > 0 {
                     bb_write_u8(fn_body, 0x20); // local.get

@@ -32,6 +32,30 @@ fn str_starts_with_prefix(s: string, prefix: string) -> bool {
     return true;
 }
 
+fn target_str_contains(haystack: string, needle: string) -> bool {
+    if haystack == nil || needle == nil { return false; }
+    let hlen = str_len(haystack);
+    let nlen = str_len(needle);
+    if nlen == 0 { return true; }
+    if nlen > hlen { return false; }
+    let i: i64 = 0;
+    while i <= hlen - nlen {
+        let j: i64 = 0;
+        let matched = true;
+        while j < nlen {
+            if str_char(haystack, i + j) != str_char(needle, j) {
+                matched = false;
+                j = nlen;
+            } else {
+                j = j + 1;
+            }
+        }
+        if matched { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
 class TargetBackend {
     target_id: i64;
     arch_id: i64;
@@ -178,4 +202,20 @@ fn target_is_arm64(t: TargetBackend) -> bool {
 fn target_is_linux(t: TargetBackend) -> bool {
     if t == nil { return false; }
     return t.os_id == 2;
+}
+
+fn target_detect_host() -> TargetBackend {
+    let tdir = get_temp_dir();
+    if str_starts_with_prefix(tdir, "/") {
+        let proc_ver = read_file("/proc/version");
+        if str_len(proc_ver) > 0 {
+            let cpuinfo = read_file("/proc/cpuinfo");
+            if target_str_contains(cpuinfo, "CPU architecture: 8") || target_str_contains(cpuinfo, "AArch64") || target_str_contains(cpuinfo, "CPU implementer") {
+                return target_get_linux_arm64();
+            }
+            return target_get_linux();
+        }
+        return target_get_macos_arm64();
+    }
+    return target_get_windows();
 }

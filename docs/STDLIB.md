@@ -595,7 +595,7 @@ let decoded = base64_decode(encoded); // "Hello, Gat!"
  
 Import: `import "std/event.gat";`
  
-Cross-platform single-threaded event loop engine for asynchronous task scheduling, timers, and non-blocking I/O readiness polling.
+Single-threaded event loop abstraction for timer tasks and socket registration (Experimental: timers execute sequentially via `proc_sleep()`, and `event_add_read` currently marks readiness as a stub without OS `poll`/`kqueue`/`epoll` multiplexing).
  
 ```gat
 import "std/event.gat";
@@ -618,7 +618,7 @@ let total = event_loop_run(loop);
 
 Import: `import "std/tls.gat";`
 
-Provides TLS record layer encoding/decoding, ClientHello generation with Server Name Indication (SNI), cipher suite negotiation, and encrypted streaming over TCP. Seamlessly integrated into `std/http.gat` for HTTPS requests.
+Provides TLS record layer encoding/decoding, ClientHello generation with Server Name Indication (SNI), and TLS record framing over TCP (Experimental / Framing-Only: cryptographic handshake key exchange, AEAD payload encryption/decryption, CSPRNG nonces, and X.509 certificate verification are not yet implemented; `tls_send`/`tls_recv` transfer unencrypted payloads inside TLS record framing).
 
 ```gat
 import "std/tls.gat";

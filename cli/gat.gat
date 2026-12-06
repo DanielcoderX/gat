@@ -104,15 +104,11 @@ fn compile_to_binary_target(src_path: string, out_path: string, target_backend: 
 }
 
 fn compile_to_binary(src_path: string, out_path: string) -> bool {
-    let temp_dir = fs_temp_dir();
-    if str_starts_with_prefix(temp_dir, "/") {
-        return compile_to_binary_target(src_path, out_path, target_get_macos_arm64());
-    }
-    return compile_to_binary_target(src_path, out_path, target_get_windows());
+    return compile_to_binary_target(src_path, out_path, target_detect_host());
 }
 
 fn print_usage() {
-    print("Gat Toolchain CLI v1.1.0\n\n");
+    print("Gat Toolchain CLI v1.2.0\n\n");
     print("Usage: gat <command> [options]\n\n");
     print("Commands:\n");
     print("  init [module_name]               Initialize a new gat.mod manifest\n");
@@ -140,11 +136,7 @@ fn run_build() -> i64 {
     }
 
     let out_path = "";
-    let temp_dir = fs_temp_dir();
-    let target_backend = target_get_windows();
-    if str_starts_with_prefix(temp_dir, "/") {
-        target_backend = target_get_macos_arm64();
-    }
+    let target_backend = target_detect_host();
 
     let arg_idx: i64 = 3;
     let opt = get_cmd_arg(arg_idx);
@@ -205,19 +197,27 @@ fn run_run() -> i64 {
     }
 
     if is_linux {
-        proc_exec(str_concat("chmod +x ", temp_out));
+        proc_exec(str_concat("chmod -- +x ", macho_shell_quote(temp_out)));
     }
 
     let cmd_sb = sb_new(str_len(temp_out) + 64);
-    sb_append(cmd_sb, "\"");
-    sb_append(cmd_sb, temp_out);
-    sb_append(cmd_sb, "\"");
+    if is_linux {
+        sb_append(cmd_sb, macho_shell_quote(temp_out));
+    } else {
+        sb_append(cmd_sb, "\"");
+        sb_append(cmd_sb, temp_out);
+        sb_append(cmd_sb, "\"");
+    }
 
     let arg_idx: i64 = 3;
     let extra_arg = get_cmd_arg(arg_idx);
     while str_len(extra_arg) > 0 {
         sb_append(cmd_sb, " ");
-        sb_append(cmd_sb, extra_arg);
+        if is_linux {
+            sb_append(cmd_sb, macho_shell_quote(extra_arg));
+        } else {
+            sb_append(cmd_sb, extra_arg);
+        }
         arg_idx = arg_idx + 1;
         extra_arg = get_cmd_arg(arg_idx);
     }
@@ -512,7 +512,7 @@ fn main() -> i64 {
     }
 
     if str_eq(cmd, "version") || str_eq(cmd, "--version") || str_eq(cmd, "-v") {
-        print("Gat v1.1.0 (Pure Self-Hosting Native Compiler)\n");
+        print("Gat v1.2.0 (Pure Self-Hosting Native Compiler)\n");
         return 0;
     }
 

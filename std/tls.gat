@@ -1,9 +1,13 @@
 // ============================================================================
-// std/tls.gat - Pure Gat Transport Layer Security (TLS 1.2 / 1.3) Client
+// std/tls.gat - Experimental TLS 1.2 / 1.3 Record & SNI Framing Client
 // ============================================================================
 //
+// EXPERIMENTAL / FRAMING-ONLY:
 // Provides TLS record layer encoding/decoding, ClientHello framing with SNI,
-// ServerHello response parsing, and high-level TlsStream abstraction.
+// ServerHello response parsing, and high-level TlsStream framing abstraction.
+// WARNING: Key exchange, AEAD payload encryption/decryption, CSPRNG nonces,
+// and X.509 certificate verification are NOT yet implemented; tls_send/tls_recv
+// transmit unencrypted payloads inside TLS Application Data record framing.
 
 import "std/str.gat";
 import "std/net.gat";

@@ -1,9 +1,11 @@
 // ============================================================================
-// std/event.gat - Asynchronous Event Loop & Socket Polling
+// std/event.gat - Experimental Event Loop & Timer Scheduler
 // ============================================================================
 //
-// Cross-platform event-loop and channel abstraction supporting timer tasks
-// and non-blocking socket dispatch.
+// EXPERIMENTAL:
+// Single-threaded event-loop abstraction for timer tasks and socket probing.
+// Note: timers currently sleep sequentially via proc_sleep(), and EVENT_READ
+// marks readiness as a stub without OS poll()/kqueue()/epoll() integration.
 
 import "std/net.gat";
 import "std/vec.gat";

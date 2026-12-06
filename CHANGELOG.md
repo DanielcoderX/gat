@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Monomorphization**: Full generic struct monomorphization (`struct Box<T>`, `struct Pair<T, U>`) producing unboxed value types with zero pointer indirection.
-- **Async/Await Syntax & Coroutines**: First-class `async fn` and `await` keywords desugaring into asynchronous state-machine coroutines integrated with `std/event.gat`.
+- **Async/Await Syntax**: First-class `async fn` and `await` keywords with eager synchronous lowering (resumable state-machine coroutines and non-blocking `std/event.gat` dispatch planned).
 - **SIMD 128-bit Vector Intrinsics**:
   - Integer vector ops: `simd_add_i32`, `simd_mul_i32`, `simd_add_i64`.
   - Bitwise vector ops: `simd_and_i32`, `simd_or_i32`, `simd_xor_i32`.
@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `gat test [path]`: Native test discovery and execution harness.
 - **Tail-Call Optimization (TCO)**: Self-recursive tail calls transformed into entry jumps with register updates, achieving O(1) stack space.
 - **Zero-Copy JSON Streaming**: Fast field extraction (`json_extract_string`, `json_extract_int`) without full AST allocation.
-- **WASM 1.0 Runtime Parity**: Corrected local variable indexing and extra locals allocation for Node and browser engines.
+- **WASM 1.0 Emitter Subset**: Emits valid WASM 1.0 modules supporting `i64` arithmetic/comparison/unary ops, locals, multi-arg direct calls, and string data segments (branches/loops/heap planned).
 - **Linux ARM64 Concurrency**: Direct `sys_clone` (syscall 220) thread allocation parity with x86_64.
 - **Release Packaging**: Multi-target distribution pipeline (`tools/package_release.sh`).
 

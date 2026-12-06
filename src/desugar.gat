@@ -36,26 +36,87 @@ fn desugar_find_template(prog: ASTNode, base_name: string) -> ASTNode {
     return nil;
 }
 
+fn desugar_get_param_index(type_params: string, param_name: string) -> i64 {
+    if str_len(type_params) == 0 || str_len(param_name) == 0 {
+        return 0 - 1;
+    }
+    let len = str_len(type_params);
+    let idx: i64 = 0;
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= len {
+        if i == len || str_char(type_params, i) == 44 { // ','
+            let tok = str_sub(type_params, start, i - start);
+            if str_eq(tok, param_name) {
+                return idx;
+            }
+            idx = idx + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn desugar_get_arg_at(args_str: string, target_idx: i64) -> string {
+    if target_idx < 0 || str_len(args_str) == 0 {
+        return "";
+    }
+    let len = str_len(args_str);
+    let idx: i64 = 0;
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < len {
+        if i < len - 1 && str_char(args_str, i) == 95 && str_char(args_str, i + 1) == 95 { // "__"
+            if idx == target_idx {
+                return str_sub(args_str, start, i - start);
+            }
+            idx = idx + 1;
+            i = i + 2;
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if idx == target_idx && start <= len {
+        return str_sub(args_str, start, len - start);
+    }
+    return "";
+}
+
 // Clone fields and substitute type parameters with concrete arguments
-fn monomorph_instantiate_struct(template: ASTNode, specialized_name: string, arg1: string, arg2: string) -> ASTNode {
+fn monomorph_instantiate_struct(prog: ASTNode, template: ASTNode, specialized_name: string, args_str: string) -> ASTNode {
     let head_field: ASTNode = nil;
     let tail_field: ASTNode = nil;
 
     let f = template.left;
     while f != nil {
         let f_type = f.type_name;
-        if str_eq(f_type, "T") || (str_len(template.type_name) > 0 && str_eq(f_type, template.type_name)) {
-            f_type = arg1;
-        } else if str_eq(f_type, "U") {
-            f_type = arg2;
-        } else if str_starts_with_prefix(f_type, "raw ") {
-            let inner = str_sub(f_type, 4, str_len(f_type) - 4);
-            if str_eq(inner, "T") || (str_len(template.type_name) > 0 && str_eq(inner, template.type_name)) {
-                f_type = str_concat("raw ", arg1);
-            } else if str_eq(inner, "U") {
-                f_type = str_concat("raw ", arg2);
+        let is_raw = false;
+        let base_field_type = f_type;
+        if str_starts_with_prefix(f_type, "raw ") {
+            is_raw = true;
+            base_field_type = str_sub(f_type, 4, str_len(f_type) - 4);
+        }
+
+        let p_idx = desugar_get_param_index(template.type_name, base_field_type);
+        if p_idx < 0 && str_len(template.type_name) == 0 {
+            if str_eq(base_field_type, "T") { p_idx = 0; }
+            else if str_eq(base_field_type, "U") { p_idx = 1; }
+        }
+
+        if p_idx >= 0 {
+            let arg_val = desugar_get_arg_at(args_str, p_idx);
+            if str_len(arg_val) > 0 {
+                if is_raw {
+                    f_type = str_concat("raw ", arg_val);
+                } else {
+                    f_type = arg_val;
+                }
             }
         }
+
+        monomorph_check_type(prog, f_type);
 
         let field_node = new ASTNode {
             kind: AST_FIELD_DECL,
@@ -89,22 +150,19 @@ fn monomorph_instantiate_struct(template: ASTNode, specialized_name: string, arg
 
 // Check and monomorphize type if it's a generic specialization
 fn monomorph_check_type(prog: ASTNode, type_str: string) {
-    let delim = desugar_find_delim(type_str);
+    let check_name = type_str;
+    if str_starts_with_prefix(check_name, "raw ") {
+        check_name = str_sub(check_name, 4, str_len(check_name) - 4);
+    }
+    let delim = desugar_find_delim(check_name);
     if delim > 0 {
-        if !desugar_has_decl(prog, type_str) {
-            let base_name = str_sub(type_str, 0, delim);
-            let rem = str_sub(type_str, delim + 2, str_len(type_str) - delim - 2);
-            let arg1 = rem;
-            let arg2 = "";
-            let delim2 = desugar_find_delim(rem);
-            if delim2 > 0 {
-                arg1 = str_sub(rem, 0, delim2);
-                arg2 = str_sub(rem, delim2 + 2, str_len(rem) - delim2 - 2);
-            }
+        if !desugar_has_decl(prog, check_name) {
+            let base_name = str_sub(check_name, 0, delim);
+            let args_str = str_sub(check_name, delim + 2, str_len(check_name) - delim - 2);
 
             let tpl = desugar_find_template(prog, base_name);
             if tpl != nil {
-                let specialized = monomorph_instantiate_struct(tpl, type_str, arg1, arg2);
+                let specialized = monomorph_instantiate_struct(prog, tpl, check_name, args_str);
                 // Append specialized struct to program declarations
                 specialized.next = prog.child;
                 prog.child = specialized;
@@ -183,7 +241,9 @@ fn monomorphize_program(prog: ASTNode) {
 }
 
 // ----------------------------------------------------------------------------
-// 2. Coroutine State Machine Desugaring Pass
+// 2. Coroutine Lowering Pass
+// Note: async fn and await currently lower eagerly to synchronous functions;
+// resumable state-machine coroutine suspension is planned for a future release.
 // ----------------------------------------------------------------------------
 
 fn desugar_has_await(node: ASTNode) -> bool {

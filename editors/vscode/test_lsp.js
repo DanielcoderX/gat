@@ -4,6 +4,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const url = require('url');
 const { spawn } = require('child_process');
 
 console.log('=== Running Gat LSP Server Automated Tests ===');
@@ -14,6 +15,7 @@ const server = spawn('node', [serverPath], { cwd: path.resolve(__dirname, '..', 
 let buffer = Buffer.alloc(0);
 let msgId = 1;
 const pendingRequests = new Map();
+const pendingNotifications = [];
 
 function send(msg) {
   const json = JSON.stringify(msg);
@@ -60,6 +62,15 @@ server.stdout.on('data', (chunk) => {
         const resolve = pendingRequests.get(msg.id);
         pendingRequests.delete(msg.id);
         resolve(msg.result);
+      } else if (msg.method) {
+        for (let i = 0; i < pendingNotifications.length; i++) {
+          const entry = pendingNotifications[i];
+          if (entry.method === msg.method && (!entry.uri || (msg.params && msg.params.uri === entry.uri))) {
+            pendingNotifications.splice(i, 1);
+            entry.resolve(msg.params);
+            break;
+          }
+        }
       }
     } catch (e) {
       console.error(e);
@@ -67,11 +78,27 @@ server.stdout.on('data', (chunk) => {
   }
 });
 
+function waitForNotification(method, uri, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for ${method} (${uri})`));
+    }, timeoutMs);
+    pendingNotifications.push({
+      method,
+      uri,
+      resolve: (params) => {
+        clearTimeout(timer);
+        resolve(params);
+      }
+    });
+  });
+}
+
 async function runTests() {
   // 1. Initialize
   const rootDir = path.resolve(__dirname, '..', '..');
   const initRes = await request('initialize', {
-    rootUri: 'file:///' + rootDir.replace(/\\/g, '/'),
+    rootUri: url.pathToFileURL(rootDir).href,
     capabilities: {}
   });
 
@@ -83,9 +110,10 @@ async function runTests() {
 
   // 2. Open document & check definitions
   const testFile = path.join(rootDir, 'examples', 'test_first_class_fn.gat');
-  const fileUri = 'file:///' + testFile.replace(/\\/g, '/');
+  const fileUri = url.pathToFileURL(testFile).href;
   const content = fs.readFileSync(testFile, 'utf8');
 
+  const diagPromise = waitForNotification('textDocument/publishDiagnostics', fileUri, 5000);
   notify('textDocument/didOpen', {
     textDocument: { uri: fileUri, languageId: 'gat', version: 1, text: content }
   });
@@ -147,6 +175,14 @@ async function runTests() {
     process.exit(1);
   }
   console.log(`  [PASS] 5. Autocomplete suggestions (${compRes.length} items returned)`);
+
+  // 6. Diagnostics on valid POSIX/Windows file URI
+  const diagRes = await diagPromise;
+  if (!diagRes || !Array.isArray(diagRes.diagnostics) || diagRes.diagnostics.length !== 0) {
+    console.error('[FAIL] Expected 0 diagnostics on valid file:', diagRes);
+    process.exit(1);
+  }
+  console.log('  [PASS] 6. Diagnostics published cleanly for file:// URI');
 
   console.log('\n[PASS] All LSP Server tests completed successfully!');
   server.kill();
