@@ -1,13 +1,11 @@
 // ============================================================================
-// std/tls.gat - Experimental TLS 1.2 / 1.3 Record & SNI Framing Client
+// std/tls.gat - Pure-Gat TLS 1.3 (RFC 8446) & X.509 DER Verifier
 // ============================================================================
 //
-// EXPERIMENTAL / FRAMING-ONLY:
-// Provides TLS record layer encoding/decoding, ClientHello framing with SNI,
-// ServerHello response parsing, and high-level TlsStream framing abstraction.
-// WARNING: Key exchange, AEAD payload encryption/decryption, CSPRNG nonces,
-// and X.509 certificate verification are NOT yet implemented; tls_send/tls_recv
-// transmit unencrypted payloads inside TLS Application Data record framing.
+// Cipher suite: TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+// Key exchange: X25519 (0x001D)
+// Signatures:   Ed25519 (0x0807, X.509 OID 1.3.101.112)
+// Randomness:   OS CSPRNG via crypto_random_bytes(buf, len)
 
 import "std/str.gat";
 import "std/net.gat";
@@ -26,17 +24,21 @@ fn tls_ver_1_0() -> i64 { return 769; } // 0x0301
 fn tls_ver_1_2() -> i64 { return 771; } // 0x0303
 fn tls_ver_1_3() -> i64 { return 772; } // 0x0304
 
-fn tls_hs_client_hello() -> i64 { return 1; }
-fn tls_hs_server_hello() -> i64 { return 2; }
+fn tls_hs_client_hello() -> i64         { return 1; }
+fn tls_hs_server_hello() -> i64         { return 2; }
+fn tls_hs_new_session_ticket() -> i64   { return 4; }
+fn tls_hs_encrypted_extensions() -> i64 { return 8; }
+fn tls_hs_certificate() -> i64          { return 11; }
+fn tls_hs_certificate_verify() -> i64   { return 15; }
+fn tls_hs_finished() -> i64             { return 20; }
 
-// Standard cipher suites
 fn tls_cipher_aes_128_gcm() -> i64         { return 4865; }  // 0x1301
 fn tls_cipher_aes_256_gcm() -> i64         { return 4866; }  // 0x1302
 fn tls_cipher_chacha20_poly1305() -> i64   { return 4867; }  // 0x1303
 fn tls_cipher_ecdhe_rsa_aes_128_gcm() -> i64 { return 49199; } // 0xC02F
 
 // ----------------------------------------------------------------------------
-// TLS Byte Buffer
+// Binary-Safe TLS Byte Buffer
 // ----------------------------------------------------------------------------
 
 class TlsBuffer {
@@ -49,6 +51,7 @@ fn tls_buf_new(init_cap: i64) -> TlsBuffer {
     let c = init_cap;
     if c < 64 { c = 64; }
     let mem: raw i8 = alloc_mem(c);
+    crypto_zero(mem, c);
     return new TlsBuffer {
         buf: mem,
         cap: c,
@@ -56,15 +59,28 @@ fn tls_buf_new(init_cap: i64) -> TlsBuffer {
     };
 }
 
+fn tls_buf_free(tb: TlsBuffer) {
+    if tb != nil && tb.buf != nil {
+        crypto_zero(tb.buf, tb.cap);
+        free_mem(tb.buf);
+        tb.buf = nil;
+        tb.len = 0;
+        tb.cap = 0;
+    }
+}
+
+fn tls_buf_clear(tb: TlsBuffer) {
+    if tb != nil {
+        tb.len = 0;
+    }
+}
+
 fn tls_buf_ensure(tb: TlsBuffer, extra: i64) {
     if tb.len + extra > tb.cap {
         let new_cap = tb.cap * 2 + extra;
         let new_mem: raw i8 = alloc_mem(new_cap);
-        let src: raw i8 = tb.buf;
-        let i: i64 = 0;
-        while i < tb.len {
-            new_mem[i] = src[i];
-            i = i + 1;
+        if tb.len > 0 {
+            crypto_copy(new_mem, tb.buf, tb.len);
         }
         free_mem(tb.buf);
         tb.buf = new_mem;
@@ -96,7 +112,30 @@ fn tls_buf_write_u24(tb: TlsBuffer, val: i64) {
     tb.len = tb.len + 3;
 }
 
+fn tls_buf_write_u32(tb: TlsBuffer, val: i64) {
+    tls_buf_ensure(tb, 4);
+    let p: raw i8 = tb.buf;
+    p[tb.len] = (val / 16777216) % 256;
+    p[tb.len + 1] = (val / 65536) % 256;
+    p[tb.len + 2] = (val / 256) % 256;
+    p[tb.len + 3] = val % 256;
+    tb.len = tb.len + 4;
+}
+
+fn tls_buf_write_raw(tb: TlsBuffer, src: raw i8, len: i64) {
+    if src == nil || len <= 0 { return; }
+    tls_buf_ensure(tb, len);
+    crypto_copy(tb.buf + tb.len, src, len);
+    tb.len = tb.len + len;
+}
+
+fn tls_buf_write_buf(tb: TlsBuffer, src: TlsBuffer) {
+    if src == nil || src.len <= 0 { return; }
+    tls_buf_write_raw(tb, src.buf, src.len);
+}
+
 fn tls_buf_write_bytes(tb: TlsBuffer, str_data: string, len: i64) {
+    if str_data == nil || len <= 0 { return; }
     tls_buf_ensure(tb, len);
     let p: raw i8 = tb.buf;
     let i: i64 = 0;
@@ -109,124 +148,642 @@ fn tls_buf_write_bytes(tb: TlsBuffer, str_data: string, len: i64) {
 
 fn tls_buf_get_u8(tb: TlsBuffer, idx: i64) -> i64 {
     if tb == nil || idx < 0 || idx >= tb.len { return 0; }
-    let p: raw i8 = tb.buf;
-    let b = p[idx];
-    if b < 0 { b = b + 256; }
-    return b;
+    return crypto_get_u8(tb.buf, idx);
 }
 
-// ----------------------------------------------------------------------------
-// ClientHello Framing with SNI
-// ----------------------------------------------------------------------------
+fn tls_buf_get_u16(tb: TlsBuffer, idx: i64) -> i64 {
+    return tls_buf_get_u8(tb, idx) * 256 + tls_buf_get_u8(tb, idx + 1);
+}
 
-fn tls_build_client_hello(host: string) -> TlsBuffer {
-    let body = tls_buf_new(512);
+fn tls_buf_get_u24(tb: TlsBuffer, idx: i64) -> i64 {
+    return tls_buf_get_u8(tb, idx) * 65536 + tls_buf_get_u8(tb, idx + 1) * 256 + tls_buf_get_u8(tb, idx + 2);
+}
 
-    // Handshake Type: ClientHello (1)
-    tls_buf_write_u8(body, 1);
-
-    // Placeholder for 24-bit handshake length (will patch later)
-    let hs_len_pos = body.len;
-    tls_buf_write_u24(body, 0);
-
-    // Client Version: TLS 1.2 (0x0303)
-    tls_buf_write_u16(body, 0x0303);
-
-    // Random: 32 bytes (deterministic seed derived from host for reproducibility)
-    let r_seed = 0x544C535F; // "TLS_"
+fn tls_buf_consume(tb: TlsBuffer, n: i64) {
+    if tb == nil || n <= 0 { return; }
+    if n >= tb.len {
+        tb.len = 0;
+        return;
+    }
+    let rem = tb.len - n;
     let i: i64 = 0;
-    while i < 32 {
-        r_seed = crypto_u32(r_seed * 1103515245 + 12345);
-        tls_buf_write_u8(body, r_seed % 256);
+    while i < rem {
+        tb.buf[i] = tb.buf[n + i];
         i = i + 1;
     }
+    tb.len = rem;
+}
 
-    // Session ID length: 32 bytes
-    tls_buf_write_u8(body, 32);
-    i = 0;
-    while i < 32 {
-        r_seed = crypto_u32(r_seed * 1103515245 + 12345);
-        tls_buf_write_u8(body, r_seed % 256);
-        i = i + 1;
-    }
+fn tls_raw_get_u16(p: raw i8, idx: i64) -> i64 {
+    return crypto_get_u8(p, idx) * 256 + crypto_get_u8(p, idx + 1);
+}
 
-    // Cipher Suites: 4 suites = 8 bytes
-    tls_buf_write_u16(body, 8);
-    tls_buf_write_u16(body, 0x1301); // TLS_AES_128_GCM_SHA256
-    tls_buf_write_u16(body, 0x1302); // TLS_AES_256_GCM_SHA384
-    tls_buf_write_u16(body, 0x1303); // TLS_CHACHA20_POLY1305_SHA256
-    tls_buf_write_u16(body, 0xC02F); // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-
-    // Compression Methods: 1 method = 0x00 (null)
-    tls_buf_write_u8(body, 1);
-    tls_buf_write_u8(body, 0);
-
-    // Extensions
-    let ext_buf = tls_buf_new(256);
-
-    // Extension 1: Server Name Indication (SNI - 0x0000)
-    let hlen = str_len(host);
-    if hlen > 0 {
-        tls_buf_write_u16(ext_buf, 0); // ext type SNI
-        tls_buf_write_u16(ext_buf, hlen + 5); // ext len
-        tls_buf_write_u16(ext_buf, hlen + 3); // list len
-        tls_buf_write_u8(ext_buf, 0);         // host_name type
-        tls_buf_write_u16(ext_buf, hlen);     // host len
-        tls_buf_write_bytes(ext_buf, host, hlen);
-    }
-
-    // Extension 2: Supported Versions (0x002B) -> TLS 1.3, TLS 1.2
-    tls_buf_write_u16(ext_buf, 0x002B);
-    tls_buf_write_u16(ext_buf, 5); // ext len
-    tls_buf_write_u8(ext_buf, 4);  // list len (2 * 2 bytes)
-    tls_buf_write_u16(ext_buf, 0x0304); // TLS 1.3
-    tls_buf_write_u16(ext_buf, 0x0303); // TLS 1.2
-
-    // Extension 3: Supported Groups (0x000A) -> X25519 (0x001D), secp256r1 (0x0017)
-    tls_buf_write_u16(ext_buf, 0x000A);
-    tls_buf_write_u16(ext_buf, 6);
-    tls_buf_write_u16(ext_buf, 4);
-    tls_buf_write_u16(ext_buf, 0x001D); // X25519
-    tls_buf_write_u16(ext_buf, 0x0017); // secp256r1
-
-    // Write Extensions to body
-    tls_buf_write_u16(body, ext_buf.len);
-    let ext_p: raw i8 = ext_buf.buf;
-    i = 0;
-    while i < ext_buf.len {
-        let b = ext_p[i];
-        if b < 0 { b = b + 256; }
-        tls_buf_write_u8(body, b);
-        i = i + 1;
-    }
-
-    // Patch handshake length (total body length minus 4 bytes of hs header)
-    let hs_payload_len = body.len - 4;
-    let b_p: raw i8 = body.buf;
-    b_p[hs_len_pos]     = (hs_payload_len / 65536) % 256;
-    b_p[hs_len_pos + 1] = (hs_payload_len / 256) % 256;
-    b_p[hs_len_pos + 2] = hs_payload_len % 256;
-
-    // Wrap in TLS Record Header (Type 22 Handshake, Version 0x0301, Length)
-    let record = tls_buf_new(body.len + 5);
-    tls_buf_write_u8(record, tls_record_handshake());
-    tls_buf_write_u16(record, 0x0301); // TLS 1.0 record version for max compatibility
-    tls_buf_write_u16(record, body.len);
-
-    let body_p: raw i8 = body.buf;
-    i = 0;
-    while i < body.len {
-        let b = body_p[i];
-        if b < 0 { b = b + 256; }
-        tls_buf_write_u8(record, b);
-        i = i + 1;
-    }
-
-    return record;
+fn tls_raw_get_u24(p: raw i8, idx: i64) -> i64 {
+    return crypto_get_u8(p, idx) * 65536 + crypto_get_u8(p, idx + 1) * 256 + crypto_get_u8(p, idx + 2);
 }
 
 // ----------------------------------------------------------------------------
-// TLS Record Parsing
+// ASN.1 DER TLV Parser, X.509 Verifier & Minimal DER Cert Generator
+// ----------------------------------------------------------------------------
+
+class DerElem {
+    tag: i64;
+    val_off: i64;
+    val_len: i64;
+    next_off: i64;
+}
+
+fn der_read_elem(data: raw i8, off: i64, limit: i64) -> DerElem {
+    if data == nil || off < 0 || off + 2 > limit { return nil; }
+    let tag = crypto_get_u8(data, off);
+    let lb = crypto_get_u8(data, off + 1);
+    let val_off = off + 2;
+    let val_len: i64 = 0;
+
+    if lb < 128 {
+        val_len = lb;
+    } else if lb == 128 {
+        return nil; // Indefinite length forbidden in DER
+    } else {
+        let nbytes = lb - 128;
+        if nbytes < 1 || nbytes > 4 || off + 2 + nbytes > limit {
+            return nil;
+        }
+        let first_len_b = crypto_get_u8(data, off + 2);
+        if first_len_b == 0 {
+            return nil; // Non-canonical DER length
+        }
+        let i: i64 = 0;
+        while i < nbytes {
+            val_len = val_len * 256 + crypto_get_u8(data, off + 2 + i);
+            i = i + 1;
+        }
+        if val_len < 128 {
+            return nil; // Non-canonical long form
+        }
+        val_off = off + 2 + nbytes;
+    }
+
+    if val_len < 0 || val_off + val_len > limit {
+        return nil;
+    }
+
+    return new DerElem {
+        tag: tag,
+        val_off: val_off,
+        val_len: val_len,
+        next_off: val_off + val_len
+    };
+}
+
+fn der_is_oid_ed25519(data: raw i8, el: DerElem) -> bool {
+    if el == nil || el.tag != 6 || el.val_len != 3 { return false; }
+    return crypto_get_u8(data, el.val_off) == 0x2B &&
+           crypto_get_u8(data, el.val_off + 1) == 0x65 &&
+           crypto_get_u8(data, el.val_off + 2) == 0x70;
+}
+
+fn der_is_oid_cn(data: raw i8, el: DerElem) -> bool {
+    if el == nil || el.tag != 6 || el.val_len != 3 { return false; }
+    return crypto_get_u8(data, el.val_off) == 0x55 &&
+           crypto_get_u8(data, el.val_off + 1) == 0x04 &&
+           crypto_get_u8(data, el.val_off + 2) == 0x03;
+}
+
+fn der_is_oid_san(data: raw i8, el: DerElem) -> bool {
+    if el == nil || el.tag != 6 || el.val_len != 3 { return false; }
+    return crypto_get_u8(data, el.val_off) == 0x55 &&
+           crypto_get_u8(data, el.val_off + 1) == 0x1D &&
+           crypto_get_u8(data, el.val_off + 2) == 0x11;
+}
+
+fn x509_ascii_lower(ch: i64) -> i64 {
+    if ch >= 65 && ch <= 90 { return ch + 32; }
+    return ch;
+}
+
+fn x509_match_dns(host: string, pat: raw i8, pat_len: i64) -> bool {
+    if host == nil || pat == nil || pat_len <= 0 { return false; }
+    let hlen = str_len(host);
+    if hlen <= 0 { return false; }
+
+    // Exact case-insensitive match
+    if hlen == pat_len {
+        let eq = true;
+        let i: i64 = 0;
+        while i < hlen && eq {
+            if x509_ascii_lower(str_char(host, i)) != x509_ascii_lower(crypto_get_u8(pat, i)) {
+                eq = false;
+            }
+            i = i + 1;
+        }
+        if eq { return true; }
+    }
+
+    // Wildcard *.domain match (single leftmost label)
+    if pat_len >= 3 && crypto_get_u8(pat, 0) == 42 && crypto_get_u8(pat, 1) == 46 {
+        let suffix_len = pat_len - 1; // includes leading '.'
+        if hlen > suffix_len {
+            let prefix_len = hlen - suffix_len;
+            let has_dot = false;
+            let i: i64 = 0;
+            while i < prefix_len {
+                if str_char(host, i) == 46 { has_dot = true; }
+                i = i + 1;
+            }
+            if !has_dot {
+                let eq = true;
+                i = 0;
+                while i < suffix_len && eq {
+                    if x509_ascii_lower(str_char(host, prefix_len + i)) != x509_ascii_lower(crypto_get_u8(pat, 1 + i)) {
+                        eq = false;
+                    }
+                    i = i + 1;
+                }
+                if eq { return true; }
+            }
+        }
+    }
+
+    return false;
+}
+
+fn x509_is_ipv4_str(s: string) -> bool {
+    if s == nil { return false; }
+    let len = str_len(s);
+    if len < 7 || len > 15 { return false; }
+    let dots: i64 = 0;
+    let i: i64 = 0;
+    while i < len {
+        let ch = str_char(s, i);
+        if ch == 46 { dots = dots + 1; }
+        else if ch < 48 || ch > 57 { return false; }
+        i = i + 1;
+    }
+    return dots == 3;
+}
+
+fn x509_match_ipv4(host: string, ip_bytes: raw i8, ip_len: i64) -> bool {
+    if ip_len != 4 || !x509_is_ipv4_str(host) { return false; }
+    let ip_u32 = net_ip_to_u32(host);
+    let b0 = ip_u32 % 256;
+    let b1 = (ip_u32 / 256) % 256;
+    let b2 = (ip_u32 / 65536) % 256;
+    let b3 = (ip_u32 / 16777216) % 256;
+    return crypto_get_u8(ip_bytes, 0) == b0 &&
+           crypto_get_u8(ip_bytes, 1) == b1 &&
+           crypto_get_u8(ip_bytes, 2) == b2 &&
+           crypto_get_u8(ip_bytes, 3) == b3;
+}
+
+fn x509_parse_time_yyyymmddhhmmss(data: raw i8, el: DerElem, out14: raw i8) -> bool {
+    if el == nil { return false; }
+    let p = data + el.val_off;
+    if el.tag == 0x17 { // UTCTime YYMMDDHHMMSSZ
+        if el.val_len != 13 || crypto_get_u8(p, 12) != 90 { return false; }
+        let i: i64 = 0;
+        while i < 12 {
+            let d = crypto_get_u8(p, i);
+            if d < 48 || d > 57 { return false; }
+            i = i + 1;
+        }
+        let yy = (crypto_get_u8(p, 0) - 48) * 10 + (crypto_get_u8(p, 1) - 48);
+        if yy >= 50 {
+            out14[0] = 49; out14[1] = 57; // "19"
+        } else {
+            out14[0] = 50; out14[1] = 48; // "20"
+        }
+        crypto_copy(out14 + 2, p, 12);
+        return true;
+    } else if el.tag == 0x18 { // GeneralizedTime YYYYMMDDHHMMSSZ
+        if el.val_len != 15 || crypto_get_u8(p, 14) != 90 { return false; }
+        let i: i64 = 0;
+        while i < 14 {
+            let d = crypto_get_u8(p, i);
+            if d < 48 || d > 57 { return false; }
+            i = i + 1;
+        }
+        crypto_copy(out14, p, 14);
+        return true;
+    }
+    return false;
+}
+
+fn x509_time14_le(a: raw i8, b: raw i8) -> bool {
+    let i: i64 = 0;
+    while i < 14 {
+        let ca = crypto_get_u8(a, i);
+        let cb = crypto_get_u8(b, i);
+        if ca < cb { return true; }
+        if ca > cb { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn x509_check_validity(data: raw i8, val_seq: DerElem) -> bool {
+    if val_seq == nil || val_seq.tag != 0x30 { return false; }
+    let nb = der_read_elem(data, val_seq.val_off, val_seq.next_off);
+    if nb == nil { return false; }
+    let na = der_read_elem(data, nb.next_off, val_seq.next_off);
+    if na == nil { return false; }
+
+    let t1: raw i8 = alloc_mem(14);
+    let t2: raw i8 = alloc_mem(14);
+    let tnow: raw i8 = alloc_mem(14);
+    let ok1 = x509_parse_time_yyyymmddhhmmss(data, nb, t1);
+    let ok2 = x509_parse_time_yyyymmddhhmmss(data, na, t2);
+    let valid = false;
+    if ok1 && ok2 {
+        let now_sec = time_now();
+        let days = now_sec / 86400;
+        let rem = now_sec % 86400;
+        if rem < 0 {
+            days = days - 1;
+            rem = rem + 86400;
+        }
+        let hh = rem / 3600;
+        let mm = (rem % 3600) / 60;
+        let ss = rem % 60;
+
+        let z = days + 719468;
+        let era = z / 146097;
+        if z < 0 { era = (z - 146096) / 146097; }
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = mp + 3;
+        if mp >= 10 { m = mp - 9; }
+        let year = y;
+        if m <= 2 { year = y + 1; }
+
+        if year >= 0 && year <= 9999 {
+            tnow[0] = 48 + (year / 1000) % 10;
+            tnow[1] = 48 + (year / 100) % 10;
+            tnow[2] = 48 + (year / 10) % 10;
+            tnow[3] = 48 + year % 10;
+            tnow[4] = 48 + (m / 10) % 10;
+            tnow[5] = 48 + m % 10;
+            tnow[6] = 48 + (d / 10) % 10;
+            tnow[7] = 48 + d % 10;
+            tnow[8] = 48 + (hh / 10) % 10;
+            tnow[9] = 48 + hh % 10;
+            tnow[10] = 48 + (mm / 10) % 10;
+            tnow[11] = 48 + mm % 10;
+            tnow[12] = 48 + (ss / 10) % 10;
+            tnow[13] = 48 + ss % 10;
+
+            valid = x509_time14_le(t1, t2) &&
+                    x509_time14_le(t1, tnow) &&
+                    x509_time14_le(tnow, t2);
+        }
+    }
+    free_mem(t1);
+    free_mem(t2);
+    free_mem(tnow);
+    return valid;
+}
+
+class X509CertInfo {
+    valid: bool;
+    pubkey32: raw i8;
+    cn_present: bool;
+    cn_matched: bool;
+    san_present: bool;
+    san_matched: bool;
+    sig_verified: bool;
+
+    deinit {
+        if self.pubkey32 != nil {
+            free_mem(self.pubkey32);
+            self.pubkey32 = nil;
+        }
+    }
+}
+
+fn x509_parse_and_verify(der: raw i8, der_len: i64, host: string, ca_pk32: raw i8) -> X509CertInfo {
+    let info = new X509CertInfo {
+        valid: false,
+        pubkey32: alloc_mem(32),
+        cn_present: false,
+        cn_matched: false,
+        san_present: false,
+        san_matched: false,
+        sig_verified: false
+    };
+    crypto_zero(info.pubkey32, 32);
+
+    let cert_seq = der_read_elem(der, 0, der_len);
+    if cert_seq == nil || cert_seq.tag != 0x30 { return info; }
+
+    let tbs_start = cert_seq.val_off;
+    let tbs_el = der_read_elem(der, tbs_start, cert_seq.next_off);
+    if tbs_el == nil || tbs_el.tag != 0x30 { return info; }
+    let tbs_total_len = tbs_el.next_off - tbs_start;
+
+    let sig_alg = der_read_elem(der, tbs_el.next_off, cert_seq.next_off);
+    if sig_alg == nil || sig_alg.tag != 0x30 { return info; }
+    let sig_alg_oid = der_read_elem(der, sig_alg.val_off, sig_alg.next_off);
+    if !der_is_oid_ed25519(der, sig_alg_oid) { return info; }
+
+    let sig_bits = der_read_elem(der, sig_alg.next_off, cert_seq.next_off);
+    if sig_bits == nil || sig_bits.tag != 0x03 || sig_bits.val_len != 65 { return info; }
+    if crypto_get_u8(der, sig_bits.val_off) != 0 { return info; }
+    let sig64 = der + sig_bits.val_off + 1;
+
+    // Parse tbsCertificate fields
+    let cur = der_read_elem(der, tbs_el.val_off, tbs_el.next_off);
+    if cur == nil { return info; }
+    if cur.tag == 0xA0 {
+        cur = der_read_elem(der, cur.next_off, tbs_el.next_off);
+        if cur == nil { return info; }
+    }
+    // serialNumber (INTEGER)
+    if cur.tag != 0x02 { return info; }
+    // tbs.signature AlgorithmIdentifier
+    let tbs_sig = der_read_elem(der, cur.next_off, tbs_el.next_off);
+    if tbs_sig == nil || tbs_sig.tag != 0x30 { return info; }
+    let tbs_sig_oid = der_read_elem(der, tbs_sig.val_off, tbs_sig.next_off);
+    if !der_is_oid_ed25519(der, tbs_sig_oid) { return info; }
+
+    // issuer
+    let issuer = der_read_elem(der, tbs_sig.next_off, tbs_el.next_off);
+    if issuer == nil || issuer.tag != 0x30 { return info; }
+
+    // validity
+    let validity = der_read_elem(der, issuer.next_off, tbs_el.next_off);
+    if !x509_check_validity(der, validity) { return info; }
+
+    // subject
+    let subject = der_read_elem(der, validity.next_off, tbs_el.next_off);
+    if subject == nil || subject.tag != 0x30 { return info; }
+    let rdn_off = subject.val_off;
+    while rdn_off < subject.next_off {
+        let rdn_set = der_read_elem(der, rdn_off, subject.next_off);
+        if rdn_set == nil { return info; }
+        let atv_off = rdn_set.val_off;
+        while atv_off < rdn_set.next_off {
+            let atv = der_read_elem(der, atv_off, rdn_set.next_off);
+            if atv == nil { return info; }
+            if atv.tag == 0x30 {
+                let oid = der_read_elem(der, atv.val_off, atv.next_off);
+                if oid != nil {
+                    let val = der_read_elem(der, oid.next_off, atv.next_off);
+                    if der_is_oid_cn(der, oid) && val != nil {
+                        info.cn_present = true;
+                        if x509_match_dns(host, der + val.val_off, val.val_len) {
+                            info.cn_matched = true;
+                        }
+                    }
+                }
+            }
+            atv_off = atv.next_off;
+        }
+        rdn_off = rdn_set.next_off;
+    }
+
+    // subjectPublicKeyInfo
+    let spki = der_read_elem(der, subject.next_off, tbs_el.next_off);
+    if spki == nil || spki.tag != 0x30 { return info; }
+    let spki_alg = der_read_elem(der, spki.val_off, spki.next_off);
+    if spki_alg == nil || spki_alg.tag != 0x30 { return info; }
+    let spki_oid = der_read_elem(der, spki_alg.val_off, spki_alg.next_off);
+    if !der_is_oid_ed25519(der, spki_oid) { return info; }
+    let spki_bits = der_read_elem(der, spki_alg.next_off, spki.next_off);
+    if spki_bits == nil || spki_bits.tag != 0x03 || spki_bits.val_len != 33 { return info; }
+    if crypto_get_u8(der, spki_bits.val_off) != 0 { return info; }
+    crypto_copy(info.pubkey32, der + spki_bits.val_off + 1, 32);
+
+    // Optional extensions [3] (tag 0xA3)
+    let ext_off = spki.next_off;
+    while ext_off < tbs_el.next_off {
+        let opt = der_read_elem(der, ext_off, tbs_el.next_off);
+        if opt == nil { return info; }
+        if opt.tag == 0xA3 {
+            let exts_seq = der_read_elem(der, opt.val_off, opt.next_off);
+            if exts_seq == nil || exts_seq.tag != 0x30 { return info; }
+            let e_off = exts_seq.val_off;
+            while e_off < exts_seq.next_off {
+                let ext = der_read_elem(der, e_off, exts_seq.next_off);
+                if ext == nil || ext.tag != 0x30 { return info; }
+                let e_oid = der_read_elem(der, ext.val_off, ext.next_off);
+                if der_is_oid_san(der, e_oid) {
+                    let next_f = der_read_elem(der, e_oid.next_off, ext.next_off);
+                    if next_f != nil && next_f.tag == 0x01 { // critical BOOLEAN
+                        next_f = der_read_elem(der, next_f.next_off, ext.next_off);
+                    }
+                    if next_f != nil && next_f.tag == 0x04 {
+                        info.san_present = true;
+                        let gn_seq = der_read_elem(der, next_f.val_off, next_f.next_off);
+                        if gn_seq != nil && gn_seq.tag == 0x30 {
+                            let g_off = gn_seq.val_off;
+                            while g_off < gn_seq.next_off {
+                                let gn = der_read_elem(der, g_off, gn_seq.next_off);
+                                if gn == nil { return info; }
+                                if gn.tag == 0x82 { // dNSName
+                                    if x509_match_dns(host, der + gn.val_off, gn.val_len) {
+                                        info.san_matched = true;
+                                    }
+                                } else if gn.tag == 0x87 { // iPAddress
+                                    if x509_match_ipv4(host, der + gn.val_off, gn.val_len) {
+                                        info.san_matched = true;
+                                    }
+                                }
+                                g_off = gn.next_off;
+                            }
+                        }
+                    }
+                }
+                e_off = ext.next_off;
+            }
+        }
+        ext_off = opt.next_off;
+    }
+
+    if ca_pk32 != nil {
+        info.sig_verified = ed25519_verify(ca_pk32, der + tbs_start, tbs_total_len, sig64);
+        if !info.sig_verified {
+            return info;
+        }
+    }
+
+    if host != nil && str_len(host) > 0 {
+        if info.san_present {
+            if !info.san_matched { return info; }
+        } else if info.cn_present {
+            if !info.cn_matched { return info; }
+        }
+    }
+
+    info.valid = true;
+    return info;
+}
+
+// DER encoding helpers for minimal X.509 v3 Ed25519 certificate generation
+fn der_write_tlv_len(tb: TlsBuffer, len: i64) {
+    if len < 128 {
+        tls_buf_write_u8(tb, len);
+    } else if len < 256 {
+        tls_buf_write_u8(tb, 0x81);
+        tls_buf_write_u8(tb, len);
+    } else {
+        tls_buf_write_u8(tb, 0x82);
+        tls_buf_write_u16(tb, len);
+    }
+}
+
+fn der_wrap_tag(tag: i64, content: TlsBuffer, out: TlsBuffer) {
+    tls_buf_write_u8(out, tag);
+    der_write_tlv_len(out, content.len);
+    tls_buf_write_buf(out, content);
+}
+
+fn der_write_ed25519_alg_id(out: TlsBuffer) {
+    // SEQUENCE { OID 1.3.101.112 } = 30 05 06 03 2B 65 70
+    tls_buf_write_u8(out, 0x30);
+    tls_buf_write_u8(out, 0x05);
+    tls_buf_write_u8(out, 0x06);
+    tls_buf_write_u8(out, 0x03);
+    tls_buf_write_u8(out, 0x2B);
+    tls_buf_write_u8(out, 0x65);
+    tls_buf_write_u8(out, 0x70);
+}
+
+fn der_write_name_cn(cn: string, out: TlsBuffer) {
+    let cn_len = str_len(cn);
+    let inner = tls_buf_new(cn_len + 16);
+    // OID 2.5.4.3 = 06 03 55 04 03
+    tls_buf_write_u8(inner, 0x06);
+    tls_buf_write_u8(inner, 0x03);
+    tls_buf_write_u8(inner, 0x55);
+    tls_buf_write_u8(inner, 0x04);
+    tls_buf_write_u8(inner, 0x03);
+    // UTF8String
+    tls_buf_write_u8(inner, 0x0C);
+    der_write_tlv_len(inner, cn_len);
+    tls_buf_write_bytes(inner, cn, cn_len);
+
+    let atv = tls_buf_new(inner.len + 8);
+    der_wrap_tag(0x30, inner, atv);
+    let rdn = tls_buf_new(atv.len + 8);
+    der_wrap_tag(0x31, atv, rdn);
+    der_wrap_tag(0x30, rdn, out);
+
+    tls_buf_free(inner);
+    tls_buf_free(atv);
+    tls_buf_free(rdn);
+}
+
+fn x509_create_ed25519_cert(cn_host: string, subject_pk32: raw i8, issuer_sk32: raw i8, out_der: TlsBuffer) {
+    let tbs_body = tls_buf_new(512);
+
+    // [0] EXPLICIT version = v3 (2): A0 03 02 01 02
+    tls_buf_write_u8(tbs_body, 0xA0); tls_buf_write_u8(tbs_body, 0x03);
+    tls_buf_write_u8(tbs_body, 0x02); tls_buf_write_u8(tbs_body, 0x01); tls_buf_write_u8(tbs_body, 0x02);
+
+    // serialNumber INTEGER 1: 02 01 01
+    tls_buf_write_u8(tbs_body, 0x02); tls_buf_write_u8(tbs_body, 0x01); tls_buf_write_u8(tbs_body, 0x01);
+
+    // signature AlgorithmIdentifier
+    der_write_ed25519_alg_id(tbs_body);
+
+    // issuer Name
+    der_write_name_cn(cn_host, tbs_body);
+
+    // validity SEQUENCE { UTCTime "250101000000Z", UTCTime "350101000000Z" }
+    let val_body = tls_buf_new(32);
+    tls_buf_write_u8(val_body, 0x17); tls_buf_write_u8(val_body, 13);
+    tls_buf_write_bytes(val_body, "250101000000Z", 13);
+    tls_buf_write_u8(val_body, 0x17); tls_buf_write_u8(val_body, 13);
+    tls_buf_write_bytes(val_body, "350101000000Z", 13);
+    der_wrap_tag(0x30, val_body, tbs_body);
+    tls_buf_free(val_body);
+
+    // subject Name
+    der_write_name_cn(cn_host, tbs_body);
+
+    // subjectPublicKeyInfo
+    let spki_body = tls_buf_new(48);
+    der_write_ed25519_alg_id(spki_body);
+    tls_buf_write_u8(spki_body, 0x03);
+    tls_buf_write_u8(spki_body, 33);
+    tls_buf_write_u8(spki_body, 0x00);
+    tls_buf_write_raw(spki_body, subject_pk32, 32);
+    der_wrap_tag(0x30, spki_body, tbs_body);
+    tls_buf_free(spki_body);
+
+    // Extensions [3] -> SAN (2.5.29.17)
+    if cn_host != nil && str_len(cn_host) > 0 {
+        let gn_seq = tls_buf_new(64);
+        let hlen = str_len(cn_host);
+        if x509_is_ipv4_str(cn_host) {
+            // iPAddress [7]
+            let ip_u32 = net_ip_to_u32(cn_host);
+            tls_buf_write_u8(gn_seq, 0x87);
+            tls_buf_write_u8(gn_seq, 4);
+            tls_buf_write_u8(gn_seq, ip_u32 % 256);
+            tls_buf_write_u8(gn_seq, (ip_u32 / 256) % 256);
+            tls_buf_write_u8(gn_seq, (ip_u32 / 65536) % 256);
+            tls_buf_write_u8(gn_seq, (ip_u32 / 16777216) % 256);
+            // Also include localhost dNSName when 127.0.0.1
+            if str_eq(cn_host, "127.0.0.1") {
+                tls_buf_write_u8(gn_seq, 0x82);
+                tls_buf_write_u8(gn_seq, 9);
+                tls_buf_write_bytes(gn_seq, "localhost", 9);
+            }
+        } else {
+            tls_buf_write_u8(gn_seq, 0x82);
+            der_write_tlv_len(gn_seq, hlen);
+            tls_buf_write_bytes(gn_seq, cn_host, hlen);
+        }
+        let san_val = tls_buf_new(gn_seq.len + 8);
+        der_wrap_tag(0x30, gn_seq, san_val);
+
+        let ext_inner = tls_buf_new(san_val.len + 16);
+        tls_buf_write_u8(ext_inner, 0x06); tls_buf_write_u8(ext_inner, 0x03);
+        tls_buf_write_u8(ext_inner, 0x55); tls_buf_write_u8(ext_inner, 0x1D); tls_buf_write_u8(ext_inner, 0x11);
+        der_wrap_tag(0x04, san_val, ext_inner);
+
+        let ext_seq = tls_buf_new(ext_inner.len + 8);
+        der_wrap_tag(0x30, ext_inner, ext_seq);
+        let exts_seq = tls_buf_new(ext_seq.len + 8);
+        der_wrap_tag(0x30, ext_seq, exts_seq);
+        der_wrap_tag(0xA3, exts_seq, tbs_body);
+
+        tls_buf_free(gn_seq);
+        tls_buf_free(san_val);
+        tls_buf_free(ext_inner);
+        tls_buf_free(ext_seq);
+        tls_buf_free(exts_seq);
+    }
+
+    let tbs_der = tls_buf_new(tbs_body.len + 8);
+    der_wrap_tag(0x30, tbs_body, tbs_der);
+    tls_buf_free(tbs_body);
+
+    let sig64: raw i8 = alloc_mem(64);
+    ed25519_sign(issuer_sk32, tbs_der.buf, tbs_der.len, sig64);
+
+    let cert_body = tls_buf_new(tbs_der.len + 80);
+    tls_buf_write_buf(cert_body, tbs_der);
+    der_write_ed25519_alg_id(cert_body);
+    tls_buf_write_u8(cert_body, 0x03);
+    tls_buf_write_u8(cert_body, 65);
+    tls_buf_write_u8(cert_body, 0x00);
+    tls_buf_write_raw(cert_body, sig64, 64);
+
+    der_wrap_tag(0x30, cert_body, out_der);
+
+    tls_buf_free(tbs_der);
+    tls_buf_free(cert_body);
+    free_mem(sig64);
+}
+
+// ----------------------------------------------------------------------------
+// TLS Record Parsing Helpers (Backwards Compatible + Binary-Safe)
 // ----------------------------------------------------------------------------
 
 class TlsRecord {
@@ -240,25 +797,18 @@ fn tls_parse_record_buf(tb: TlsBuffer, offset: i64) -> TlsRecord {
     if tb == nil || offset + 5 > tb.len {
         return nil;
     }
-
     let b0 = tls_buf_get_u8(tb, offset);
     let b1 = tls_buf_get_u8(tb, offset + 1);
     let b2 = tls_buf_get_u8(tb, offset + 2);
     let b3 = tls_buf_get_u8(tb, offset + 3);
     let b4 = tls_buf_get_u8(tb, offset + 4);
-
     let ver = b1 * 256 + b2;
     let plen = b3 * 256 + b4;
 
     let payload = "";
     if offset + 5 + plen <= tb.len {
         let p_mem: raw i8 = alloc_mem(plen + 1);
-        let src_p: raw i8 = tb.buf;
-        let i: i64 = 0;
-        while i < plen {
-            p_mem[i] = src_p[offset + 5 + i];
-            i = i + 1;
-        }
+        crypto_copy(p_mem, tb.buf + offset + 5, plen);
         p_mem[plen] = 0;
         payload = p_mem;
     }
@@ -273,24 +823,18 @@ fn tls_parse_record_buf(tb: TlsBuffer, offset: i64) -> TlsRecord {
 
 fn tls_parse_record(raw_str: string, offset: i64) -> TlsRecord {
     let len = str_len(raw_str);
-    if offset + 5 > len {
-        return nil;
-    }
-
+    if offset + 5 > len { return nil; }
     let b0 = str_char(raw_str, offset);
     let b1 = str_char(raw_str, offset + 1);
     let b2 = str_char(raw_str, offset + 2);
     let b3 = str_char(raw_str, offset + 3);
     let b4 = str_char(raw_str, offset + 4);
-
     let ver = b1 * 256 + b2;
     let plen = b3 * 256 + b4;
-
     let payload = "";
     if offset + 5 + plen <= len {
         payload = str_sub(raw_str, offset + 5, plen);
     }
-
     return new TlsRecord {
         content_type: b0,
         version: ver,
@@ -300,7 +844,57 @@ fn tls_parse_record(raw_str: string, offset: i64) -> TlsRecord {
 }
 
 // ----------------------------------------------------------------------------
-// TlsStream: Encrypted / Framed TLS Stream
+// Low-Level Exact TCP Record I/O & AEAD Record Framing
+// ----------------------------------------------------------------------------
+
+fn tls_send_exact(tcp: TcpStream, data: raw i8, len: i64) -> bool {
+    if tcp == nil || tcp.fd < 0 || data == nil || len < 0 { return false; }
+    let sent: i64 = 0;
+    while sent < len {
+        let n = net_send(tcp.fd, data + sent, len - sent);
+        if n <= 0 { return false; }
+        sent = sent + n;
+    }
+    return true;
+}
+
+fn tls_recv_exact(tcp: TcpStream, out: raw i8, len: i64) -> bool {
+    if tcp == nil || tcp.fd < 0 || out == nil || len < 0 { return false; }
+    let got: i64 = 0;
+    while got < len {
+        let n = net_recv(tcp.fd, out + got, len - got);
+        if n <= 0 { return false; }
+        got = got + n;
+    }
+    return true;
+}
+
+fn tls_compute_nonce(iv12: raw i8, seq: i64, out_nonce12: raw i8) {
+    crypto_copy(out_nonce12, iv12, 12);
+    // XOR 64-bit big-endian seq into bytes 4..11
+    let s = seq;
+    let i: i64 = 11;
+    while i >= 4 && s > 0 {
+        let b = s % 256;
+        out_nonce12[i] = crypto_xor8(crypto_get_u8(out_nonce12, i), b);
+        s = s / 256;
+        i = i - 1;
+    }
+}
+
+fn tls_send_plain_record(tcp: TcpStream, content_type: i64, ver: i64, payload: TlsBuffer) -> bool {
+    let rec = tls_buf_new(5 + payload.len);
+    tls_buf_write_u8(rec, content_type);
+    tls_buf_write_u16(rec, ver);
+    tls_buf_write_u16(rec, payload.len);
+    tls_buf_write_buf(rec, payload);
+    let ok = tls_send_exact(tcp, rec.buf, rec.len);
+    tls_buf_free(rec);
+    return ok;
+}
+
+// ----------------------------------------------------------------------------
+// TlsStream State & Key Schedule
 // ----------------------------------------------------------------------------
 
 class TlsStream {
@@ -308,115 +902,1134 @@ class TlsStream {
     host: string;
     port: i64;
     is_handshake_done: bool;
+    is_closed: bool;
     negotiated_ver: i64;
     rx_buf: string;
 
+    send_key: raw i8; // 32 bytes
+    send_iv: raw i8;  // 12 bytes
+    send_seq: i64;
+
+    recv_key: raw i8; // 32 bytes
+    recv_iv: raw i8;  // 12 bytes
+    recv_seq: i64;
+
+    app_rx: TlsBuffer;
+
     deinit {
-        if this.tcp != nil {
-            tcp_close(this.tcp);
-            this.tcp = nil;
+        if self.send_key != nil { crypto_zero(self.send_key, 32); free_mem(self.send_key); self.send_key = nil; }
+        if self.send_iv != nil { crypto_zero(self.send_iv, 12); free_mem(self.send_iv); self.send_iv = nil; }
+        if self.recv_key != nil { crypto_zero(self.recv_key, 32); free_mem(self.recv_key); self.recv_key = nil; }
+        if self.recv_iv != nil { crypto_zero(self.recv_iv, 12); free_mem(self.recv_iv); self.recv_iv = nil; }
+        if self.app_rx != nil { tls_buf_free(self.app_rx); self.app_rx = nil; }
+        if self.tcp != nil {
+            tcp_close(self.tcp);
+            self.tcp = nil;
         }
     }
 }
 
-// Establish TLS connection to remote host:port (default 443)
-fn tls_connect(host: string, port: i64) -> TlsStream {
+fn tls_stream_new(tcp: TcpStream, host: string, port: i64) -> TlsStream {
+    return new TlsStream {
+        tcp: tcp,
+        host: host,
+        port: port,
+        is_handshake_done: false,
+        is_closed: false,
+        negotiated_ver: tls_ver_1_3(),
+        rx_buf: "",
+        send_key: alloc_mem(32),
+        send_iv: alloc_mem(12),
+        send_seq: 0,
+        recv_key: alloc_mem(32),
+        recv_iv: alloc_mem(12),
+        recv_seq: 0,
+        app_rx: tls_buf_new(256)
+    };
+}
+
+fn tls_send_encrypted_record(stream: TlsStream, inner_type: i64, data: raw i8, len: i64) -> bool {
+    if stream == nil || stream.tcp == nil { return false; }
+    let inner_len = len + 1;
+    let ct_len = inner_len + 16;
+
+    let inner: raw i8 = alloc_mem(inner_len);
+    if len > 0 { crypto_copy(inner, data, len); }
+    inner[len] = inner_type % 256;
+
+    let rec: raw i8 = alloc_mem(5 + ct_len);
+    rec[0] = 23; // Application Data outer wrapper
+    rec[1] = 3;
+    rec[2] = 3;  // 0x0303
+    rec[3] = (ct_len / 256) % 256;
+    rec[4] = ct_len % 256;
+
+    let nonce: raw i8 = alloc_mem(12);
+    tls_compute_nonce(stream.send_iv, stream.send_seq, nonce);
+    chacha20_poly1305_seal(stream.send_key, nonce, crypto_slice(rec, 5), crypto_slice(inner, inner_len), rec + 5);
+    stream.send_seq = stream.send_seq + 1;
+
+    let ok = tls_send_exact(stream.tcp, rec, 5 + ct_len);
+
+    crypto_zero(inner, inner_len);
+    crypto_zero(nonce, 12);
+    free_mem(inner);
+    free_mem(rec);
+    free_mem(nonce);
+    return ok;
+}
+
+// Decrypts next non-CCS TLS record into `out_inner` and returns inner_content_type (or -1 on error, 0 on EOF/close_notify)
+fn tls_recv_encrypted_record(stream: TlsStream, out_inner: TlsBuffer) -> i64 {
+    if stream == nil || stream.tcp == nil { return 0 - 1; }
+    let hdr: raw i8 = alloc_mem(5);
+
+    while true {
+        if !tls_recv_exact(stream.tcp, hdr, 5) {
+            free_mem(hdr);
+            return 0 - 1;
+        }
+        let rtype = crypto_get_u8(hdr, 0);
+        let rlen = crypto_get_u8(hdr, 3) * 256 + crypto_get_u8(hdr, 4);
+
+        if rtype == 20 {
+            // ChangeCipherSpec middlebox compat: read and skip
+            if rlen <= 0 || rlen > 256 { free_mem(hdr); return 0 - 1; }
+            let skip: raw i8 = alloc_mem(rlen);
+            let ok_s = tls_recv_exact(stream.tcp, skip, rlen);
+            free_mem(skip);
+            if !ok_s { free_mem(hdr); return 0 - 1; }
+        } else if rtype == 21 {
+            // Unencrypted alert
+            if rlen >= 2 && rlen <= 64 {
+                let abuf: raw i8 = alloc_mem(rlen);
+                tls_recv_exact(stream.tcp, abuf, rlen);
+                free_mem(abuf);
+            }
+            free_mem(hdr);
+            return 0 - 1;
+        } else if rtype == 23 {
+            if rlen < 17 || rlen > 16384 + 256 {
+                free_mem(hdr);
+                return 0 - 1;
+            }
+            let ct: raw i8 = alloc_mem(rlen);
+            if !tls_recv_exact(stream.tcp, ct, rlen) {
+                free_mem(ct);
+                free_mem(hdr);
+                return 0 - 1;
+            }
+            let pt: raw i8 = alloc_mem(rlen);
+            let nonce: raw i8 = alloc_mem(12);
+            tls_compute_nonce(stream.recv_iv, stream.recv_seq, nonce);
+            let pt_len = chacha20_poly1305_open(stream.recv_key, nonce, crypto_slice(hdr, 5), crypto_slice(ct, rlen), pt);
+            crypto_zero(nonce, 12);
+            free_mem(nonce);
+            free_mem(ct);
+
+            if pt_len <= 0 {
+                free_mem(pt);
+                free_mem(hdr);
+                return 0 - 1;
+            }
+            stream.recv_seq = stream.recv_seq + 1;
+
+            // Strip trailing zero padding (RFC 8446 §5.4)
+            let end_idx = pt_len - 1;
+            while end_idx >= 0 && crypto_get_u8(pt, end_idx) == 0 {
+                end_idx = end_idx - 1;
+            }
+            if end_idx < 0 {
+                free_mem(pt);
+                free_mem(hdr);
+                return 0 - 1;
+            }
+            let inner_type = crypto_get_u8(pt, end_idx);
+            tls_buf_clear(out_inner);
+            if end_idx > 0 {
+                tls_buf_write_raw(out_inner, pt, end_idx);
+            }
+            crypto_zero(pt, pt_len);
+            free_mem(pt);
+            free_mem(hdr);
+            return inner_type;
+        } else {
+            free_mem(hdr);
+            return 0 - 1;
+        }
+    }
+    free_mem(hdr);
+    return 0 - 1;
+}
+
+// Reads one complete TLS handshake message from encrypted `hs_rx` queue
+class TlsHsMsg {
+    msg_type: i64;
+    raw_msg: TlsBuffer; // full 4-byte header + body
+}
+
+fn tls_read_enc_hs_msg(stream: TlsStream, hs_rx: TlsBuffer) -> TlsHsMsg {
+    let rec_buf = tls_buf_new(512);
+    while hs_rx.len < 4 {
+        let itype = tls_recv_encrypted_record(stream, rec_buf);
+        if itype != 22 {
+            tls_buf_free(rec_buf);
+            return nil;
+        }
+        tls_buf_write_buf(hs_rx, rec_buf);
+    }
+    let mtype = tls_buf_get_u8(hs_rx, 0);
+    let mlen = tls_buf_get_u24(hs_rx, 1);
+    let total = 4 + mlen;
+    if total > 65536 {
+        tls_buf_free(rec_buf);
+        return nil;
+    }
+    while hs_rx.len < total {
+        let itype = tls_recv_encrypted_record(stream, rec_buf);
+        if itype != 22 {
+            tls_buf_free(rec_buf);
+            return nil;
+        }
+        tls_buf_write_buf(hs_rx, rec_buf);
+    }
+    tls_buf_free(rec_buf);
+
+    let msg_buf = tls_buf_new(total);
+    tls_buf_write_raw(msg_buf, hs_rx.buf, total);
+    tls_buf_consume(hs_rx, total);
+    return new TlsHsMsg { msg_type: mtype, raw_msg: msg_buf };
+}
+
+fn tls_build_cv_input(transcript_hash32: raw i8, is_server: bool, out130: raw i8) {
+    let i: i64 = 0;
+    while i < 64 {
+        out130[i] = 32; // ' '
+        i = i + 1;
+    }
+    let ctx_str = "TLS 1.3, server CertificateVerify";
+    if !is_server {
+        ctx_str = "TLS 1.3, client CertificateVerify";
+    }
+    i = 0;
+    while i < 33 {
+        out130[64 + i] = str_char(ctx_str, i);
+        i = i + 1;
+    }
+    out130[97] = 0;
+    crypto_copy(out130 + 98, transcript_hash32, 32);
+}
+
+// ----------------------------------------------------------------------------
+// TLS 1.3 ClientHandshake Messages & Connect
+// ----------------------------------------------------------------------------
+
+fn tls_build_client_hello_13(host: string, client_pub32: raw i8, out_hs: TlsBuffer) {
+    tls_buf_clear(out_hs);
+    tls_buf_write_u8(out_hs, 1); // ClientHello
+    let hs_len_pos = out_hs.len;
+    tls_buf_write_u24(out_hs, 0);
+
+    // legacy_version = 0x0303
+    tls_buf_write_u16(out_hs, 0x0303);
+
+    // random (32 bytes OS CSPRNG)
+    let rnd: raw i8 = alloc_mem(32);
+    if crypto_random_bytes(rnd, 32) != 0 {
+        free_mem(rnd);
+        tls_buf_clear(out_hs);
+        return;
+    }
+    tls_buf_write_raw(out_hs, rnd, 32);
+
+    // legacy_session_id (32 bytes OS CSPRNG)
+    if crypto_random_bytes(rnd, 32) != 0 {
+        free_mem(rnd);
+        tls_buf_clear(out_hs);
+        return;
+    }
+    tls_buf_write_u8(out_hs, 32);
+    tls_buf_write_raw(out_hs, rnd, 32);
+    free_mem(rnd);
+
+    // cipher_suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+    tls_buf_write_u16(out_hs, 2);
+    tls_buf_write_u16(out_hs, 0x1303);
+
+    // legacy_compression_methods: 0x00
+    tls_buf_write_u8(out_hs, 1);
+    tls_buf_write_u8(out_hs, 0);
+
+    // Extensions
+    let ext = tls_buf_new(256);
+
+    // SNI (0x0000)
+    if host != nil && str_len(host) > 0 && !x509_is_ipv4_str(host) {
+        let hlen = str_len(host);
+        tls_buf_write_u16(ext, 0x0000);
+        tls_buf_write_u16(ext, hlen + 5);
+        tls_buf_write_u16(ext, hlen + 3);
+        tls_buf_write_u8(ext, 0);
+        tls_buf_write_u16(ext, hlen);
+        tls_buf_write_bytes(ext, host, hlen);
+    }
+
+    // supported_versions (0x002B): TLS 1.3 (0x0304)
+    tls_buf_write_u16(ext, 0x002B);
+    tls_buf_write_u16(ext, 3);
+    tls_buf_write_u8(ext, 2);
+    tls_buf_write_u16(ext, 0x0304);
+
+    // supported_groups (0x000A): X25519 (0x001D)
+    tls_buf_write_u16(ext, 0x000A);
+    tls_buf_write_u16(ext, 4);
+    tls_buf_write_u16(ext, 2);
+    tls_buf_write_u16(ext, 0x001D);
+
+    // signature_algorithms (0x000D): Ed25519 (0x0807)
+    tls_buf_write_u16(ext, 0x000D);
+    tls_buf_write_u16(ext, 4);
+    tls_buf_write_u16(ext, 2);
+    tls_buf_write_u16(ext, 0x0807);
+
+    // key_share (0x0033): X25519 (0x001D) + 32-byte client_pub32
+    tls_buf_write_u16(ext, 0x0033);
+    tls_buf_write_u16(ext, 38);
+    tls_buf_write_u16(ext, 36);
+    tls_buf_write_u16(ext, 0x001D);
+    tls_buf_write_u16(ext, 32);
+    tls_buf_write_raw(ext, client_pub32, 32);
+
+    tls_buf_write_u16(out_hs, ext.len);
+    tls_buf_write_buf(out_hs, ext);
+    tls_buf_free(ext);
+
+    let payload_len = out_hs.len - 4;
+    out_hs.buf[hs_len_pos] = (payload_len / 65536) % 256;
+    out_hs.buf[hs_len_pos + 1] = (payload_len / 256) % 256;
+    out_hs.buf[hs_len_pos + 2] = payload_len % 256;
+}
+
+// Keep legacy helper for backwards compatibility
+fn tls_build_client_hello(host: string) -> TlsBuffer {
+    let priv32: raw i8 = alloc_mem(32);
+    let pub32: raw i8 = alloc_mem(32);
+    crypto_random_bytes(priv32, 32);
+    x25519_base(pub32, priv32);
+    let hs = tls_buf_new(512);
+    tls_build_client_hello_13(host, pub32, hs);
+    let rec = tls_buf_new(hs.len + 5);
+    tls_buf_write_u8(rec, tls_record_handshake());
+    tls_buf_write_u16(rec, 0x0301);
+    tls_buf_write_u16(rec, hs.len);
+    tls_buf_write_buf(rec, hs);
+    crypto_zero(priv32, 32);
+    free_mem(priv32);
+    free_mem(pub32);
+    tls_buf_free(hs);
+    return rec;
+}
+
+fn tls_parse_server_hello(sh: TlsBuffer, out_server_pub32: raw i8) -> bool {
+    if sh == nil || sh.len < 44 { return false; }
+    if tls_buf_get_u8(sh, 0) != 2 { return false; } // ServerHello
+    let sid_len = tls_buf_get_u8(sh, 38);
+    let pos = 39 + sid_len;
+    if pos + 5 > sh.len { return false; }
+
+    let cipher = tls_buf_get_u16(sh, pos);
+    if cipher != 0x1303 { return false; }
+    pos = pos + 3; // cipher(2) + comp(1)
+
+    let ext_total = tls_buf_get_u16(sh, pos);
+    pos = pos + 2;
+    if pos + ext_total > sh.len { return false; }
+    let ext_end = pos + ext_total;
+
+    let got_ver = false;
+    let got_ks = false;
+    while pos + 4 <= ext_end {
+        let etype = tls_buf_get_u16(sh, pos);
+        let elen = tls_buf_get_u16(sh, pos + 2);
+        pos = pos + 4;
+        if pos + elen > ext_end { return false; }
+
+        if etype == 0x002B && elen == 2 {
+            if tls_buf_get_u16(sh, pos) == 0x0304 { got_ver = true; }
+        } else if etype == 0x0033 && elen >= 36 {
+            let grp = tls_buf_get_u16(sh, pos);
+            let klen = tls_buf_get_u16(sh, pos + 2);
+            if grp == 0x001D && klen == 32 && pos + 4 + 32 <= ext_end {
+                crypto_copy(out_server_pub32, sh.buf + pos + 4, 32);
+                got_ks = true;
+            }
+        }
+        pos = pos + elen;
+    }
+    return got_ver && got_ks;
+}
+
+fn tls_connect_with_ca(host: string, port: i64, ca_pubkey32: raw i8) -> TlsStream {
     let p = port;
     if p <= 0 { p = 443; }
 
     let tcp = tcp_connect(host, p);
-    if tcp == nil {
+    if tcp == nil { return nil; }
+
+    let stream = tls_stream_new(tcp, host, p);
+    let transcript = tls_buf_new(2048);
+
+    // 1. Ephemeral X25519 keypair + ClientHello
+    let cli_priv: raw i8 = alloc_mem(32);
+    let cli_pub: raw i8 = alloc_mem(32);
+    if crypto_random_bytes(cli_priv, 32) != 0 {
+        free_mem(cli_priv); free_mem(cli_pub); tls_buf_free(transcript);
+        tcp_close(tcp);
         return nil;
     }
+    x25519_base(cli_pub, cli_priv);
 
-    let stream = new TlsStream {
-        tcp: tcp,
-        host: host,
-        port: p,
-        is_handshake_done: false,
-        negotiated_ver: tls_ver_1_3(),
-        rx_buf: ""
-    };
+    let ch = tls_buf_new(512);
+    tls_build_client_hello_13(host, cli_pub, ch);
+    if ch.len == 0 || !tls_send_plain_record(tcp, 22, 0x0301, ch) {
+        crypto_zero(cli_priv, 32); free_mem(cli_priv); free_mem(cli_pub);
+        tls_buf_free(ch); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+    tls_buf_write_buf(transcript, ch);
+    tls_buf_free(ch);
 
-    // Build and send ClientHello
-    let ch_packet = tls_build_client_hello(host);
-    let sent = tcp_send_bytes(tcp, ch_packet.buf, ch_packet.len);
-    if sent <= 0 {
+    // 2. Receive ServerHello
+    let hdr: raw i8 = alloc_mem(5);
+    let sh = tls_buf_new(256);
+    let got_sh = false;
+    while !got_sh {
+        if !tls_recv_exact(tcp, hdr, 5) {
+            crypto_zero(cli_priv, 32); free_mem(cli_priv); free_mem(cli_pub);
+            free_mem(hdr); tls_buf_free(sh); tls_buf_free(transcript);
+            tcp_close(tcp);
+            return nil;
+        }
+        let rtype = crypto_get_u8(hdr, 0);
+        let rlen = crypto_get_u8(hdr, 3) * 256 + crypto_get_u8(hdr, 4);
+        if rtype == 20 {
+            if rlen <= 0 || rlen > 256 {
+                crypto_zero(cli_priv, 32); free_mem(cli_priv); free_mem(cli_pub);
+                free_mem(hdr); tls_buf_free(sh); tls_buf_free(transcript);
+                tcp_close(tcp);
+                return nil;
+            }
+            let skip: raw i8 = alloc_mem(rlen);
+            let ok_s = tls_recv_exact(tcp, skip, rlen);
+            free_mem(skip);
+            if !ok_s {
+                crypto_zero(cli_priv, 32); free_mem(cli_priv); free_mem(cli_pub);
+                free_mem(hdr); tls_buf_free(sh); tls_buf_free(transcript);
+                tcp_close(tcp);
+                return nil;
+            }
+        } else if rtype == 22 && rlen >= 44 && rlen <= 16384 {
+            tls_buf_ensure(sh, rlen);
+            if !tls_recv_exact(tcp, sh.buf, rlen) {
+                crypto_zero(cli_priv, 32); free_mem(cli_priv); free_mem(cli_pub);
+                free_mem(hdr); tls_buf_free(sh); tls_buf_free(transcript);
+                tcp_close(tcp);
+                return nil;
+            }
+            sh.len = rlen;
+            got_sh = true;
+        } else {
+            crypto_zero(cli_priv, 32); free_mem(cli_priv); free_mem(cli_pub);
+            free_mem(hdr); tls_buf_free(sh); tls_buf_free(transcript);
+            tcp_close(tcp);
+            return nil;
+        }
+    }
+    free_mem(hdr);
+
+    let srv_pub: raw i8 = alloc_mem(32);
+    if !tls_parse_server_hello(sh, srv_pub) {
+        crypto_zero(cli_priv, 32); free_mem(cli_priv); free_mem(cli_pub);
+        free_mem(srv_pub); tls_buf_free(sh); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+    tls_buf_write_buf(transcript, sh);
+    tls_buf_free(sh);
+
+    // 3. Shared secret & Handshake Key Schedule
+    let shared: raw i8 = alloc_mem(32);
+    x25519(shared, cli_priv, srv_pub);
+    crypto_zero(cli_priv, 32);
+    free_mem(cli_priv); free_mem(cli_pub); free_mem(srv_pub);
+
+    let zeros32: raw i8 = alloc_mem(32);
+    crypto_zero(zeros32, 32);
+    if crypto_ct_eq(shared, zeros32, 32) {
+        free_mem(shared); free_mem(zeros32); tls_buf_free(transcript);
         tcp_close(tcp);
         return nil;
     }
 
-    // Read initial response to verify TLS greeting
-    let resp = tcp_recv(tcp, 2048);
-    if str_len(resp) >= 5 {
-        let rec = tls_parse_record(resp, 0);
-        if rec != nil {
-            if rec.content_type == tls_record_handshake() {
-                stream.is_handshake_done = true;
-                stream.negotiated_ver = rec.version;
-            } else if rec.content_type == tls_record_alert() {
-                stream.is_handshake_done = false;
-            }
-        }
-    } else {
-        stream.is_handshake_done = true;
+    let empty_hash: raw i8 = alloc_mem(32);
+    sha256_raw("", 0, empty_hash);
+
+    let early_secret: raw i8 = alloc_mem(32);
+    let derived1: raw i8 = alloc_mem(32);
+    let hs_secret: raw i8 = alloc_mem(32);
+    hkdf_extract(zeros32, 32, zeros32, 32, early_secret);
+    hkdf_expand_label32(early_secret, "derived", empty_hash, 32, derived1);
+    hkdf_extract(derived1, 32, shared, 32, hs_secret);
+    crypto_zero(shared, 32);
+    free_mem(shared); free_mem(early_secret); free_mem(derived1);
+
+    let ch_sh_hash: raw i8 = alloc_mem(32);
+    sha256_raw(transcript.buf, transcript.len, ch_sh_hash);
+
+    let c_hs_sec: raw i8 = alloc_mem(32);
+    let s_hs_sec: raw i8 = alloc_mem(32);
+    hkdf_expand_label32(hs_secret, "c hs traffic", ch_sh_hash, 32, c_hs_sec);
+    hkdf_expand_label32(hs_secret, "s hs traffic", ch_sh_hash, 32, s_hs_sec);
+    free_mem(ch_sh_hash);
+
+    let c_hs_key: raw i8 = alloc_mem(32);
+    let c_hs_iv: raw i8 = alloc_mem(12);
+    let c_fin_key: raw i8 = alloc_mem(32);
+    let s_fin_key: raw i8 = alloc_mem(32);
+
+    hkdf_expand_label32(c_hs_sec, "key", nil, 0, c_hs_key);
+    hkdf_expand_label12(c_hs_sec, "iv", nil, 0, c_hs_iv);
+    hkdf_expand_label32(c_hs_sec, "finished", nil, 0, c_fin_key);
+
+    hkdf_expand_label32(s_hs_sec, "key", nil, 0, stream.recv_key);
+    hkdf_expand_label12(s_hs_sec, "iv", nil, 0, stream.recv_iv);
+    hkdf_expand_label32(s_hs_sec, "finished", nil, 0, s_fin_key);
+    stream.recv_seq = 0;
+
+    free_mem(c_hs_sec); free_mem(s_hs_sec);
+
+    // 4. Encrypted Server Flight: EncryptedExtensions, Certificate, CertificateVerify, Finished
+    let hs_rx = tls_buf_new(2048);
+
+    // 4a. EncryptedExtensions
+    let m_ee = tls_read_enc_hs_msg(stream, hs_rx);
+    if m_ee == nil || m_ee.msg_type != 8 {
+        tls_buf_free(hs_rx); tls_buf_free(transcript);
+        free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_hs_key); free_mem(c_hs_iv); free_mem(c_fin_key); free_mem(s_fin_key);
+        tcp_close(tcp);
+        return nil;
+    }
+    tls_buf_write_buf(transcript, m_ee.raw_msg);
+    tls_buf_free(m_ee.raw_msg);
+
+    // 4b. Certificate
+    let m_cert = tls_read_enc_hs_msg(stream, hs_rx);
+    if m_cert == nil || m_cert.msg_type != 11 || m_cert.raw_msg.len < 12 {
+        tls_buf_free(hs_rx); tls_buf_free(transcript);
+        free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_hs_key); free_mem(c_hs_iv); free_mem(c_fin_key); free_mem(s_fin_key);
+        tcp_close(tcp);
+        return nil;
+    }
+    let ctx_len = tls_buf_get_u8(m_cert.raw_msg, 4);
+    let clist_off = 5 + ctx_len;
+    if clist_off + 6 > m_cert.raw_msg.len {
+        tls_buf_free(m_cert.raw_msg); tls_buf_free(hs_rx); tls_buf_free(transcript);
+        free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_hs_key); free_mem(c_hs_iv); free_mem(c_fin_key); free_mem(s_fin_key);
+        tcp_close(tcp);
+        return nil;
+    }
+    let cert0_len = tls_buf_get_u24(m_cert.raw_msg, clist_off + 3);
+    let cert0_off = clist_off + 6;
+    if cert0_len <= 0 || cert0_off + cert0_len > m_cert.raw_msg.len {
+        tls_buf_free(m_cert.raw_msg); tls_buf_free(hs_rx); tls_buf_free(transcript);
+        free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_hs_key); free_mem(c_hs_iv); free_mem(c_fin_key); free_mem(s_fin_key);
+        tcp_close(tcp);
+        return nil;
     }
 
+    let x509_info = x509_parse_and_verify(m_cert.raw_msg.buf + cert0_off, cert0_len, host, ca_pubkey32);
+    if !x509_info.valid {
+        tls_buf_free(m_cert.raw_msg); tls_buf_free(hs_rx); tls_buf_free(transcript);
+        free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_hs_key); free_mem(c_hs_iv); free_mem(c_fin_key); free_mem(s_fin_key);
+        tcp_close(tcp);
+        return nil;
+    }
+    let cert_pk32: raw i8 = alloc_mem(32);
+    crypto_copy(cert_pk32, x509_info.pubkey32, 32);
+    tls_buf_write_buf(transcript, m_cert.raw_msg);
+    tls_buf_free(m_cert.raw_msg);
+
+    // 4c. CertificateVerify
+    let m_cv = tls_read_enc_hs_msg(stream, hs_rx);
+    if m_cv == nil || m_cv.msg_type != 15 || m_cv.raw_msg.len != 4 + 4 + 64 {
+        free_mem(cert_pk32); tls_buf_free(hs_rx); tls_buf_free(transcript);
+        free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_hs_key); free_mem(c_hs_iv); free_mem(c_fin_key); free_mem(s_fin_key);
+        tcp_close(tcp);
+        return nil;
+    }
+    let sig_scheme = tls_buf_get_u16(m_cv.raw_msg, 4);
+    let sig_len = tls_buf_get_u16(m_cv.raw_msg, 6);
+    if sig_scheme != 0x0807 || sig_len != 64 {
+        tls_buf_free(m_cv.raw_msg); free_mem(cert_pk32); tls_buf_free(hs_rx); tls_buf_free(transcript);
+        free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_hs_key); free_mem(c_hs_iv); free_mem(c_fin_key); free_mem(s_fin_key);
+        tcp_close(tcp);
+        return nil;
+    }
+    let h_cv: raw i8 = alloc_mem(32);
+    sha256_raw(transcript.buf, transcript.len, h_cv);
+    let cv_in: raw i8 = alloc_mem(130);
+    tls_build_cv_input(h_cv, true, cv_in);
+    let cv_ok = ed25519_verify(cert_pk32, cv_in, 130, m_cv.raw_msg.buf + 8);
+    free_mem(h_cv); free_mem(cv_in); free_mem(cert_pk32);
+    if !cv_ok {
+        tls_buf_free(m_cv.raw_msg); tls_buf_free(hs_rx); tls_buf_free(transcript);
+        free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_hs_key); free_mem(c_hs_iv); free_mem(c_fin_key); free_mem(s_fin_key);
+        tcp_close(tcp);
+        return nil;
+    }
+    tls_buf_write_buf(transcript, m_cv.raw_msg);
+    tls_buf_free(m_cv.raw_msg);
+
+    // 4d. Server Finished
+    let m_fin = tls_read_enc_hs_msg(stream, hs_rx);
+    tls_buf_free(hs_rx);
+    if m_fin == nil || m_fin.msg_type != 20 || m_fin.raw_msg.len != 36 {
+        free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_hs_key); free_mem(c_hs_iv); free_mem(c_fin_key); free_mem(s_fin_key);
+        tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+    let h_sf_pre: raw i8 = alloc_mem(32);
+    let exp_s_fin: raw i8 = alloc_mem(32);
+    sha256_raw(transcript.buf, transcript.len, h_sf_pre);
+    hmac_sha256_raw(s_fin_key, 32, h_sf_pre, 32, exp_s_fin);
+    let s_fin_ok = crypto_ct_eq(exp_s_fin, m_fin.raw_msg.buf + 4, 32);
+    free_mem(h_sf_pre); free_mem(exp_s_fin); free_mem(s_fin_key);
+    if !s_fin_ok {
+        tls_buf_free(m_fin.raw_msg); tls_buf_free(transcript);
+        free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_hs_key); free_mem(c_hs_iv); free_mem(c_fin_key);
+        tcp_close(tcp);
+        return nil;
+    }
+    tls_buf_write_buf(transcript, m_fin.raw_msg);
+    tls_buf_free(m_fin.raw_msg);
+
+    // 5. Derive Application Traffic Secrets (at CH..ServerFinished)
+    let sf_hash: raw i8 = alloc_mem(32);
+    sha256_raw(transcript.buf, transcript.len, sf_hash);
+    tls_buf_free(transcript);
+
+    let derived2: raw i8 = alloc_mem(32);
+    let master_sec: raw i8 = alloc_mem(32);
+    let c_ap_sec: raw i8 = alloc_mem(32);
+    let s_ap_sec: raw i8 = alloc_mem(32);
+    hkdf_expand_label32(hs_secret, "derived", empty_hash, 32, derived2);
+    hkdf_extract(derived2, 32, zeros32, 32, master_sec);
+    hkdf_expand_label32(master_sec, "c ap traffic", sf_hash, 32, c_ap_sec);
+    hkdf_expand_label32(master_sec, "s ap traffic", sf_hash, 32, s_ap_sec);
+    free_mem(hs_secret); free_mem(zeros32); free_mem(empty_hash);
+    free_mem(derived2); free_mem(master_sec);
+
+    // 6. Send Client Finished (encrypted under client handshake traffic key)
+    let c_fin_data: raw i8 = alloc_mem(32);
+    hmac_sha256_raw(c_fin_key, 32, sf_hash, 32, c_fin_data);
+    free_mem(sf_hash); free_mem(c_fin_key);
+
+    let c_fin_msg = tls_buf_new(36);
+    tls_buf_write_u8(c_fin_msg, 20);
+    tls_buf_write_u24(c_fin_msg, 32);
+    tls_buf_write_raw(c_fin_msg, c_fin_data, 32);
+    free_mem(c_fin_data);
+
+    crypto_copy(stream.send_key, c_hs_key, 32);
+    crypto_copy(stream.send_iv, c_hs_iv, 12);
+    stream.send_seq = 0;
+    free_mem(c_hs_key); free_mem(c_hs_iv);
+
+    let sent_cf = tls_send_encrypted_record(stream, 22, c_fin_msg.buf, c_fin_msg.len);
+    tls_buf_free(c_fin_msg);
+    if !sent_cf {
+        free_mem(c_ap_sec); free_mem(s_ap_sec);
+        tcp_close(tcp);
+        return nil;
+    }
+
+    // 7. Install Application Traffic Keys
+    hkdf_expand_label32(c_ap_sec, "key", nil, 0, stream.send_key);
+    hkdf_expand_label12(c_ap_sec, "iv", nil, 0, stream.send_iv);
+    stream.send_seq = 0;
+
+    hkdf_expand_label32(s_ap_sec, "key", nil, 0, stream.recv_key);
+    hkdf_expand_label12(s_ap_sec, "iv", nil, 0, stream.recv_iv);
+    stream.recv_seq = 0;
+
+    crypto_zero(c_ap_sec, 32);
+    crypto_zero(s_ap_sec, 32);
+    free_mem(c_ap_sec); free_mem(s_ap_sec);
+
+    stream.is_handshake_done = true;
+    stream.negotiated_ver = tls_ver_1_3();
     return stream;
 }
 
-// Send application data wrapped in a TLS Application Data record (Type 23)
-fn tls_send(stream: TlsStream, text: string) -> i64 {
-    if stream == nil || stream.tcp == nil {
+fn tls_connect(host: string, port: i64) -> TlsStream {
+    return tls_connect_with_ca(host, port, nil);
+}
+
+// ----------------------------------------------------------------------------
+// TLS 1.3 Server Handshake (Ed25519 + X25519 + ChaCha20-Poly1305)
+// ----------------------------------------------------------------------------
+
+fn tls_parse_client_hello(ch: TlsBuffer, out_cli_pub32: raw i8, out_sid: TlsBuffer) -> bool {
+    if ch == nil || ch.len < 44 { return false; }
+    if tls_buf_get_u8(ch, 0) != 1 { return false; } // ClientHello
+    let sid_len = tls_buf_get_u8(ch, 38);
+    let pos = 39 + sid_len;
+    if pos + 2 > ch.len { return false; }
+
+    tls_buf_clear(out_sid);
+    if sid_len > 0 {
+        tls_buf_write_raw(out_sid, ch.buf + 39, sid_len);
+    }
+
+    let cs_len = tls_buf_get_u16(ch, pos);
+    pos = pos + 2;
+    if pos + cs_len + 1 > ch.len { return false; }
+    let has_chacha = false;
+    let i: i64 = 0;
+    while i + 1 < cs_len {
+        if tls_buf_get_u16(ch, pos + i) == 0x1303 { has_chacha = true; }
+        i = i + 2;
+    }
+    if !has_chacha { return false; }
+    pos = pos + cs_len;
+
+    let comp_len = tls_buf_get_u8(ch, pos);
+    pos = pos + 1 + comp_len;
+    if pos + 2 > ch.len { return false; }
+
+    let ext_len = tls_buf_get_u16(ch, pos);
+    pos = pos + 2;
+    if pos + ext_len > ch.len { return false; }
+    let ext_end = pos + ext_len;
+
+    let has_13 = false;
+    let has_ks = false;
+    while pos + 4 <= ext_end {
+        let etype = tls_buf_get_u16(ch, pos);
+        let elen = tls_buf_get_u16(ch, pos + 2);
+        pos = pos + 4;
+        if pos + elen > ext_end { return false; }
+
+        if etype == 0x002B && elen >= 3 {
+            let vlist_len = tls_buf_get_u8(ch, pos);
+            let vi: i64 = 1;
+            while vi + 1 <= vlist_len && vi + 1 < elen {
+                if tls_buf_get_u16(ch, pos + vi) == 0x0304 { has_13 = true; }
+                vi = vi + 2;
+            }
+        } else if etype == 0x0033 && elen >= 38 {
+            let ks_len = tls_buf_get_u16(ch, pos);
+            let kp = pos + 2;
+            let k_end = kp + ks_len;
+            if k_end <= pos + elen {
+                while kp + 4 <= k_end {
+                    let grp = tls_buf_get_u16(ch, kp);
+                    let gl = tls_buf_get_u16(ch, kp + 2);
+                    kp = kp + 4;
+                    if kp + gl <= k_end && grp == 0x001D && gl == 32 {
+                        crypto_copy(out_cli_pub32, ch.buf + kp, 32);
+                        has_ks = true;
+                    }
+                    kp = kp + gl;
+                }
+            }
+        }
+        pos = pos + elen;
+    }
+    return has_13 && has_ks;
+}
+
+fn tls_server_handshake(tcp: TcpStream, cert_der: raw i8, cert_len: i64, sk32: raw i8) -> TlsStream {
+    if tcp == nil || cert_der == nil || cert_len <= 0 || sk32 == nil {
+        tcp_close(tcp);
+        return nil;
+    }
+    let stream = tls_stream_new(tcp, "", 0);
+    let transcript = tls_buf_new(2048);
+
+    // 1. Read ClientHello record
+    let hdr: raw i8 = alloc_mem(5);
+    if !tls_recv_exact(tcp, hdr, 5) {
+        free_mem(hdr); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+    let rtype = crypto_get_u8(hdr, 0);
+    let rlen = crypto_get_u8(hdr, 3) * 256 + crypto_get_u8(hdr, 4);
+    free_mem(hdr);
+    if rtype != 22 || rlen < 44 || rlen > 16384 {
+        tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+    let ch = tls_buf_new(rlen);
+    if !tls_recv_exact(tcp, ch.buf, rlen) {
+        tls_buf_free(ch); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+    ch.len = rlen;
+
+    let cli_pub: raw i8 = alloc_mem(32);
+    let sid = tls_buf_new(32);
+    if !tls_parse_client_hello(ch, cli_pub, sid) {
+        free_mem(cli_pub); tls_buf_free(sid); tls_buf_free(ch); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+    tls_buf_write_buf(transcript, ch);
+    tls_buf_free(ch);
+
+    // 2. Server ephemeral X25519 keypair + ServerHello
+    let srv_priv: raw i8 = alloc_mem(32);
+    let srv_pub: raw i8 = alloc_mem(32);
+    let srv_rnd: raw i8 = alloc_mem(32);
+    if crypto_random_bytes(srv_priv, 32) != 0 || crypto_random_bytes(srv_rnd, 32) != 0 {
+        free_mem(cli_pub); free_mem(srv_priv); free_mem(srv_pub); free_mem(srv_rnd);
+        tls_buf_free(sid); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+    x25519_base(srv_pub, srv_priv);
+
+    let shared: raw i8 = alloc_mem(32);
+    x25519(shared, srv_priv, cli_pub);
+    crypto_zero(srv_priv, 32);
+    free_mem(srv_priv); free_mem(cli_pub);
+
+    let zeros32: raw i8 = alloc_mem(32);
+    crypto_zero(zeros32, 32);
+    if crypto_ct_eq(shared, zeros32, 32) {
+        free_mem(shared); free_mem(zeros32); free_mem(srv_pub); free_mem(srv_rnd);
+        tls_buf_free(sid); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+
+    let sh = tls_buf_new(160);
+    tls_buf_write_u8(sh, 2); // ServerHello
+    let sh_len_pos = sh.len;
+    tls_buf_write_u24(sh, 0);
+    tls_buf_write_u16(sh, 0x0303);
+    tls_buf_write_raw(sh, srv_rnd, 32);
+    free_mem(srv_rnd);
+    tls_buf_write_u8(sh, sid.len);
+    tls_buf_write_buf(sh, sid);
+    tls_buf_free(sid);
+    tls_buf_write_u16(sh, 0x1303);
+    tls_buf_write_u8(sh, 0); // compression null
+
+    // ServerHello extensions: supported_versions (6) + key_share (40) = 46 bytes
+    tls_buf_write_u16(sh, 46);
+    tls_buf_write_u16(sh, 0x002B); tls_buf_write_u16(sh, 2); tls_buf_write_u16(sh, 0x0304);
+    tls_buf_write_u16(sh, 0x0033); tls_buf_write_u16(sh, 36);
+    tls_buf_write_u16(sh, 0x001D); tls_buf_write_u16(sh, 32);
+    tls_buf_write_raw(sh, srv_pub, 32);
+    free_mem(srv_pub);
+
+    let sh_payload = sh.len - 4;
+    sh.buf[sh_len_pos] = (sh_payload / 65536) % 256;
+    sh.buf[sh_len_pos + 1] = (sh_payload / 256) % 256;
+    sh.buf[sh_len_pos + 2] = sh_payload % 256;
+
+    if !tls_send_plain_record(tcp, 22, 0x0303, sh) {
+        free_mem(shared); free_mem(zeros32); tls_buf_free(sh); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+    tls_buf_write_buf(transcript, sh);
+    tls_buf_free(sh);
+
+    // 3. Handshake Key Schedule
+    let empty_hash: raw i8 = alloc_mem(32);
+    sha256_raw("", 0, empty_hash);
+
+    let early_sec: raw i8 = alloc_mem(32);
+    let derived1: raw i8 = alloc_mem(32);
+    let hs_sec: raw i8 = alloc_mem(32);
+    hkdf_extract(zeros32, 32, zeros32, 32, early_sec);
+    hkdf_expand_label32(early_sec, "derived", empty_hash, 32, derived1);
+    hkdf_extract(derived1, 32, shared, 32, hs_sec);
+    crypto_zero(shared, 32);
+    free_mem(shared); free_mem(early_sec); free_mem(derived1);
+
+    let ch_sh_hash: raw i8 = alloc_mem(32);
+    sha256_raw(transcript.buf, transcript.len, ch_sh_hash);
+
+    let c_hs_sec: raw i8 = alloc_mem(32);
+    let s_hs_sec: raw i8 = alloc_mem(32);
+    hkdf_expand_label32(hs_sec, "c hs traffic", ch_sh_hash, 32, c_hs_sec);
+    hkdf_expand_label32(hs_sec, "s hs traffic", ch_sh_hash, 32, s_hs_sec);
+    free_mem(ch_sh_hash);
+
+    let c_fin_key: raw i8 = alloc_mem(32);
+    let s_fin_key: raw i8 = alloc_mem(32);
+
+    hkdf_expand_label32(c_hs_sec, "key", nil, 0, stream.recv_key);
+    hkdf_expand_label12(c_hs_sec, "iv", nil, 0, stream.recv_iv);
+    hkdf_expand_label32(c_hs_sec, "finished", nil, 0, c_fin_key);
+    stream.recv_seq = 0;
+
+    hkdf_expand_label32(s_hs_sec, "key", nil, 0, stream.send_key);
+    hkdf_expand_label12(s_hs_sec, "iv", nil, 0, stream.send_iv);
+    hkdf_expand_label32(s_hs_sec, "finished", nil, 0, s_fin_key);
+    stream.send_seq = 0;
+
+    free_mem(c_hs_sec); free_mem(s_hs_sec);
+
+    // 4a. EncryptedExtensions
+    let ee = tls_buf_new(8);
+    tls_buf_write_u8(ee, 8);
+    tls_buf_write_u24(ee, 2);
+    tls_buf_write_u16(ee, 0);
+    tls_buf_write_buf(transcript, ee);
+    let ok = tls_send_encrypted_record(stream, 22, ee.buf, ee.len);
+    tls_buf_free(ee);
+    if !ok {
+        free_mem(hs_sec); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_fin_key); free_mem(s_fin_key); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+
+    // 4b. Certificate
+    let cert_msg = tls_buf_new(cert_len + 16);
+    tls_buf_write_u8(cert_msg, 11);
+    tls_buf_write_u24(cert_msg, 1 + 3 + 3 + cert_len + 2);
+    tls_buf_write_u8(cert_msg, 0); // empty request context
+    tls_buf_write_u24(cert_msg, 3 + cert_len + 2);
+    tls_buf_write_u24(cert_msg, cert_len);
+    tls_buf_write_raw(cert_msg, cert_der, cert_len);
+    tls_buf_write_u16(cert_msg, 0); // empty extensions
+    tls_buf_write_buf(transcript, cert_msg);
+    ok = tls_send_encrypted_record(stream, 22, cert_msg.buf, cert_msg.len);
+    tls_buf_free(cert_msg);
+    if !ok {
+        free_mem(hs_sec); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_fin_key); free_mem(s_fin_key); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+
+    // 4c. CertificateVerify (Ed25519 0x0807)
+    let h_cv: raw i8 = alloc_mem(32);
+    sha256_raw(transcript.buf, transcript.len, h_cv);
+    let cv_in: raw i8 = alloc_mem(130);
+    tls_build_cv_input(h_cv, true, cv_in);
+    let sig64: raw i8 = alloc_mem(64);
+    ed25519_sign(sk32, cv_in, 130, sig64);
+    free_mem(h_cv); free_mem(cv_in);
+
+    let cv_msg = tls_buf_new(72);
+    tls_buf_write_u8(cv_msg, 15);
+    tls_buf_write_u24(cv_msg, 68);
+    tls_buf_write_u16(cv_msg, 0x0807);
+    tls_buf_write_u16(cv_msg, 64);
+    tls_buf_write_raw(cv_msg, sig64, 64);
+    free_mem(sig64);
+    tls_buf_write_buf(transcript, cv_msg);
+    ok = tls_send_encrypted_record(stream, 22, cv_msg.buf, cv_msg.len);
+    tls_buf_free(cv_msg);
+    if !ok {
+        free_mem(hs_sec); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_fin_key); free_mem(s_fin_key); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+
+    // 4d. Server Finished
+    let h_sf_pre: raw i8 = alloc_mem(32);
+    let s_fin_data: raw i8 = alloc_mem(32);
+    sha256_raw(transcript.buf, transcript.len, h_sf_pre);
+    hmac_sha256_raw(s_fin_key, 32, h_sf_pre, 32, s_fin_data);
+    free_mem(h_sf_pre); free_mem(s_fin_key);
+
+    let s_fin_msg = tls_buf_new(36);
+    tls_buf_write_u8(s_fin_msg, 20);
+    tls_buf_write_u24(s_fin_msg, 32);
+    tls_buf_write_raw(s_fin_msg, s_fin_data, 32);
+    free_mem(s_fin_data);
+    tls_buf_write_buf(transcript, s_fin_msg);
+    ok = tls_send_encrypted_record(stream, 22, s_fin_msg.buf, s_fin_msg.len);
+    tls_buf_free(s_fin_msg);
+    if !ok {
+        free_mem(hs_sec); free_mem(zeros32); free_mem(empty_hash);
+        free_mem(c_fin_key); tls_buf_free(transcript);
+        tcp_close(tcp);
+        return nil;
+    }
+
+    // 5. Compute Application Traffic Secrets (at CH..ServerFinished)
+    let sf_hash: raw i8 = alloc_mem(32);
+    sha256_raw(transcript.buf, transcript.len, sf_hash);
+    tls_buf_free(transcript);
+
+    let derived2: raw i8 = alloc_mem(32);
+    let master_sec: raw i8 = alloc_mem(32);
+    let c_ap_sec: raw i8 = alloc_mem(32);
+    let s_ap_sec: raw i8 = alloc_mem(32);
+    hkdf_expand_label32(hs_sec, "derived", empty_hash, 32, derived2);
+    hkdf_extract(derived2, 32, zeros32, 32, master_sec);
+    hkdf_expand_label32(master_sec, "c ap traffic", sf_hash, 32, c_ap_sec);
+    hkdf_expand_label32(master_sec, "s ap traffic", sf_hash, 32, s_ap_sec);
+    free_mem(hs_sec); free_mem(zeros32); free_mem(empty_hash);
+    free_mem(derived2); free_mem(master_sec);
+
+    // 6. Receive & verify Client Finished
+    let hs_rx = tls_buf_new(64);
+    let m_cf = tls_read_enc_hs_msg(stream, hs_rx);
+    tls_buf_free(hs_rx);
+    if m_cf == nil || m_cf.msg_type != 20 || m_cf.raw_msg.len != 36 {
+        free_mem(sf_hash); free_mem(c_fin_key); free_mem(c_ap_sec); free_mem(s_ap_sec);
+        tcp_close(tcp);
+        return nil;
+    }
+    let exp_c_fin: raw i8 = alloc_mem(32);
+    hmac_sha256_raw(c_fin_key, 32, sf_hash, 32, exp_c_fin);
+    let cf_ok = crypto_ct_eq(exp_c_fin, m_cf.raw_msg.buf + 4, 32);
+    free_mem(exp_c_fin); free_mem(sf_hash); free_mem(c_fin_key);
+    tls_buf_free(m_cf.raw_msg);
+    if !cf_ok {
+        free_mem(c_ap_sec); free_mem(s_ap_sec);
+        tcp_close(tcp);
+        return nil;
+    }
+
+    // 7. Install Application Traffic Keys
+    hkdf_expand_label32(s_ap_sec, "key", nil, 0, stream.send_key);
+    hkdf_expand_label12(s_ap_sec, "iv", nil, 0, stream.send_iv);
+    stream.send_seq = 0;
+
+    hkdf_expand_label32(c_ap_sec, "key", nil, 0, stream.recv_key);
+    hkdf_expand_label12(c_ap_sec, "iv", nil, 0, stream.recv_iv);
+    stream.recv_seq = 0;
+
+    crypto_zero(c_ap_sec, 32);
+    crypto_zero(s_ap_sec, 32);
+    free_mem(c_ap_sec); free_mem(s_ap_sec);
+
+    stream.is_handshake_done = true;
+    stream.negotiated_ver = tls_ver_1_3();
+    return stream;
+}
+
+// ----------------------------------------------------------------------------
+// Encrypted Application Data I/O & Close
+// ----------------------------------------------------------------------------
+
+fn tls_send_bytes(stream: TlsStream, data: raw i8, len: i64) -> i64 {
+    if stream == nil || stream.tcp == nil || !stream.is_handshake_done || stream.is_closed {
         return 0 - 1;
     }
+    if data == nil || len <= 0 { return 0; }
+    let sent: i64 = 0;
+    while sent < len {
+        let chunk = len - sent;
+        if chunk > 16384 { chunk = 16384; }
+        if !tls_send_encrypted_record(stream, 23, data + sent, chunk) {
+            return 0 - 1;
+        }
+        sent = sent + chunk;
+    }
+    return sent;
+}
+
+fn tls_recv_bytes(stream: TlsStream, out_buf: raw i8, max_len: i64) -> i64 {
+    if stream == nil || stream.tcp == nil || !stream.is_handshake_done || out_buf == nil || max_len <= 0 {
+        return 0;
+    }
+
+    if stream.app_rx.len == 0 {
+        if stream.is_closed { return 0; }
+        let rec_buf = tls_buf_new(512);
+        let reading = true;
+        while reading {
+            let itype = tls_recv_encrypted_record(stream, rec_buf);
+            if itype < 0 {
+                stream.is_closed = true;
+                tls_buf_free(rec_buf);
+                return 0;
+            } else if itype == 23 {
+                if rec_buf.len > 0 {
+                    tls_buf_write_buf(stream.app_rx, rec_buf);
+                    reading = false;
+                }
+            } else if itype == 21 {
+                // Alert: close_notify (1, 0) or fatal
+                stream.is_closed = true;
+                tls_buf_free(rec_buf);
+                return 0;
+            } else if itype == 22 {
+                // Post-handshake message (e.g. NewSessionTicket) - ignore and keep reading
+            } else {
+                stream.is_closed = true;
+                tls_buf_free(rec_buf);
+                return 0;
+            }
+        }
+        tls_buf_free(rec_buf);
+    }
+
+    let take = stream.app_rx.len;
+    if take > max_len { take = max_len; }
+    if take > 0 {
+        crypto_copy(out_buf, stream.app_rx.buf, take);
+        tls_buf_consume(stream.app_rx, take);
+    }
+    return take;
+}
+
+fn tls_send(stream: TlsStream, text: string) -> i64 {
+    if text == nil { return 0; }
     let dlen = str_len(text);
     if dlen == 0 { return 0; }
-
-    let rec = tls_buf_new(dlen + 5);
-    tls_buf_write_u8(rec, tls_record_app_data());
-    tls_buf_write_u16(rec, 0x0303); // TLS 1.2 record layer format
-    tls_buf_write_u16(rec, dlen);
-    tls_buf_write_bytes(rec, text, dlen);
-
-    let res = tcp_send_bytes(stream.tcp, rec.buf, rec.len);
-    if res > 5 {
-        return res - 5;
-    }
-    return res;
+    return tls_send_bytes(stream, text, dlen);
 }
 
-// Receive application data from TLS stream
 fn tls_recv(stream: TlsStream, max_len: i64) -> string {
-    if stream == nil || stream.tcp == nil {
+    if stream == nil || max_len <= 0 { return ""; }
+    let buf: raw i8 = alloc_mem(max_len + 1);
+    let n = tls_recv_bytes(stream, buf, max_len);
+    if n <= 0 {
+        free_mem(buf);
         return "";
     }
-
-    let raw_str = tcp_recv(stream.tcp, max_len + 5);
-    if str_len(raw_str) < 5 {
-        return raw_str;
-    }
-
-    // Check if framed as TLS record
-    let rec = tls_parse_record(raw_str, 0);
-    if rec != nil && rec.content_type == tls_record_app_data() {
-        return rec.payload;
-    }
-
-    // Direct stream fallback
-    return raw_str;
+    buf[n] = 0;
+    return buf;
 }
 
-// Close TLS connection gracefully with CloseNotify alert
 fn tls_close(stream: TlsStream) {
     if stream != nil && stream.tcp != nil {
-        let alert = tls_buf_new(7);
-        tls_buf_write_u8(alert, tls_record_alert());
-        tls_buf_write_u16(alert, 0x0303);
-        tls_buf_write_u16(alert, 2);
-        tls_buf_write_u8(alert, 1); // warning
-        tls_buf_write_u8(alert, 0); // close_notify
-        tcp_send_bytes(stream.tcp, alert.buf, alert.len);
+        if stream.is_handshake_done && !stream.is_closed {
+            let alert: raw i8 = alloc_mem(2);
+            alert[0] = 1; // warning
+            alert[1] = 0; // close_notify
+            tls_send_encrypted_record(stream, 21, alert, 2);
+            free_mem(alert);
+            stream.is_closed = true;
+        }
         tcp_close(stream.tcp);
         stream.tcp = nil;
     }

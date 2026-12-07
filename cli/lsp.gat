@@ -1,0 +1,1849 @@
+// ============================================================================
+// cli/lsp.gat - Pure-Gat AST-Backed Language Server (LSP 3.17, Zero Node)
+// ============================================================================
+
+import "std/json.gat";
+
+// ----------------------------------------------------------------------------
+// 1. Stdin/Stdout JSON-RPC 2.0 Transport (via fd_read / fd_write)
+// ----------------------------------------------------------------------------
+
+class LspReader {
+    buf: raw i8;
+    len: i64;
+    pos: i64;
+    cap: i64;
+    tmp: raw i8;
+    eof: bool;
+}
+
+fn lsp_reader_new() -> LspReader {
+    let cap: i64 = 65536;
+    return new LspReader {
+        buf: alloc_mem(cap),
+        len: 0,
+        pos: 0,
+        cap: cap,
+        tmp: alloc_mem(4096),
+        eof: false
+    };
+}
+
+fn lsp_reader_compact(r: LspReader) {
+    if r.pos <= 0 { return; }
+    let rem = r.len - r.pos;
+    if rem > 0 {
+        let i: i64 = 0;
+        while i < rem {
+            r.buf[i] = r.buf[r.pos + i];
+            i = i + 1;
+        }
+    }
+    r.len = rem;
+    r.pos = 0;
+}
+
+fn lsp_reader_ensure_cap(r: LspReader, extra: i64) {
+    if r.len + extra <= r.cap { return; }
+    let new_cap = r.cap * 2;
+    while new_cap < r.len + extra + 4096 {
+        new_cap = new_cap * 2;
+    }
+    let nb: raw i8 = alloc_mem(new_cap);
+    let i: i64 = 0;
+    while i < r.len {
+        nb[i] = r.buf[i];
+        i = i + 1;
+    }
+    free_mem(r.buf);
+    r.buf = nb;
+    r.cap = new_cap;
+}
+
+fn lsp_reader_fill(r: LspReader) -> i64 {
+    if r.eof { return 0; }
+    if r.pos > 0 {
+        lsp_reader_compact(r);
+    }
+    let n = fd_read(0, r.tmp, 4096);
+    if n <= 0 {
+        r.eof = true;
+        return n;
+    }
+    lsp_reader_ensure_cap(r, n);
+    let i: i64 = 0;
+    while i < n {
+        r.buf[r.len + i] = r.tmp[i];
+        i = i + 1;
+    }
+    r.len = r.len + n;
+    return n;
+}
+
+fn lsp_buf_byte(buf: raw i8, idx: i64) -> i64 {
+    let c: i64 = buf[idx];
+    if c < 0 { c = c + 256; }
+    return c;
+}
+
+fn lsp_find_header_end(r: LspReader) -> i64 {
+    let i = r.pos;
+    while i + 3 < r.len {
+        if lsp_buf_byte(r.buf, i) == 13 &&
+           lsp_buf_byte(r.buf, i + 1) == 10 &&
+           lsp_buf_byte(r.buf, i + 2) == 13 &&
+           lsp_buf_byte(r.buf, i + 3) == 10 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn lsp_find_header_end_lf(r: LspReader) -> i64 {
+    let i = r.pos;
+    while i + 1 < r.len {
+        if lsp_buf_byte(r.buf, i) == 10 && lsp_buf_byte(r.buf, i + 1) == 10 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn lsp_slice_to_string(buf: raw i8, start: i64, count: i64) -> string {
+    if count <= 0 { return ""; }
+    let out: raw i8 = alloc_mem(count + 1);
+    let i: i64 = 0;
+    while i < count {
+        out[i] = buf[start + i];
+        i = i + 1;
+    }
+    out[count] = 0;
+    return out;
+}
+
+fn lsp_parse_content_length(header: string) -> i64 {
+    let lower = str_to_lower(header);
+    let idx = str_find(lower, "content-length:");
+    if idx < 0 { return 0 - 1; }
+    let pos = idx + 15;
+    let hlen = str_len(lower);
+    while pos < hlen && (str_char(lower, pos) == 32 || str_char(lower, pos) == 9) {
+        pos = pos + 1;
+    }
+    let val: i64 = 0;
+    let has_digit = false;
+    while pos < hlen {
+        let ch = str_char(lower, pos);
+        if ch >= 48 && ch <= 57 {
+            val = val * 10 + (ch - 48);
+            has_digit = true;
+            pos = pos + 1;
+        } else {
+            pos = hlen;
+        }
+    }
+    if !has_digit { return 0 - 1; }
+    return val;
+}
+
+fn lsp_read_message(r: LspReader) -> string {
+    while true {
+        let hdr_end = lsp_find_header_end(r);
+        let sep_len: i64 = 4;
+        if hdr_end < 0 {
+            hdr_end = lsp_find_header_end_lf(r);
+            sep_len = 2;
+        }
+
+        if hdr_end >= 0 {
+            let hdr_str = lsp_slice_to_string(r.buf, r.pos, hdr_end - r.pos);
+            let content_len = lsp_parse_content_length(hdr_str);
+            r.pos = hdr_end + sep_len;
+            if content_len < 0 {
+                // Malformed header, skip and continue
+            } else {
+                while (r.len - r.pos) < content_len {
+                    let n = lsp_reader_fill(r);
+                    if n <= 0 {
+                        return "";
+                    }
+                }
+                let body = lsp_slice_to_string(r.buf, r.pos, content_len);
+                r.pos = r.pos + content_len;
+                lsp_reader_compact(r);
+                return body;
+            }
+        } else {
+            let n = lsp_reader_fill(r);
+            if n <= 0 {
+                return "";
+            }
+        }
+    }
+    return "";
+}
+
+fn lsp_write_all_bytes(data: raw i8, total: i64) {
+    let sent: i64 = 0;
+    let base_addr: i64 = data;
+    while sent < total {
+        let ptr: raw i8 = base_addr + sent;
+        let w = fd_write(1, ptr, total - sent);
+        if w <= 0 {
+            return;
+        }
+        sent = sent + w;
+    }
+}
+
+fn lsp_send_raw_json(body: string) {
+    let body_len = str_len(body);
+    let hdr = str_concat("Content-Length: ", str_concat(str_from_int(body_len), "\r\n\r\n"));
+    let bb = bb_new(str_len(hdr) + body_len + 8);
+    bb_write_str(bb, hdr);
+    bb_write_str(bb, body);
+    lsp_write_all_bytes(bb.data, bb.size);
+}
+
+fn lsp_send_response(id_val: JsonValue, result_val: JsonValue) {
+    let msg = json_object();
+    json_set_str(msg, "jsonrpc", "2.0");
+    if id_val != nil {
+        json_set(msg, "id", id_val);
+    } else {
+        json_set_null(msg, "id");
+    }
+    if result_val != nil {
+        json_set(msg, "result", result_val);
+    } else {
+        json_set_null(msg, "result");
+    }
+    lsp_send_raw_json(json_stringify(msg));
+}
+
+fn lsp_send_error(id_val: JsonValue, code: i64, message: string) {
+    let msg = json_object();
+    json_set_str(msg, "jsonrpc", "2.0");
+    if id_val != nil {
+        json_set(msg, "id", id_val);
+    } else {
+        json_set_null(msg, "id");
+    }
+    let err = json_object();
+    json_set_int(err, "code", code);
+    json_set_str(err, "message", message);
+    json_set(msg, "error", err);
+    lsp_send_raw_json(json_stringify(msg));
+}
+
+fn lsp_send_notification(method: string, params_val: JsonValue) {
+    let msg = json_object();
+    json_set_str(msg, "jsonrpc", "2.0");
+    json_set_str(msg, "method", method);
+    if params_val != nil {
+        json_set(msg, "params", params_val);
+    } else {
+        json_set_null(msg, "params");
+    }
+    lsp_send_raw_json(json_stringify(msg));
+}
+
+// ----------------------------------------------------------------------------
+// 2. URI & Path Helpers
+// ----------------------------------------------------------------------------
+
+fn lsp_hex_val(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48; }
+    if ch >= 65 && ch <= 70 { return ch - 65 + 10; }
+    if ch >= 97 && ch <= 102 { return ch - 97 + 10; }
+    return 0 - 1;
+}
+
+fn lsp_uri_decode(s: string) -> string {
+    let len = str_len(s);
+    let sb = sb_new(len + 16);
+    let i: i64 = 0;
+    while i < len {
+        let ch = str_char(s, i);
+        if ch == 37 && i + 2 < len { // '%'
+            let h1 = lsp_hex_val(str_char(s, i + 1));
+            let h2 = lsp_hex_val(str_char(s, i + 2));
+            if h1 >= 0 && h2 >= 0 {
+                sb_append_char(sb, h1 * 16 + h2);
+                i = i + 3;
+            } else {
+                sb_append_char(sb, ch);
+                i = i + 1;
+            }
+        } else {
+            sb_append_char(sb, ch);
+            i = i + 1;
+        }
+    }
+    return sb_to_string(sb);
+}
+
+fn lsp_uri_to_path(uri: string) -> string {
+    if str_len(uri) == 0 { return ""; }
+    let decoded = lsp_uri_decode(uri);
+    if str_starts_with(decoded, "file://") {
+        decoded = str_sub(decoded, 7, str_len(decoded) - 7);
+    }
+    // Windows /C:/... -> C:/...
+    if str_len(decoded) >= 3 && str_char(decoded, 0) == 47 && str_char(decoded, 2) == 58 {
+        decoded = str_sub(decoded, 1, str_len(decoded) - 1);
+    }
+    // Collapse leading // on Unix
+    while str_len(decoded) >= 2 && str_char(decoded, 0) == 47 && str_char(decoded, 1) == 47 {
+        decoded = str_sub(decoded, 1, str_len(decoded) - 1);
+    }
+    return decoded;
+}
+
+fn lsp_path_to_uri(path: string) -> string {
+    if str_len(path) == 0 { return ""; }
+    let len = str_len(path);
+    let sb = sb_new(len + 16);
+    sb_append(sb, "file://");
+    let first = str_char(path, 0);
+    if first != 47 && first != 92 {
+        sb_append_char(sb, 47);
+    }
+    let i: i64 = 0;
+    while i < len {
+        let ch = str_char(path, i);
+        if ch == 92 { // '\' -> '/'
+            sb_append_char(sb, 47);
+        } else if ch == 32 { // ' ' -> %20
+            sb_append(sb, "%20");
+        } else {
+            sb_append_char(sb, ch);
+        }
+        i = i + 1;
+    }
+    return sb_to_string(sb);
+}
+
+fn lsp_dir_name(path: string) -> string {
+    let len = str_len(path);
+    let i = len - 1;
+    while i >= 0 {
+        let ch = str_char(path, i);
+        if ch == 47 || ch == 92 {
+            if i == 0 { return "/"; }
+            return str_sub(path, 0, i);
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+fn lsp_is_abs_path(path: string) -> bool {
+    let len = str_len(path);
+    if len == 0 { return false; }
+    if str_char(path, 0) == 47 || str_char(path, 0) == 92 { return true; }
+    if len >= 2 && str_char(path, 1) == 58 { return true; }
+    return false;
+}
+
+fn lsp_join_path(dir: string, rel: string) -> string {
+    if str_len(rel) == 0 { return dir; }
+    if lsp_is_abs_path(rel) || str_len(dir) == 0 {
+        return rel;
+    }
+    let last = str_char(dir, str_len(dir) - 1);
+    if last == 47 || last == 92 {
+        return str_concat(dir, rel);
+    }
+    return str_concat(dir, str_concat("/", rel));
+}
+
+// ----------------------------------------------------------------------------
+// 3. Open Document Store & AST Management
+// ----------------------------------------------------------------------------
+
+class LspImportDoc {
+    uri: string;
+    path: string;
+    alias_name: string;
+    text: string;
+    ast: ASTNode;
+    next: LspImportDoc;
+}
+
+class LspDoc {
+    uri: string;
+    path: string;
+    text: string;
+    version: i64;
+    local_ast: ASTNode;
+    imports: LspImportDoc;
+    next: LspDoc;
+}
+
+class LspServer {
+    docs: LspDoc;
+    workspace_root: string;
+    shutdown_requested: bool;
+    should_exit: bool;
+}
+
+fn lsp_server_new() -> LspServer {
+    return new LspServer {
+        docs: nil,
+        workspace_root: "",
+        shutdown_requested: false,
+        should_exit: false
+    };
+}
+
+fn lsp_find_doc(srv: LspServer, uri: string) -> LspDoc {
+    let cur = srv.docs;
+    while cur != nil {
+        if str_eq(cur.uri, uri) {
+            return cur;
+        }
+        cur = cur.next;
+    }
+    return nil;
+}
+
+fn lsp_upsert_doc(srv: LspServer, uri: string, text: string, version: i64) -> LspDoc {
+    let existing = lsp_find_doc(srv, uri);
+    if existing != nil {
+        existing.text = text;
+        existing.version = version;
+        return existing;
+    }
+    let d = new LspDoc {
+        uri: uri,
+        path: lsp_uri_to_path(uri),
+        text: text,
+        version: version,
+        local_ast: nil,
+        imports: nil,
+        next: srv.docs
+    };
+    srv.docs = d;
+    return d;
+}
+
+fn lsp_try_read_import(srv: LspServer, doc_dir: string, imp_path: string, out_path_ref: Vector) -> string {
+    let candidates = vec_new(8);
+    vec_push(candidates, imp_path);
+    if str_len(doc_dir) > 0 {
+        vec_push(candidates, lsp_join_path(doc_dir, imp_path));
+    }
+    if str_len(srv.workspace_root) > 0 {
+        vec_push(candidates, lsp_join_path(srv.workspace_root, imp_path));
+    }
+    let dep1 = str_concat(".gat/deps/", str_concat(imp_path, str_concat("/", str_concat(imp_path, ".gat"))));
+    let dep2 = str_concat(".gat/deps/", str_concat(imp_path, "/lib.gat"));
+    let dep3 = str_concat(".gat/deps/", str_concat(imp_path, "/mod.gat"));
+    vec_push(candidates, dep1);
+    vec_push(candidates, dep2);
+    vec_push(candidates, dep3);
+    if str_len(srv.workspace_root) > 0 {
+        vec_push(candidates, lsp_join_path(srv.workspace_root, dep1));
+        vec_push(candidates, lsp_join_path(srv.workspace_root, dep2));
+        vec_push(candidates, lsp_join_path(srv.workspace_root, dep3));
+    }
+
+    let i: i64 = 0;
+    while i < candidates.size {
+        let p: string = vec_get(candidates, i);
+        if str_len(p) > 0 {
+            let content = read_file(p);
+            if str_len(content) > 0 {
+                vec_push(out_path_ref, p);
+                return content;
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn lsp_collect_imports_rec(srv: LspServer, ast: ASTNode, doc_dir: string, visited: FileList, head_in: LspImportDoc) -> LspImportDoc {
+    if ast == nil { return head_in; }
+    let head = head_in;
+    let cur = ast.child;
+    while cur != nil {
+        if cur.kind == AST_IMPORT_DECL {
+            let imp_path = cur.str_val;
+            let alias_name = cur.type_name;
+            let found_path_vec = vec_new(2);
+            let imp_text = lsp_try_read_import(srv, doc_dir, imp_path, found_path_vec);
+            if str_len(imp_text) > 0 {
+                let actual_path: string = vec_get(found_path_vec, 0);
+                if !file_list_has(visited, actual_path) {
+                    let vnode = new FileList { path: actual_path, next: visited.next };
+                    visited.next = vnode;
+
+                    // Prefer open doc text if open in editor
+                    let imp_uri = lsp_path_to_uri(actual_path);
+                    let open_imp = lsp_find_doc(srv, imp_uri);
+                    if open_imp != nil {
+                        imp_text = open_imp.text;
+                    }
+
+                    let il = lexer_new(imp_text);
+                    let ip = parser_new(il);
+                    ip.silent_mode = 1;
+                    let imp_ast = parse_program(ip);
+
+                    let imp_doc = new LspImportDoc {
+                        uri: imp_uri,
+                        path: actual_path,
+                        alias_name: alias_name,
+                        text: imp_text,
+                        ast: imp_ast,
+                        next: head
+                    };
+                    head = imp_doc;
+                    head = lsp_collect_imports_rec(srv, imp_ast, lsp_dir_name(actual_path), visited, head);
+                }
+            }
+        }
+        cur = cur.next;
+    }
+    return head;
+}
+
+fn lsp_make_diag_json(line1: i64, col1: i64, severity: i64, message: string) -> JsonValue {
+    let ln = line1 - 1;
+    if ln < 0 { ln = 0; }
+    let ch = col1 - 1;
+    if ch < 0 { ch = 0; }
+    let sev = severity;
+    if sev <= 0 { sev = 1; }
+
+    let start = json_object();
+    json_set_int(start, "line", ln);
+    json_set_int(start, "character", ch);
+
+    let end_pos = json_object();
+    json_set_int(end_pos, "line", ln);
+    json_set_int(end_pos, "character", ch + 5);
+
+    let range = json_object();
+    json_set(range, "start", start);
+    json_set(range, "end", end_pos);
+
+    let diag = json_object();
+    json_set_int(diag, "severity", sev);
+    json_set(diag, "range", range);
+    json_set_str(diag, "message", message);
+    json_set_str(diag, "source", "gat");
+    return diag;
+}
+
+fn lsp_analyze_doc(srv: LspServer, doc: LspDoc) {
+    if doc == nil { return; }
+
+    // 1. Parse pure local AST for documentSymbol & local definitions
+    let l_local = lexer_new(doc.text);
+    let p_local = parser_new(l_local);
+    p_local.silent_mode = 1;
+    doc.local_ast = parse_program(p_local);
+
+    // 2. Collect imported ASTs for cross-file definition/hover/completion
+    let doc_dir = lsp_dir_name(doc.path);
+    let visited = new FileList { path: doc.path, next: nil };
+    doc.imports = lsp_collect_imports_rec(srv, doc.local_ast, doc_dir, visited, nil);
+
+    // 3. Full diagnostic pipeline (silent_mode = 1, zero stdout output!)
+    let l = lexer_new(doc.text);
+    let p = parser_new(l);
+    p.silent_mode = 1;
+    let raw_prog = parse_program(p);
+
+    let diags_arr = json_array();
+
+    let tc_diags: DiagEntry = nil;
+    if raw_prog != nil {
+        let loaded = new FileList { path: doc.path, next: nil };
+        let prog = resolve_imports_with_parser(p, raw_prog, loaded);
+        if p.had_error == 0 && prog != nil {
+            monomorphize_program(prog);
+            desugar_coroutines(prog);
+
+            let tc = tc_new();
+            tc.silent_mode = 1;
+            let d = prog.child;
+            while d != nil {
+                tc_register_decl(tc, d);
+                d = d.next;
+            }
+            tc_check_program(tc, prog);
+            tc_diags = tc.diags_head;
+        }
+    }
+
+    let pd = p.diags_head;
+    while pd != nil {
+        json_arr_push(diags_arr, lsp_make_diag_json(pd.line, pd.col, pd.severity, pd.message));
+        pd = pd.next;
+    }
+
+    let td = tc_diags;
+    while td != nil {
+        json_arr_push(diags_arr, lsp_make_diag_json(td.line, td.col, td.severity, td.message));
+        td = td.next;
+    }
+
+    let params = json_object();
+    json_set_str(params, "uri", doc.uri);
+    json_set(params, "diagnostics", diags_arr);
+    lsp_send_notification("textDocument/publishDiagnostics", params);
+}
+
+// ----------------------------------------------------------------------------
+// 4. Cursor Word Extraction & Text Position Helpers
+// ----------------------------------------------------------------------------
+
+fn lsp_is_word_char(ch: i64) -> bool {
+    if ch >= 65 && ch <= 90 { return true; }
+    if ch >= 97 && ch <= 122 { return true; }
+    if ch >= 48 && ch <= 57 { return true; }
+    if ch == 95 { return true; }
+    return false;
+}
+
+fn lsp_get_line_at(text: string, target_line0: i64) -> string {
+    let len = str_len(text);
+    let cur_line: i64 = 0;
+    let line_start: i64 = 0;
+    let i: i64 = 0;
+    while i <= len {
+        let is_nl = false;
+        if i == len {
+            is_nl = true;
+        } else if str_char(text, i) == 10 {
+            is_nl = true;
+        }
+        if is_nl {
+            if cur_line == target_line0 {
+                let end = i;
+                if end > line_start && str_char(text, end - 1) == 13 {
+                    end = end - 1;
+                }
+                return str_sub(text, line_start, end - line_start);
+            }
+            cur_line = cur_line + 1;
+            line_start = i + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+class LspWordInfo {
+    word: string;
+    prev_word: string;
+    has_dot: bool;
+}
+
+fn lsp_get_word_info(text: string, line0: i64, char0: i64) -> LspWordInfo {
+    let line = lsp_get_line_at(text, line0);
+    let llen = str_len(line);
+    if llen == 0 {
+        return new LspWordInfo { word: "", prev_word: "", has_dot: false };
+    }
+    let pos = char0;
+    if pos < 0 { pos = 0; }
+    if pos > llen { pos = llen; }
+
+    let start = pos;
+    let searching_left = true;
+    while start > 0 && searching_left {
+        if lsp_is_word_char(str_char(line, start - 1)) {
+            start = start - 1;
+        } else {
+            searching_left = false;
+        }
+    }
+    let end = pos;
+    let searching_right = true;
+    while end < llen && searching_right {
+        if lsp_is_word_char(str_char(line, end)) {
+            end = end + 1;
+        } else {
+            searching_right = false;
+        }
+    }
+    let word = str_sub(line, start, end - start);
+
+    let prev_word = "";
+    let has_dot = false;
+    if start > 0 {
+        if str_char(line, start - 1) == 46 { // '.'
+            has_dot = true;
+            let pend = start - 1;
+            let pstart = pend;
+            let searching_prev = true;
+            while pstart > 0 && searching_prev {
+                if lsp_is_word_char(str_char(line, pstart - 1)) {
+                    pstart = pstart - 1;
+                } else {
+                    searching_prev = false;
+                }
+            }
+            if pend > pstart {
+                prev_word = str_sub(line, pstart, pend - pstart);
+            }
+        }
+    }
+
+    return new LspWordInfo { word: word, prev_word: prev_word, has_dot: has_dot };
+}
+
+fn lsp_make_location(uri: string, line1: i64, col1: i64, name_len: i64) -> JsonValue {
+    let ln = line1 - 1;
+    if ln < 0 { ln = 0; }
+    let ch = col1 - 1;
+    if ch < 0 { ch = 0; }
+    let nlen = name_len;
+    if nlen <= 0 { nlen = 1; }
+
+    let start = json_object();
+    json_set_int(start, "line", ln);
+    json_set_int(start, "character", ch);
+
+    let end_pos = json_object();
+    json_set_int(end_pos, "line", ln);
+    json_set_int(end_pos, "character", ch + nlen);
+
+    let range = json_object();
+    json_set(range, "start", start);
+    json_set(range, "end", end_pos);
+
+    let loc = json_object();
+    json_set_str(loc, "uri", uri);
+    json_set(loc, "range", range);
+    return loc;
+}
+
+// Fallback line/col finder when an AST node (e.g. AST_ENUM_DECL) has line == 0
+fn lsp_find_token_pos_in_text(text: string, needle: string) -> LspWordInfo {
+    let pos = str_find(text, needle);
+    if pos < 0 {
+        return new LspWordInfo { word: "", prev_word: "", has_dot: false };
+    }
+    let ln: i64 = 1;
+    let cl: i64 = 1;
+    let i: i64 = 0;
+    while i < pos {
+        if str_char(text, i) == 10 {
+            ln = ln + 1;
+            cl = 1;
+        } else {
+            cl = cl + 1;
+        }
+        i = i + 1;
+    }
+    // reuse word/prev_word fields? Better: pack via helper or dedicated class
+    return new LspWordInfo { word: str_from_int(ln), prev_word: str_from_int(cl), has_dot: true };
+}
+
+fn lsp_node_line(node: ASTNode, text: string, fallback_name: string) -> i64 {
+    if node != nil {
+        if node.line > 0 {
+            return node.line;
+        }
+    }
+    if str_len(text) > 0 && str_len(fallback_name) > 0 {
+        let info = lsp_find_token_pos_in_text(text, fallback_name);
+        if info.has_dot {
+            let r = str_parse_int(info.word);
+            if result_is_ok(r) { return result_unwrap(r); }
+        }
+    }
+    return 1;
+}
+
+fn lsp_node_col(node: ASTNode, text: string, fallback_name: string) -> i64 {
+    if node != nil {
+        if node.line > 0 && node.col > 0 {
+            return node.col;
+        }
+    }
+    if str_len(text) > 0 && str_len(fallback_name) > 0 {
+        let info = lsp_find_token_pos_in_text(text, fallback_name);
+        if info.has_dot {
+            let r = str_parse_int(info.prev_word);
+            if result_is_ok(r) { return result_unwrap(r); }
+        }
+    }
+    return 1;
+}
+
+// ----------------------------------------------------------------------------
+// 5. AST Lookup Helpers (Types, Functions, Locals, Fields, Methods)
+// ----------------------------------------------------------------------------
+
+fn lsp_find_enclosing_fn(ast: ASTNode, cursor_line1: i64) -> ASTNode {
+    if ast == nil { return nil; }
+    let best: ASTNode = nil;
+    let best_line: i64 = 0;
+    let d = ast.child;
+    while d != nil {
+        if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL {
+            if d.line > 0 && d.line <= cursor_line1 && d.line >= best_line {
+                best = d;
+                best_line = d.line;
+            }
+        } else if d.kind == AST_STRUCT_DECL || d.kind == AST_CLASS_DECL {
+            let m = d.child;
+            while m != nil {
+                if (m.kind == AST_FN_DECL || m.kind == AST_ASYNC_FN_DECL) &&
+                   m.line > 0 && m.line <= cursor_line1 && m.line >= best_line {
+                    best = m;
+                    best_line = m.line;
+                }
+                m = m.next;
+            }
+        }
+        d = d.next;
+    }
+    return best;
+}
+
+fn lsp_find_let_in_block(stmt: ASTNode, name: string, max_line1: i64) -> ASTNode {
+    let found: ASTNode = nil;
+    let cur = stmt;
+    while cur != nil {
+        if cur.kind == AST_LET_STMT && str_eq(cur.str_val, name) {
+            if max_line1 <= 0 || cur.line <= max_line1 {
+                found = cur;
+            }
+        } else if cur.kind == AST_BLOCK {
+            let inner = lsp_find_let_in_block(cur.child, name, max_line1);
+            if inner != nil { found = inner; }
+        } else if cur.kind == AST_IF_STMT {
+            if cur.right != nil {
+                let in_then = lsp_find_let_in_block(cur.right.child, name, max_line1);
+                if in_then != nil { found = in_then; }
+            }
+            if cur.child != nil {
+                if cur.child.kind == AST_BLOCK {
+                    let in_else = lsp_find_let_in_block(cur.child.child, name, max_line1);
+                    if in_else != nil { found = in_else; }
+                } else {
+                    let in_else2 = lsp_find_let_in_block(cur.child, name, max_line1);
+                    if in_else2 != nil { found = in_else2; }
+                }
+            }
+        } else if cur.kind == AST_WHILE_STMT {
+            if cur.right != nil {
+                let in_w = lsp_find_let_in_block(cur.right.child, name, max_line1);
+                if in_w != nil { found = in_w; }
+            }
+        } else if cur.kind == AST_MATCH_STMT {
+            let arm = cur.child;
+            while arm != nil {
+                if arm.right != nil {
+                    let in_a = lsp_find_let_in_block(arm.right.child, name, max_line1);
+                    if in_a != nil { found = in_a; }
+                }
+                arm = arm.next;
+            }
+        }
+        cur = cur.next;
+    }
+    return found;
+}
+
+fn lsp_find_type_decl_in_ast(ast: ASTNode, name: string) -> ASTNode {
+    if ast == nil { return nil; }
+    let d = ast.child;
+    while d != nil {
+        if (d.kind == AST_STRUCT_DECL || d.kind == AST_CLASS_DECL || d.kind == AST_ENUM_DECL) &&
+           str_eq(d.str_val, name) {
+            return d;
+        }
+        d = d.next;
+    }
+    return nil;
+}
+
+fn lsp_find_type_decl(doc: LspDoc, name: string) -> ASTNode {
+    if doc == nil || str_len(name) == 0 { return nil; }
+    let t = lsp_find_type_decl_in_ast(doc.local_ast, name);
+    if t != nil { return t; }
+    let imp = doc.imports;
+    while imp != nil {
+        t = lsp_find_type_decl_in_ast(imp.ast, name);
+        if t != nil { return t; }
+        imp = imp.next;
+    }
+    return nil;
+}
+
+fn lsp_find_fn_decl_in_ast(ast: ASTNode, name: string) -> ASTNode {
+    if ast == nil { return nil; }
+    let d = ast.child;
+    while d != nil {
+        if (d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL) && str_eq(d.str_val, name) {
+            return d;
+        }
+        d = d.next;
+    }
+    return nil;
+}
+
+fn lsp_infer_expr_type(doc: LspDoc, expr: ASTNode) -> string {
+    if expr == nil { return ""; }
+    if str_len(expr.type_name) > 0 { return expr.type_name; }
+    if expr.kind == AST_INT_LIT { return "i64"; }
+    if expr.kind == AST_FLOAT_LIT { return "f64"; }
+    if expr.kind == AST_STR_LIT || expr.kind == AST_INTERP_EXPR { return "string"; }
+    if expr.kind == AST_BOOL_LIT { return "bool"; }
+    if expr.kind == AST_ARRAY_LIT { return "array"; }
+    if expr.kind == AST_NEW { return expr.type_name; }
+    if expr.kind == AST_CAST { return expr.type_name; }
+    if expr.kind == AST_CALL {
+        let f = lsp_find_fn_decl_in_ast(doc.local_ast, expr.str_val);
+        if f == nil {
+            let imp = doc.imports;
+            while imp != nil && f == nil {
+                f = lsp_find_fn_decl_in_ast(imp.ast, expr.str_val);
+                imp = imp.next;
+            }
+        }
+        if f != nil {
+            if str_len(f.type_name) > 0 {
+                return f.type_name;
+            }
+        }
+    }
+    return "";
+}
+
+fn lsp_infer_local_type(doc: LspDoc, fn_node: ASTNode, var_name: string, max_line1: i64) -> string {
+    if fn_node == nil { return ""; }
+    let p = fn_node.left;
+    while p != nil {
+        if str_eq(p.str_val, var_name) {
+            return p.type_name;
+        }
+        p = p.next;
+    }
+    if fn_node.right != nil {
+        let let_node = lsp_find_let_in_block(fn_node.right.child, var_name, max_line1);
+        if let_node != nil {
+            if str_len(let_node.type_name) > 0 { return let_node.type_name; }
+            return lsp_infer_expr_type(doc, let_node.left);
+        }
+    }
+    return "";
+}
+
+fn lsp_strip_generic_base(type_name: string) -> string {
+    let idx = str_find(type_name, "__");
+    if idx > 0 {
+        return str_sub(type_name, 0, idx);
+    }
+    return type_name;
+}
+
+// ----------------------------------------------------------------------------
+// 6. AST-Backed Definition Provider
+// ----------------------------------------------------------------------------
+
+fn lsp_find_member_def_in_type(type_decl: ASTNode, member_name: string, uri: string, text: string) -> JsonValue {
+    if type_decl == nil { return nil; }
+    if type_decl.kind == AST_ENUM_DECL {
+        let v = type_decl.child;
+        while v != nil {
+            if str_eq(v.str_val, member_name) {
+                let ln = lsp_node_line(v, text, member_name);
+                let cl = lsp_node_col(v, text, member_name);
+                return lsp_make_location(uri, ln, cl, str_len(member_name));
+            }
+            v = v.next;
+        }
+        return nil;
+    }
+    let f = type_decl.left;
+    while f != nil {
+        if str_eq(f.str_val, member_name) {
+            let ln = lsp_node_line(f, text, member_name);
+            let cl = lsp_node_col(f, text, member_name);
+            return lsp_make_location(uri, ln, cl, str_len(member_name));
+        }
+        f = f.next;
+    }
+    let m = type_decl.child;
+    while m != nil {
+        if str_eq(m.str_val, member_name) {
+            let ln = lsp_node_line(m, text, str_concat("fn ", member_name));
+            let cl = lsp_node_col(m, text, str_concat("fn ", member_name));
+            return lsp_make_location(uri, ln, cl, str_len(member_name));
+        }
+        m = m.next;
+    }
+    return nil;
+}
+
+fn lsp_find_decl_in_ast(ast: ASTNode, name: string, uri: string, text: string) -> JsonValue {
+    if ast == nil { return nil; }
+    let d = ast.child;
+    while d != nil {
+        if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL {
+            if str_eq(d.str_val, name) {
+                let ln = lsp_node_line(d, text, str_concat("fn ", name));
+                let cl = lsp_node_col(d, text, name);
+                return lsp_make_location(uri, ln, cl, str_len(name));
+            }
+        } else if d.kind == AST_STRUCT_DECL || d.kind == AST_CLASS_DECL {
+            if str_eq(d.str_val, name) {
+                let ln = lsp_node_line(d, text, name);
+                let cl = lsp_node_col(d, text, name);
+                return lsp_make_location(uri, ln, cl, str_len(name));
+            }
+            let m_loc = lsp_find_member_def_in_type(d, name, uri, text);
+            if m_loc != nil { return m_loc; }
+        } else if d.kind == AST_ENUM_DECL {
+            if str_eq(d.str_val, name) {
+                let ln = lsp_node_line(d, text, str_concat("enum ", name));
+                let cl = lsp_node_col(d, text, str_concat("enum ", name));
+                return lsp_make_location(uri, ln, cl, str_len(name));
+            }
+            let v_loc = lsp_find_member_def_in_type(d, name, uri, text);
+            if v_loc != nil { return v_loc; }
+        } else if d.kind == AST_LET_STMT && str_eq(d.str_val, name) {
+            let ln = lsp_node_line(d, text, str_concat("let ", name));
+            let cl = lsp_node_col(d, text, name) + 4;
+            return lsp_make_location(uri, ln, cl, str_len(name));
+        }
+        d = d.next;
+    }
+    return nil;
+}
+
+fn lsp_find_definition(doc: LspDoc, line0: i64, char0: i64) -> JsonValue {
+    if doc == nil { return nil; }
+    let winfo = lsp_get_word_info(doc.text, line0, char0);
+    let word = winfo.word;
+    if str_len(word) == 0 { return nil; }
+
+    let cursor_line1 = line0 + 1;
+    let enc_fn = lsp_find_enclosing_fn(doc.local_ast, cursor_line1);
+
+    // 1. Dotted member access: prev_word.word
+    if winfo.has_dot && str_len(winfo.prev_word) > 0 {
+        let prev = winfo.prev_word;
+        // Check import alias
+        if doc.local_ast != nil {
+            let d = doc.local_ast.child;
+            while d != nil {
+                if d.kind == AST_IMPORT_DECL && str_eq(d.type_name, prev) {
+                    let imp = doc.imports;
+                    while imp != nil {
+                        if str_eq(imp.alias_name, prev) {
+                            let res = lsp_find_decl_in_ast(imp.ast, word, imp.uri, imp.text);
+                            if res != nil { return res; }
+                        }
+                        imp = imp.next;
+                    }
+                }
+                d = d.next;
+            }
+        }
+        // Check Enum.Variant
+        let enum_decl = lsp_find_type_decl_in_ast(doc.local_ast, prev);
+        if enum_decl != nil {
+            let r = lsp_find_member_def_in_type(enum_decl, word, doc.uri, doc.text);
+            if r != nil { return r; }
+        }
+        let imp = doc.imports;
+        while imp != nil {
+            let ed = lsp_find_type_decl_in_ast(imp.ast, prev);
+            if ed != nil {
+                let r = lsp_find_member_def_in_type(ed, word, imp.uri, imp.text);
+                if r != nil { return r; }
+            }
+            imp = imp.next;
+        }
+        // Check typed local receiver: local.field / local.method
+        let recv_type = lsp_infer_local_type(doc, enc_fn, prev, cursor_line1);
+        if str_len(recv_type) > 0 {
+            let base_t = lsp_strip_generic_base(recv_type);
+            let td = lsp_find_type_decl_in_ast(doc.local_ast, base_t);
+            if td != nil {
+                let r = lsp_find_member_def_in_type(td, word, doc.uri, doc.text);
+                if r != nil { return r; }
+            }
+            imp = doc.imports;
+            while imp != nil {
+                let itd = lsp_find_type_decl_in_ast(imp.ast, base_t);
+                if itd != nil {
+                    let r = lsp_find_member_def_in_type(itd, word, imp.uri, imp.text);
+                    if r != nil { return r; }
+                }
+                imp = imp.next;
+            }
+        }
+    }
+
+    // 2. Local params & let statements in enclosing function
+    if enc_fn != nil {
+        let p = enc_fn.left;
+        while p != nil {
+            if str_eq(p.str_val, word) {
+                let ln = lsp_node_line(p, doc.text, word);
+                let cl = lsp_node_col(p, doc.text, word);
+                return lsp_make_location(doc.uri, ln, cl, str_len(word));
+            }
+            p = p.next;
+        }
+        if enc_fn.right != nil {
+            let lnode = lsp_find_let_in_block(enc_fn.right.child, word, cursor_line1);
+            if lnode != nil {
+                let ln = lsp_node_line(lnode, doc.text, str_concat("let ", word));
+                let cl = lsp_node_col(lnode, doc.text, word);
+                return lsp_make_location(doc.uri, ln, cl + 4, str_len(word));
+            }
+        }
+    }
+
+    // 3. Top-level declarations in current file
+    let local_res = lsp_find_decl_in_ast(doc.local_ast, word, doc.uri, doc.text);
+    if local_res != nil { return local_res; }
+
+    // 4. Imported files
+    let imp = doc.imports;
+    while imp != nil {
+        let imp_res = lsp_find_decl_in_ast(imp.ast, word, imp.uri, imp.text);
+        if imp_res != nil { return imp_res; }
+        imp = imp.next;
+    }
+
+    return nil;
+}
+
+// ----------------------------------------------------------------------------
+// 7. AST-Backed Hover Provider
+// ----------------------------------------------------------------------------
+
+fn lsp_format_fn_sig(fn_node: ASTNode) -> string {
+    let sb = sb_new(128);
+    if fn_node.kind == AST_ASYNC_FN_DECL {
+        sb_append(sb, "async ");
+    }
+    sb_append(sb, "fn ");
+    sb_append(sb, fn_node.str_val);
+    if fn_node.child != nil {
+        if str_len(fn_node.child.str_val) > 0 {
+            sb_append(sb, "<");
+            sb_append(sb, fn_node.child.str_val);
+            sb_append(sb, ">");
+        }
+    }
+    sb_append(sb, "(");
+    let p = fn_node.left;
+    let first = true;
+    while p != nil {
+        if !first { sb_append(sb, ", "); }
+        sb_append(sb, p.str_val);
+        if str_len(p.type_name) > 0 && !str_eq(p.type_name, "self") {
+            sb_append(sb, ": ");
+            sb_append(sb, p.type_name);
+        }
+        first = false;
+        p = p.next;
+    }
+    sb_append(sb, ")");
+    if str_len(fn_node.type_name) > 0 && !str_eq(fn_node.type_name, "void") {
+        sb_append(sb, " -> ");
+        sb_append(sb, fn_node.type_name);
+    }
+    return sb_to_string(sb);
+}
+
+fn lsp_format_type_sig(type_decl: ASTNode) -> string {
+    let sb = sb_new(128);
+    if type_decl.kind == AST_STRUCT_DECL { sb_append(sb, "struct "); }
+    else if type_decl.kind == AST_CLASS_DECL { sb_append(sb, "class "); }
+    else { sb_append(sb, "enum "); }
+    sb_append(sb, type_decl.str_val);
+    if str_len(type_decl.type_name) > 0 {
+        sb_append(sb, "<");
+        sb_append(sb, type_decl.type_name);
+        sb_append(sb, ">");
+    }
+    sb_append(sb, " { ");
+    if type_decl.kind == AST_ENUM_DECL {
+        let v = type_decl.child;
+        let first = true;
+        while v != nil {
+            if !first { sb_append(sb, ", "); }
+            sb_append(sb, v.str_val);
+            first = false;
+            v = v.next;
+        }
+    } else {
+        let f = type_decl.left;
+        let first = true;
+        while f != nil {
+            if !first { sb_append(sb, "; "); }
+            sb_append(sb, f.str_val);
+            sb_append(sb, ": ");
+            sb_append(sb, f.type_name);
+            first = false;
+            f = f.next;
+        }
+    }
+    sb_append(sb, " }");
+    return sb_to_string(sb);
+}
+
+fn lsp_hover_markdown(code: string) -> JsonValue {
+    let md = str_concat("```gat\n", str_concat(code, "\n```"));
+    let contents = json_object();
+    json_set_str(contents, "kind", "markdown");
+    json_set_str(contents, "value", md);
+    let res = json_object();
+    json_set(res, "contents", contents);
+    return res;
+}
+
+fn lsp_builtin_sig(name: string) -> string {
+    if str_eq(name, "print") { return "builtin fn print(...) -> void"; }
+    if str_eq(name, "alloc_mem") { return "builtin fn alloc_mem(size: i64) -> raw i8"; }
+    if str_eq(name, "free_mem") { return "builtin fn free_mem(ptr: raw i8) -> void"; }
+    if str_eq(name, "read_file") { return "builtin fn read_file(path: string) -> string"; }
+    if str_eq(name, "write_file") { return "builtin fn write_file(path: string, data: raw i8, len: i64) -> i64"; }
+    if str_eq(name, "str_len") { return "builtin fn str_len(s: string) -> i64"; }
+    if str_eq(name, "str_eq") { return "builtin fn str_eq(a: string, b: string) -> bool"; }
+    if str_eq(name, "str_char") { return "builtin fn str_char(s: string, idx: i64) -> i64"; }
+    if str_eq(name, "str_sub") { return "builtin fn str_sub(s: string, start: i64, len: i64) -> string"; }
+    if str_eq(name, "str_concat") { return "builtin fn str_concat(a: string, b: string) -> string"; }
+    if str_eq(name, "str_from_int") { return "builtin fn str_from_int(n: i64) -> string"; }
+    if str_eq(name, "str_from_f64") { return "builtin fn str_from_f64(x: f64) -> string"; }
+    if str_eq(name, "str_from_f32") { return "builtin fn str_from_f32(x: f32) -> string"; }
+    if str_eq(name, "fd_read") { return "builtin fn fd_read(fd: i64, buf: raw i8, len: i64) -> i64"; }
+    if str_eq(name, "fd_write") { return "builtin fn fd_write(fd: i64, buf: raw i8, len: i64) -> i64"; }
+    if str_eq(name, "event_poll_create") { return "builtin fn event_poll_create() -> i64"; }
+    if str_eq(name, "event_poll_wait") { return "builtin fn event_poll_wait(poll_fd: i64, fds: raw i64, events: raw i64, count: i64, timeout_ms: i64) -> i64"; }
+    if str_eq(name, "event_poll_close") { return "builtin fn event_poll_close(poll_fd: i64) -> i64"; }
+    if str_eq(name, "crypto_random_bytes") { return "builtin fn crypto_random_bytes(buf: raw i8, len: i64) -> i64"; }
+    if str_eq(name, "strong_retain_if_nonzero") { return "builtin fn strong_retain_if_nonzero(ptr: raw i8) -> bool"; }
+    if str_eq(name, "exec_cmd") { return "builtin fn exec_cmd(cmd: string) -> i64"; }
+    if str_eq(name, "get_cmd_arg") { return "builtin fn get_cmd_arg(idx: i64) -> string"; }
+    if str_eq(name, "get_temp_dir") { return "builtin fn get_temp_dir() -> string"; }
+    if str_eq(name, "get_pid") { return "builtin fn get_pid() -> i64"; }
+    if str_eq(name, "exit_process") { return "builtin fn exit_process(code: i64) -> void"; }
+    if str_eq(name, "delete_file") { return "builtin fn delete_file(path: string) -> bool"; }
+    if str_eq(name, "sleep") { return "builtin fn sleep(ms: i64) -> void"; }
+    return "";
+}
+
+fn lsp_find_hover_in_type(type_decl: ASTNode, member_name: string) -> string {
+    if type_decl == nil { return ""; }
+    if type_decl.kind == AST_ENUM_DECL {
+        let v = type_decl.child;
+        while v != nil {
+            if str_eq(v.str_val, member_name) {
+                return str_concat(type_decl.str_val, str_concat(".", member_name));
+            }
+            v = v.next;
+        }
+        return "";
+    }
+    let f = type_decl.left;
+    while f != nil {
+        if str_eq(f.str_val, member_name) {
+            return str_concat(type_decl.str_val, str_concat(".", str_concat(f.str_val, str_concat(": ", f.type_name))));
+        }
+        f = f.next;
+    }
+    let m = type_decl.child;
+    while m != nil {
+        if str_eq(m.str_val, member_name) {
+            return lsp_format_fn_sig(m);
+        }
+        m = m.next;
+    }
+    return "";
+}
+
+fn lsp_find_hover_in_ast(ast: ASTNode, name: string) -> string {
+    if ast == nil { return ""; }
+    let d = ast.child;
+    while d != nil {
+        if (d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL) && str_eq(d.str_val, name) {
+            return lsp_format_fn_sig(d);
+        }
+        if (d.kind == AST_STRUCT_DECL || d.kind == AST_CLASS_DECL || d.kind == AST_ENUM_DECL) && str_eq(d.str_val, name) {
+            return lsp_format_type_sig(d);
+        }
+        if d.kind == AST_STRUCT_DECL || d.kind == AST_CLASS_DECL {
+            let msig = lsp_find_hover_in_type(d, name);
+            if str_len(msig) > 0 { return msig; }
+        }
+        if d.kind == AST_LET_STMT && str_eq(d.str_val, name) {
+            let t = d.type_name;
+            if str_len(t) == 0 { t = "i64"; }
+            return str_concat("let ", str_concat(name, str_concat(": ", t)));
+        }
+        d = d.next;
+    }
+    return "";
+}
+
+fn lsp_get_hover(doc: LspDoc, line0: i64, char0: i64) -> JsonValue {
+    if doc == nil { return nil; }
+    let winfo = lsp_get_word_info(doc.text, line0, char0);
+    let word = winfo.word;
+    if str_len(word) == 0 { return nil; }
+
+    let cursor_line1 = line0 + 1;
+    let enc_fn = lsp_find_enclosing_fn(doc.local_ast, cursor_line1);
+
+    // 1. Dotted member hover
+    if winfo.has_dot && str_len(winfo.prev_word) > 0 {
+        let prev = winfo.prev_word;
+        let td = lsp_find_type_decl(doc, prev);
+        if td != nil {
+            let ms = lsp_find_hover_in_type(td, word);
+            if str_len(ms) > 0 { return lsp_hover_markdown(ms); }
+        }
+        let recv_type = lsp_infer_local_type(doc, enc_fn, prev, cursor_line1);
+        if str_len(recv_type) > 0 {
+            let rtd = lsp_find_type_decl(doc, lsp_strip_generic_base(recv_type));
+            if rtd != nil {
+                let ms = lsp_find_hover_in_type(rtd, word);
+                if str_len(ms) > 0 { return lsp_hover_markdown(ms); }
+            }
+        }
+        let imp = doc.imports;
+        while imp != nil {
+            if str_eq(imp.alias_name, prev) {
+                let sig = lsp_find_hover_in_ast(imp.ast, word);
+                if str_len(sig) > 0 { return lsp_hover_markdown(sig); }
+            }
+            imp = imp.next;
+        }
+    }
+
+    // 2. Local params / lets
+    if enc_fn != nil {
+        let p = enc_fn.left;
+        while p != nil {
+            if str_eq(p.str_val, word) {
+                return lsp_hover_markdown(str_concat("(param) ", str_concat(p.str_val, str_concat(": ", p.type_name))));
+            }
+            p = p.next;
+        }
+        if enc_fn.right != nil {
+            let lnode = lsp_find_let_in_block(enc_fn.right.child, word, cursor_line1);
+            if lnode != nil {
+                let lt = lnode.type_name;
+                if str_len(lt) == 0 { lt = lsp_infer_expr_type(doc, lnode.left); }
+                if str_len(lt) == 0 { lt = "i64"; }
+                return lsp_hover_markdown(str_concat("let ", str_concat(word, str_concat(": ", lt))));
+            }
+        }
+    }
+
+    // 3. Top-level decls in current file
+    let local_sig = lsp_find_hover_in_ast(doc.local_ast, word);
+    if str_len(local_sig) > 0 {
+        return lsp_hover_markdown(local_sig);
+    }
+
+    // 4. Imported files
+    let imp = doc.imports;
+    while imp != nil {
+        let imp_sig = lsp_find_hover_in_ast(imp.ast, word);
+        if str_len(imp_sig) > 0 {
+            return lsp_hover_markdown(imp_sig);
+        }
+        imp = imp.next;
+    }
+
+    // 5. Builtins
+    let bsig = lsp_builtin_sig(word);
+    if str_len(bsig) > 0 {
+        return lsp_hover_markdown(bsig);
+    }
+
+    return nil;
+}
+
+// ----------------------------------------------------------------------------
+// 8. AST-Backed Document Symbol Provider
+// ----------------------------------------------------------------------------
+
+fn lsp_make_symbol(name: string, kind: i64, uri: string, line1: i64, col1: i64) -> JsonValue {
+    let sym = json_object();
+    json_set_str(sym, "name", name);
+    json_set_int(sym, "kind", kind);
+    json_set(sym, "location", lsp_make_location(uri, line1, col1, str_len(name)));
+    return sym;
+}
+
+fn lsp_get_document_symbols(doc: LspDoc) -> JsonValue {
+    let arr = json_array();
+    if doc == nil { return arr; }
+    if doc.local_ast == nil { return arr; }
+
+    let d = doc.local_ast.child;
+    while d != nil {
+        if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL {
+            let ln = lsp_node_line(d, doc.text, str_concat("fn ", d.str_val));
+            let cl = lsp_node_col(d, doc.text, d.str_val);
+            json_arr_push(arr, lsp_make_symbol(d.str_val, 12, doc.uri, ln, cl)); // 12 = Function
+        } else if d.kind == AST_STRUCT_DECL {
+            let ln = lsp_node_line(d, doc.text, str_concat("struct ", d.str_val));
+            let cl = lsp_node_col(d, doc.text, d.str_val);
+            json_arr_push(arr, lsp_make_symbol(d.str_val, 23, doc.uri, ln, cl)); // 23 = Struct
+            let m = d.child;
+            while m != nil {
+                let mln = lsp_node_line(m, doc.text, str_concat("fn ", m.str_val));
+                let mcl = lsp_node_col(m, doc.text, m.str_val);
+                let mname = str_concat(d.str_val, str_concat(".", m.str_val));
+                json_arr_push(arr, lsp_make_symbol(mname, 6, doc.uri, mln, mcl)); // 6 = Method
+                m = m.next;
+            }
+        } else if d.kind == AST_CLASS_DECL {
+            let ln = lsp_node_line(d, doc.text, str_concat("class ", d.str_val));
+            let cl = lsp_node_col(d, doc.text, d.str_val);
+            json_arr_push(arr, lsp_make_symbol(d.str_val, 5, doc.uri, ln, cl)); // 5 = Class
+            let m = d.child;
+            while m != nil {
+                let mln = lsp_node_line(m, doc.text, str_concat("fn ", m.str_val));
+                let mcl = lsp_node_col(m, doc.text, m.str_val);
+                let mname = str_concat(d.str_val, str_concat(".", m.str_val));
+                json_arr_push(arr, lsp_make_symbol(mname, 6, doc.uri, mln, mcl)); // 6 = Method
+                m = m.next;
+            }
+        } else if d.kind == AST_ENUM_DECL {
+            let ln = lsp_node_line(d, doc.text, str_concat("enum ", d.str_val));
+            let cl = lsp_node_col(d, doc.text, str_concat("enum ", d.str_val));
+            json_arr_push(arr, lsp_make_symbol(d.str_val, 10, doc.uri, ln, cl)); // 10 = Enum
+        }
+        d = d.next;
+    }
+
+    return arr;
+}
+
+// ----------------------------------------------------------------------------
+// 9. AST-Backed Completion Provider
+// ----------------------------------------------------------------------------
+
+fn lsp_add_completion(arr: JsonValue, seen: Map, label: string, kind: i64, detail: string) {
+    if str_len(label) == 0 { return; }
+    if map_has(seen, label) { return; }
+    map_put(seen, label, 1);
+
+    let item = json_object();
+    json_set_str(item, "label", label);
+    json_set_int(item, "kind", kind);
+    if str_len(detail) > 0 {
+        json_set_str(item, "detail", detail);
+    }
+    json_arr_push(arr, item);
+}
+
+fn lsp_add_type_members_to_completion(arr: JsonValue, seen: Map, td: ASTNode) {
+    if td == nil { return; }
+    if td.kind == AST_ENUM_DECL {
+        let v = td.child;
+        while v != nil {
+            lsp_add_completion(arr, seen, v.str_val, 20, td.str_val); // 20 = EnumMember
+            v = v.next;
+        }
+        return;
+    }
+    let f = td.left;
+    while f != nil {
+        lsp_add_completion(arr, seen, f.str_val, 5, f.type_name); // 5 = Field
+        f = f.next;
+    }
+    let m = td.child;
+    while m != nil {
+        lsp_add_completion(arr, seen, m.str_val, 2, lsp_format_fn_sig(m)); // 2 = Method
+        m = m.next;
+    }
+}
+
+fn lsp_add_ast_decls_to_completion(arr: JsonValue, seen: Map, ast: ASTNode) {
+    if ast == nil { return; }
+    let d = ast.child;
+    while d != nil {
+        if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL {
+            lsp_add_completion(arr, seen, d.str_val, 3, lsp_format_fn_sig(d)); // 3 = Function
+        } else if d.kind == AST_STRUCT_DECL {
+            lsp_add_completion(arr, seen, d.str_val, 22, "struct"); // 22 = Struct
+        } else if d.kind == AST_CLASS_DECL {
+            lsp_add_completion(arr, seen, d.str_val, 7, "class"); // 7 = Class
+        } else if d.kind == AST_ENUM_DECL {
+            lsp_add_completion(arr, seen, d.str_val, 13, "enum"); // 13 = Enum
+        } else if d.kind == AST_LET_STMT {
+            lsp_add_completion(arr, seen, d.str_val, 6, d.type_name); // 6 = Variable
+        }
+        d = d.next;
+    }
+}
+
+fn lsp_get_completions(doc: LspDoc, line0: i64, char0: i64) -> JsonValue {
+    let arr = json_array();
+    let seen = map_new(128);
+
+    // Check if completing after '.' on a typed receiver
+    if doc != nil {
+        let winfo = lsp_get_word_info(doc.text, line0, char0);
+        if winfo.has_dot && str_len(winfo.prev_word) > 0 {
+            let prev = winfo.prev_word;
+            let td = lsp_find_type_decl(doc, prev);
+            if td != nil {
+                lsp_add_type_members_to_completion(arr, seen, td);
+                return arr;
+            }
+            let cursor_line1 = line0 + 1;
+            let enc_fn = lsp_find_enclosing_fn(doc.local_ast, cursor_line1);
+            let recv_type = lsp_infer_local_type(doc, enc_fn, prev, cursor_line1);
+            if str_len(recv_type) > 0 {
+                let rtd = lsp_find_type_decl(doc, lsp_strip_generic_base(recv_type));
+                if rtd != nil {
+                    lsp_add_type_members_to_completion(arr, seen, rtd);
+                    return arr;
+                }
+            }
+            let imp = doc.imports;
+            while imp != nil {
+                if str_eq(imp.alias_name, prev) {
+                    lsp_add_ast_decls_to_completion(arr, seen, imp.ast);
+                    return arr;
+                }
+                imp = imp.next;
+            }
+        }
+
+        // Local variables & params in enclosing function
+        let enc_fn = lsp_find_enclosing_fn(doc.local_ast, line0 + 1);
+        if enc_fn != nil {
+            let p = enc_fn.left;
+            while p != nil {
+                lsp_add_completion(arr, seen, p.str_val, 6, p.type_name);
+                p = p.next;
+            }
+        }
+
+        // AST declarations from current file & imports
+        lsp_add_ast_decls_to_completion(arr, seen, doc.local_ast);
+        let imp = doc.imports;
+        while imp != nil {
+            lsp_add_ast_decls_to_completion(arr, seen, imp.ast);
+            imp = imp.next;
+        }
+    }
+
+    // Keywords (14 = Keyword)
+    lsp_add_completion(arr, seen, "fn", 14, "keyword");
+    lsp_add_completion(arr, seen, "async", 14, "keyword");
+    lsp_add_completion(arr, seen, "await", 14, "keyword");
+    lsp_add_completion(arr, seen, "let", 14, "keyword");
+    lsp_add_completion(arr, seen, "struct", 14, "keyword");
+    lsp_add_completion(arr, seen, "class", 14, "keyword");
+    lsp_add_completion(arr, seen, "enum", 14, "keyword");
+    lsp_add_completion(arr, seen, "match", 14, "keyword");
+    lsp_add_completion(arr, seen, "deinit", 14, "keyword");
+    lsp_add_completion(arr, seen, "return", 14, "keyword");
+    lsp_add_completion(arr, seen, "if", 14, "keyword");
+    lsp_add_completion(arr, seen, "else", 14, "keyword");
+    lsp_add_completion(arr, seen, "while", 14, "keyword");
+    lsp_add_completion(arr, seen, "for", 14, "keyword");
+    lsp_add_completion(arr, seen, "in", 14, "keyword");
+    lsp_add_completion(arr, seen, "new", 14, "keyword");
+    lsp_add_completion(arr, seen, "raw", 14, "keyword");
+    lsp_add_completion(arr, seen, "weak", 14, "keyword");
+    lsp_add_completion(arr, seen, "as", 14, "keyword");
+    lsp_add_completion(arr, seen, "import", 14, "keyword");
+    lsp_add_completion(arr, seen, "true", 14, "keyword");
+    lsp_add_completion(arr, seen, "false", 14, "keyword");
+    lsp_add_completion(arr, seen, "nil", 14, "keyword");
+    lsp_add_completion(arr, seen, "i8", 14, "type");
+    lsp_add_completion(arr, seen, "i64", 14, "type");
+    lsp_add_completion(arr, seen, "f64", 14, "type");
+    lsp_add_completion(arr, seen, "f32", 14, "type");
+    lsp_add_completion(arr, seen, "bool", 14, "type");
+    lsp_add_completion(arr, seen, "string", 14, "type");
+    lsp_add_completion(arr, seen, "void", 14, "type");
+    lsp_add_completion(arr, seen, "array", 14, "type");
+
+    // Builtins & stdlib functions (3 = Function)
+    lsp_add_completion(arr, seen, "print", 3, "builtin");
+    lsp_add_completion(arr, seen, "alloc_mem", 3, "builtin");
+    lsp_add_completion(arr, seen, "free_mem", 3, "builtin");
+    lsp_add_completion(arr, seen, "read_file", 3, "builtin");
+    lsp_add_completion(arr, seen, "write_file", 3, "builtin");
+    lsp_add_completion(arr, seen, "str_len", 3, "builtin");
+    lsp_add_completion(arr, seen, "str_eq", 3, "builtin");
+    lsp_add_completion(arr, seen, "str_char", 3, "builtin");
+    lsp_add_completion(arr, seen, "str_sub", 3, "builtin");
+    lsp_add_completion(arr, seen, "str_concat", 3, "builtin");
+    lsp_add_completion(arr, seen, "str_from_int", 3, "builtin");
+    lsp_add_completion(arr, seen, "str_from_f64", 3, "builtin");
+    lsp_add_completion(arr, seen, "str_from_f32", 3, "builtin");
+    lsp_add_completion(arr, seen, "get_cmd_arg", 3, "builtin");
+    lsp_add_completion(arr, seen, "delete_file", 3, "builtin");
+    lsp_add_completion(arr, seen, "sleep", 3, "builtin");
+    lsp_add_completion(arr, seen, "get_temp_dir", 3, "builtin");
+    lsp_add_completion(arr, seen, "exec_cmd", 3, "builtin");
+    lsp_add_completion(arr, seen, "exit_process", 3, "builtin");
+    lsp_add_completion(arr, seen, "get_pid", 3, "builtin");
+    lsp_add_completion(arr, seen, "fd_read", 3, "builtin");
+    lsp_add_completion(arr, seen, "fd_write", 3, "builtin");
+    lsp_add_completion(arr, seen, "event_poll_create", 3, "builtin");
+    lsp_add_completion(arr, seen, "event_poll_wait", 3, "builtin");
+    lsp_add_completion(arr, seen, "event_poll_close", 3, "builtin");
+    lsp_add_completion(arr, seen, "crypto_random_bytes", 3, "builtin");
+    lsp_add_completion(arr, seen, "thread_spawn", 3, "builtin");
+    lsp_add_completion(arr, seen, "thread_join", 3, "builtin");
+    lsp_add_completion(arr, seen, "mutex_init", 3, "builtin");
+    lsp_add_completion(arr, seen, "mutex_lock_raw", 3, "builtin");
+    lsp_add_completion(arr, seen, "mutex_unlock_raw", 3, "builtin");
+    lsp_add_completion(arr, seen, "strong_retain_if_nonzero", 3, "builtin");
+    lsp_add_completion(arr, seen, "option_some", 3, "stdlib");
+    lsp_add_completion(arr, seen, "option_none", 3, "stdlib");
+    lsp_add_completion(arr, seen, "option_unwrap", 3, "stdlib");
+    lsp_add_completion(arr, seen, "option_map", 3, "stdlib");
+    lsp_add_completion(arr, seen, "result_ok", 3, "stdlib");
+    lsp_add_completion(arr, seen, "result_err", 3, "stdlib");
+    lsp_add_completion(arr, seen, "result_unwrap", 3, "stdlib");
+    lsp_add_completion(arr, seen, "result_map", 3, "stdlib");
+    lsp_add_completion(arr, seen, "weak_from", 3, "stdlib");
+    lsp_add_completion(arr, seen, "weak_upgrade", 3, "stdlib");
+    lsp_add_completion(arr, seen, "weak_is_alive", 3, "stdlib");
+
+    return arr;
+}
+
+// ----------------------------------------------------------------------------
+// 10. JSON-RPC Message Dispatch & Main Event Loop
+// ----------------------------------------------------------------------------
+
+fn lsp_handle_message(srv: LspServer, msg: JsonValue) {
+    if msg == nil || !json_is_object(msg) { return; }
+
+    let has_id = json_has(msg, "id");
+    let id_val: JsonValue = nil;
+    if has_id {
+        id_val = json_get(msg, "id");
+    }
+    let method = json_get_str(msg, "method", "");
+    let params = json_get(msg, "params");
+
+    if str_eq(method, "initialize") {
+        if params != nil {
+            let root_uri = json_get_str(params, "rootUri", "");
+            if str_len(root_uri) > 0 {
+                srv.workspace_root = lsp_uri_to_path(root_uri);
+            } else {
+                let root_path = json_get_str(params, "rootPath", "");
+                if str_len(root_path) > 0 {
+                    srv.workspace_root = root_path;
+                }
+            }
+        }
+
+        let triggers = json_array();
+        json_arr_push_str(triggers, ".");
+        json_arr_push_str(triggers, ":");
+
+        let comp_prov = json_object();
+        json_set(comp_prov, "triggerCharacters", triggers);
+
+        let caps = json_object();
+        json_set_int(caps, "textDocumentSync", 1);
+        json_set_bool(caps, "definitionProvider", true);
+        json_set_bool(caps, "hoverProvider", true);
+        json_set_bool(caps, "documentSymbolProvider", true);
+        json_set(caps, "completionProvider", comp_prov);
+
+        let info = json_object();
+        json_set_str(info, "name", "gat-lsp");
+        json_set_str(info, "version", "1.3.0");
+
+        let res = json_object();
+        json_set(res, "capabilities", caps);
+        json_set(res, "serverInfo", info);
+
+        lsp_send_response(id_val, res);
+        return;
+    }
+
+    if str_eq(method, "initialized") {
+        return;
+    }
+
+    if str_eq(method, "textDocument/didOpen") {
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            if td != nil {
+                let uri = json_get_str(td, "uri", "");
+                let text = json_get_str(td, "text", "");
+                let ver = json_get_int(td, "version", 0);
+                let doc = lsp_upsert_doc(srv, uri, text, ver);
+                lsp_analyze_doc(srv, doc);
+            }
+        }
+        return;
+    }
+
+    if str_eq(method, "textDocument/didChange") {
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            let changes = json_get(params, "contentChanges");
+            if td != nil && changes != nil && json_arr_len(changes) > 0 {
+                let uri = json_get_str(td, "uri", "");
+                let ver = json_get_int(td, "version", 0);
+                let first_chg = json_arr_get(changes, 0);
+                let text = json_get_str(first_chg, "text", "");
+                let doc = lsp_upsert_doc(srv, uri, text, ver);
+                lsp_analyze_doc(srv, doc);
+            }
+        }
+        return;
+    }
+
+    if str_eq(method, "textDocument/didSave") {
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            if td != nil {
+                let uri = json_get_str(td, "uri", "");
+                let doc = lsp_find_doc(srv, uri);
+                let saved_text = json_get_str(params, "text", "");
+                if str_len(saved_text) > 0 {
+                    doc = lsp_upsert_doc(srv, uri, saved_text, 0);
+                } else if doc == nil {
+                    let fpath = lsp_uri_to_path(uri);
+                    let disk_text = read_file(fpath);
+                    if str_len(disk_text) > 0 {
+                        doc = lsp_upsert_doc(srv, uri, disk_text, 0);
+                    }
+                }
+                if doc != nil {
+                    lsp_analyze_doc(srv, doc);
+                }
+            }
+        }
+        return;
+    }
+
+    if str_eq(method, "textDocument/didClose") {
+        return;
+    }
+
+    if str_eq(method, "textDocument/definition") {
+        let res: JsonValue = nil;
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            let pos = json_get(params, "position");
+            if td != nil && pos != nil {
+                let uri = json_get_str(td, "uri", "");
+                let ln = json_get_int(pos, "line", 0);
+                let ch = json_get_int(pos, "character", 0);
+                let doc = lsp_find_doc(srv, uri);
+                res = lsp_find_definition(doc, ln, ch);
+            }
+        }
+        lsp_send_response(id_val, res);
+        return;
+    }
+
+    if str_eq(method, "textDocument/hover") {
+        let res: JsonValue = nil;
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            let pos = json_get(params, "position");
+            if td != nil && pos != nil {
+                let uri = json_get_str(td, "uri", "");
+                let ln = json_get_int(pos, "line", 0);
+                let ch = json_get_int(pos, "character", 0);
+                let doc = lsp_find_doc(srv, uri);
+                res = lsp_get_hover(doc, ln, ch);
+            }
+        }
+        lsp_send_response(id_val, res);
+        return;
+    }
+
+    if str_eq(method, "textDocument/documentSymbol") {
+        let res = json_array();
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            if td != nil {
+                let uri = json_get_str(td, "uri", "");
+                let doc = lsp_find_doc(srv, uri);
+                res = lsp_get_document_symbols(doc);
+            }
+        }
+        lsp_send_response(id_val, res);
+        return;
+    }
+
+    if str_eq(method, "textDocument/completion") {
+        let res = json_array();
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            let pos = json_get(params, "position");
+            if td != nil && pos != nil {
+                let uri = json_get_str(td, "uri", "");
+                let ln = json_get_int(pos, "line", 0);
+                let ch = json_get_int(pos, "character", 0);
+                let doc = lsp_find_doc(srv, uri);
+                res = lsp_get_completions(doc, ln, ch);
+            }
+        }
+        lsp_send_response(id_val, res);
+        return;
+    }
+
+    if str_eq(method, "shutdown") {
+        srv.shutdown_requested = true;
+        lsp_send_response(id_val, nil);
+        return;
+    }
+
+    if str_eq(method, "exit") {
+        srv.should_exit = true;
+        return;
+    }
+
+    if has_id {
+        lsp_send_response(id_val, nil);
+    }
+}
+
+fn run_lsp() -> i64 {
+    let reader = lsp_reader_new();
+    let srv = lsp_server_new();
+
+    while !srv.should_exit {
+        let body = lsp_read_message(reader);
+        if str_len(body) == 0 {
+            if srv.shutdown_requested {
+                return 0;
+            }
+            return 0;
+        }
+        let parsed = json_parse(body);
+        if result_is_ok(parsed) {
+            let msg = result_unwrap(parsed);
+            lsp_handle_message(srv, msg);
+        }
+    }
+
+    if srv.shutdown_requested {
+        return 0;
+    }
+    return 0;
+}

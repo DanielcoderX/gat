@@ -1,0 +1,128 @@
+// Black-box acceptance test: Scalar f64 / f32 arithmetic, comparisons, calls, casts, print
+
+fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    let diff = a - b;
+    if diff < 0.0 {
+        diff = -diff;
+    }
+    return diff <= eps;
+}
+
+fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    let diff = a - b;
+    let zero: f32 = 0.0;
+    if diff < zero {
+        diff = -diff;
+    }
+    return diff <= eps;
+}
+
+// Mixed >8-arg float + int call to verify independent GP (X0..X7) and FP (D0..D7 / S0..S7) register allocation
+fn mixed_call_f64(
+    i0: i64, f0: f64, i1: i64, f1: f64,
+    i2: i64, f2: f64, i3: i64, f3: f64,
+    i4: i64, f4: f64, f5: f32, f6: f64,
+    f7: f64, f8: f64, i5: i64
+) -> f64 {
+    let isum = (i0 + i1 + i2 + i3 + i4 + i5) as f64;
+    let fsum = f0 + f1 + f2 + f3 + f4 + (f5 as f64) + f6 + f7 + f8;
+    return isum + fsum;
+}
+
+fn f32_mix(a: f32, n: i64, b: f32) -> f32 {
+    let nf = n as f32;
+    return (a * nf) - b;
+}
+
+fn apply_f64(fn_ptr: fn(f64, f64) -> f64, x: f64, y: f64) -> f64 {
+    return fn_ptr(x, y);
+}
+
+fn sub_f64(x: f64, y: f64) -> f64 {
+    return x - y;
+}
+
+fn main() -> i64 {
+    // 1. f64 arithmetic & unary negation
+    let a: f64 = 3.5;
+    let b: f64 = 1.25;
+    let sum = a + b;
+    let diff = a - b;
+    let prod = a * b;
+    let quot = a / b;
+    let neg_a = -a;
+
+    if !approx_f64(sum, 4.75, 0.000001) { print("FAIL f64 add\n"); return 1; }
+    if !approx_f64(diff, 2.25, 0.000001) { print("FAIL f64 sub\n"); return 1; }
+    if !approx_f64(prod, 4.375, 0.000001) { print("FAIL f64 mul\n"); return 1; }
+    if !approx_f64(quot, 2.8, 0.000001) { print("FAIL f64 div\n"); return 1; }
+    if !approx_f64(neg_a, -3.5, 0.000001) { print("FAIL f64 neg\n"); return 1; }
+
+    // Scientific notation literal
+    let sci: f64 = 1.5e-2;
+    if !approx_f64(sci, 0.015, 0.000001) { print("FAIL f64 sci\n"); return 1; }
+
+    // 2. f64 comparisons
+    if !(1.5 == 1.5) { print("FAIL f64 ==\n"); return 1; }
+    if !(1.5 != 2.5) { print("FAIL f64 !=\n"); return 1; }
+    if !(1.5 < 2.5) { print("FAIL f64 <\n"); return 1; }
+    if (2.5 < 1.5) { print("FAIL f64 !< \n"); return 1; }
+    if !(2.5 <= 2.5) { print("FAIL f64 <=\n"); return 1; }
+    if !(1.5 <= 2.5) { print("FAIL f64 <=2\n"); return 1; }
+    if !(3.5 > 2.5) { print("FAIL f64 >\n"); return 1; }
+    if !(3.5 >= 3.5) { print("FAIL f64 >=\n"); return 1; }
+    if !(-2.0 < -1.0) { print("FAIL f64 neg <\n"); return 1; }
+
+    // 3. f32 arithmetic, unary neg, comparisons
+    let fa: f32 = 6.25;
+    let fb: f32 = 2.5;
+    let feps: f32 = 0.0001;
+    if !approx_f32(fa + fb, 8.75, feps) { print("FAIL f32 add\n"); return 1; }
+    if !approx_f32(fa - fb, 3.75, feps) { print("FAIL f32 sub\n"); return 1; }
+    if !approx_f32(fa * fb, 15.625, feps) { print("FAIL f32 mul\n"); return 1; }
+    if !approx_f32(fa / fb, 2.5, feps) { print("FAIL f32 div\n"); return 1; }
+    if !approx_f32(-fb, -2.5, feps) { print("FAIL f32 neg\n"); return 1; }
+    if !(fb < fa) { print("FAIL f32 <\n"); return 1; }
+    if !(fa >= fb) { print("FAIL f32 >=\n"); return 1; }
+    if !(fb == 2.5) { print("FAIL f32 ==\n"); return 1; }
+    if !(fb != fa) { print("FAIL f32 !=\n"); return 1; }
+
+    // 4. Casts (f64 <-> f32, i64 <-> f64, i64 <-> f32)
+    let x_i: i64 = 42;
+    let x_f64: f64 = x_i as f64;
+    if !approx_f64(x_f64, 42.0, 0.000001) { print("FAIL i64->f64\n"); return 1; }
+    let back_i: i64 = (42.9 as i64);
+    if back_i != 42 { print("FAIL f64->i64\n"); return 1; }
+    let neg_i: i64 = (-7.8 as i64);
+    if neg_i != -7 { print("FAIL neg f64->i64\n"); return 1; }
+
+    let d_val: f64 = 9.25;
+    let s_val: f32 = d_val as f32;
+    let d_back: f64 = s_val as f64;
+    if !approx_f64(d_back, 9.25, 0.0001) { print("FAIL f64<->f32\n"); return 1; }
+
+    let s_from_i: f32 = 12 as f32;
+    let i_from_s: i64 = s_from_i as i64;
+    if i_from_s != 12 { print("FAIL i64<->f32\n"); return 1; }
+
+    // 5. Multi-arg mixed calls + indirect call
+    let mc = mixed_call_f64(1, 0.5, 2, 1.5, 3, 2.5, 4, 3.5, 5, 4.5, 1.0 as f32, 5.5, 6.5, 7.5, 6);
+    // isum = 1+2+3+4+5+6 = 21.0; fsum = 0.5+1.5+2.5+3.5+4.5+1.0+5.5+6.5+7.5 = 33.0; total = 54.0
+    if !approx_f64(mc, 54.0, 0.0001) { print("FAIL mixed_call_f64\n"); return 1; }
+
+    let fm = f32_mix(1.5 as f32, 4, 0.5 as f32);
+    if !approx_f32(fm, 5.5, feps) { print("FAIL f32_mix\n"); return 1; }
+
+    let ind = apply_f64(sub_f64, 10.5, 3.25);
+    if !approx_f64(ind, 7.25, 0.000001) { print("FAIL indirect f64\n"); return 1; }
+
+    // 6. print & str_from_f64 / str_from_f32
+    let s64 = str_from_f64(3.25);
+    if str_len(s64) == 0 { print("FAIL str_from_f64 empty\n"); return 1; }
+    let s32 = str_from_f32(1.5 as f32);
+    if str_len(s32) == 0 { print("FAIL str_from_f32 empty\n"); return 1; }
+    print("f64=", 3.25, " f32=", (1.5 as f32), " s64=", s64, " s32=", s32, "\n");
+
+    print("[PASS] test_float\n");
+    return 0;
+}

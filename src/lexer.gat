@@ -6,6 +6,337 @@
 // 4. Lexer Implementation
 // ----------------------------------------------------------------------------
 
+fn lex_bi_mul_small(b: raw i64, m: i64) {
+    let len = b[0];
+    if len == 0 || m == 1 { return; }
+    if m == 0 {
+        b[0] = 0;
+        return;
+    }
+    let carry: i64 = 0;
+    let i: i64 = 1;
+    while i <= len {
+        let cur = b[i] * m + carry;
+        b[i] = cur % 1073741824;
+        carry = cur / 1073741824;
+        i = i + 1;
+    }
+    while carry > 0 {
+        len = len + 1;
+        b[len] = carry % 1073741824;
+        carry = carry / 1073741824;
+    }
+    b[0] = len;
+}
+
+fn lex_bi_add_small(b: raw i64, a: i64) {
+    if a == 0 { return; }
+    let len = b[0];
+    if len == 0 {
+        b[0] = 1;
+        b[1] = a;
+        return;
+    }
+    let carry = a;
+    let i: i64 = 1;
+    while i <= len && carry > 0 {
+        let cur = b[i] + carry;
+        b[i] = cur % 1073741824;
+        carry = cur / 1073741824;
+        i = i + 1;
+    }
+    while carry > 0 {
+        len = len + 1;
+        b[len] = carry % 1073741824;
+        carry = carry / 1073741824;
+        b[0] = len;
+    }
+}
+
+fn lex_bi_copy(dst: raw i64, src: raw i64) {
+    let len = src[0];
+    dst[0] = len;
+    let i: i64 = 1;
+    while i <= len {
+        dst[i] = src[i];
+        i = i + 1;
+    }
+}
+
+fn lex_bi_cmp(a: raw i64, b: raw i64) -> i64 {
+    let alen = a[0];
+    let blen = b[0];
+    if alen < blen { return 0 - 1; }
+    if alen > blen { return 1; }
+    let i = alen;
+    while i >= 1 {
+        if a[i] < b[i] { return 0 - 1; }
+        if a[i] > b[i] { return 1; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn lex_bi_sub(a: raw i64, b: raw i64) {
+    let alen = a[0];
+    let blen = b[0];
+    let borrow: i64 = 0;
+    let i: i64 = 1;
+    while i <= alen {
+        let av = a[i];
+        let bv: i64 = 0;
+        if i <= blen { bv = b[i]; }
+        let diff = av - bv - borrow;
+        if diff < 0 {
+            diff = diff + 1073741824;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        a[i] = diff;
+        i = i + 1;
+    }
+    while alen > 0 && a[alen] == 0 {
+        alen = alen - 1;
+    }
+    a[0] = alen;
+}
+
+fn lex_bi_shl(b: raw i64, shift: i64) {
+    if b[0] == 0 || shift <= 0 { return; }
+    let w = shift / 30;
+    let bs = shift % 30;
+    if w > 0 {
+        let len = b[0];
+        let i = len;
+        while i >= 1 {
+            b[i + w] = b[i];
+            i = i - 1;
+        }
+        let z: i64 = 1;
+        while z <= w {
+            b[z] = 0;
+            z = z + 1;
+        }
+        b[0] = len + w;
+    }
+    if bs > 0 {
+        let p2: i64 = 1;
+        let k: i64 = 0;
+        while k < bs {
+            p2 = p2 * 2;
+            k = k + 1;
+        }
+        lex_bi_mul_small(b, p2);
+    }
+}
+
+fn lex_bi_bit_len(b: raw i64) -> i64 {
+    let len = b[0];
+    if len == 0 { return 0; }
+    let top = b[len];
+    let bits: i64 = 0;
+    while top > 0 {
+        bits = bits + 1;
+        top = top / 2;
+    }
+    return (len - 1) * 30 + bits;
+}
+
+fn lex_bi_mul_pow10(b: raw i64, exp10: i64) {
+    let rem = exp10;
+    while rem >= 9 {
+        lex_bi_mul_small(b, 1000000000);
+        rem = rem - 9;
+    }
+    while rem > 0 {
+        lex_bi_mul_small(b, 10);
+        rem = rem - 1;
+    }
+}
+
+fn lexer_parse_f64_bits(s: string) -> i64 {
+    let len = str_len(s);
+    let m: raw i64 = alloc_mem(640);
+    m[0] = 0;
+
+    let sig_digits: i64 = 0;
+    let seen_dot = false;
+    let dec_exp: i64 = 0;
+    let has_sticky = false;
+    let max_sig: i64 = 60;
+
+    let i: i64 = 0;
+    while i < len {
+        let c = str_char(s, i);
+        if c == 101 || c == 69 { // 'e' or 'E'
+            i = i + 1;
+            let exp_neg = false;
+            if i < len {
+                let sc = str_char(s, i);
+                if sc == 45 { exp_neg = true; i = i + 1; }
+                else if sc == 43 { i = i + 1; }
+            }
+            let exp_val: i64 = 0;
+            while i < len {
+                let ec = str_char(s, i);
+                if ec >= 48 && ec <= 57 {
+                    if exp_val < 1000000 {
+                        exp_val = exp_val * 10 + (ec - 48);
+                    }
+                }
+                i = i + 1;
+            }
+            if exp_neg { dec_exp = dec_exp - exp_val; }
+            else { dec_exp = dec_exp + exp_val; }
+        } else if c == 46 { // '.'
+            seen_dot = true;
+            i = i + 1;
+        } else if c >= 48 && c <= 57 {
+            let d = c - 48;
+            if sig_digits == 0 && d == 0 {
+                if seen_dot { dec_exp = dec_exp - 1; }
+            } else {
+                if sig_digits < max_sig {
+                    lex_bi_mul_small(m, 10);
+                    lex_bi_add_small(m, d);
+                    sig_digits = sig_digits + 1;
+                    if seen_dot { dec_exp = dec_exp - 1; }
+                } else {
+                    if d != 0 { has_sticky = true; }
+                    if !seen_dot { dec_exp = dec_exp + 1; }
+                }
+            }
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+
+    if m[0] == 0 {
+        free_mem(m);
+        return 0;
+    }
+
+    if has_sticky {
+        lex_bi_mul_small(m, 10);
+        lex_bi_add_small(m, 1);
+        dec_exp = dec_exp - 1;
+        sig_digits = sig_digits + 1;
+    }
+
+    let approx_exp10 = dec_exp + sig_digits - 1;
+    let inf_bits: i64 = 9218868437227405312; // 0x7FF0000000000000
+    if approx_exp10 > 309 {
+        free_mem(m);
+        return inf_bits;
+    }
+    if approx_exp10 < (0 - 325) {
+        free_mem(m);
+        return 0;
+    }
+
+    let n_bi: raw i64 = m;
+    let d_bi: raw i64 = alloc_mem(640);
+    d_bi[0] = 1;
+    d_bi[1] = 1;
+
+    if dec_exp > 0 {
+        lex_bi_mul_pow10(n_bi, dec_exp);
+    } else if dec_exp < 0 {
+        lex_bi_mul_pow10(d_bi, 0 - dec_exp);
+    }
+
+    let bn = lex_bi_bit_len(n_bi);
+    let bd = lex_bi_bit_len(d_bi);
+    let e = bn - bd;
+    if e > 0 {
+        lex_bi_shl(d_bi, e);
+    } else if e < 0 {
+        lex_bi_shl(n_bi, 0 - e);
+    }
+
+    if lex_bi_cmp(n_bi, d_bi) < 0 {
+        e = e - 1;
+        lex_bi_mul_small(n_bi, 2);
+    } else {
+        let d2: raw i64 = alloc_mem(640);
+        lex_bi_copy(d2, d_bi);
+        lex_bi_mul_small(d2, 2);
+        while lex_bi_cmp(n_bi, d2) >= 0 {
+            e = e + 1;
+            lex_bi_copy(d_bi, d2);
+            lex_bi_mul_small(d2, 2);
+        }
+        free_mem(d2);
+    }
+
+    if e > 1023 {
+        free_mem(n_bi);
+        free_mem(d_bi);
+        return inf_bits;
+    }
+    if e < (0 - 1075) {
+        free_mem(n_bi);
+        free_mem(d_bi);
+        return 0;
+    }
+    if e == (0 - 1075) {
+        let res_sub: i64 = 0;
+        if lex_bi_cmp(n_bi, d_bi) > 0 { res_sub = 1; }
+        free_mem(n_bi);
+        free_mem(d_bi);
+        return res_sub;
+    }
+
+    let nbits: i64 = 53;
+    if e < (0 - 1022) {
+        nbits = 1075 + e;
+    }
+
+    let q: i64 = 0;
+    let k: i64 = 0;
+    while k < nbits {
+        q = q * 2;
+        if lex_bi_cmp(n_bi, d_bi) >= 0 {
+            q = q + 1;
+            lex_bi_sub(n_bi, d_bi);
+        }
+        if k < nbits - 1 {
+            lex_bi_mul_small(n_bi, 2);
+        }
+        k = k + 1;
+    }
+
+    lex_bi_mul_small(n_bi, 2);
+    let rcmp = lex_bi_cmp(n_bi, d_bi);
+    if rcmp > 0 || (rcmp == 0 && (q % 2) == 1) {
+        q = q + 1;
+    }
+
+    free_mem(n_bi);
+    free_mem(d_bi);
+
+    let pow2_52: i64 = 4503599627370496;
+    let pow2_53: i64 = 9007199254740992;
+    if e >= (0 - 1022) {
+        if q == pow2_53 {
+            q = pow2_52;
+            e = e + 1;
+        }
+        if e > 1023 {
+            return inf_bits;
+        }
+        let biased_exp = e + 1023;
+        return biased_exp * pow2_52 + (q - pow2_52);
+    }
+
+    if q >= pow2_52 {
+        return pow2_52;
+    }
+    return q;
+}
+
 fn lexer_new(input: string) -> Lexer {
     let l = new Lexer {
         input: input,
@@ -296,10 +627,11 @@ fn lexer_next_token(l: Lexer) -> Token {
         return tok;
     }
 
-    // Number literals (Decimal or Hex)
+    // Number literals (Decimal, Hex, or Float)
     if is_digit(l.ch) {
-        let num: i64 = 0;
+        let start = l.pos;
         if l.ch == 48 && (lexer_peek_char(l) == 120 || lexer_peek_char(l) == 88) {
+            let num: i64 = 0;
             lexer_read_char(l); // '0'
             lexer_read_char(l); // 'x'
             while is_hex_digit(l.ch) {
@@ -310,12 +642,59 @@ fn lexer_next_token(l: Lexer) -> Token {
                 num = num * 16 + digit_val;
                 lexer_read_char(l);
             }
-        } else {
+            tok.kind = TOK_INT;
+            tok.val_i64 = num;
+            tok.lit = str_from_int(num);
+            return tok;
+        }
+
+        let num: i64 = 0;
+        while is_digit(l.ch) {
+            num = num * 10 + (l.ch - 48);
+            lexer_read_char(l);
+        }
+
+        let is_float = false;
+        if l.ch == 46 && is_digit(lexer_peek_char(l)) {
+            is_float = true;
+            lexer_read_char(l); // '.'
             while is_digit(l.ch) {
-                num = num * 10 + (l.ch - 48);
                 lexer_read_char(l);
             }
         }
+
+        if l.ch == 101 || l.ch == 69 { // 'e' or 'E'
+            let pk = lexer_peek_char(l);
+            let has_exp_digits = false;
+            if is_digit(pk) {
+                has_exp_digits = true;
+            } else if pk == 43 || pk == 45 {
+                if l.read_pos + 1 < l.len {
+                    if is_digit(str_char(l.input, l.read_pos + 1)) {
+                        has_exp_digits = true;
+                    }
+                }
+            }
+            if has_exp_digits {
+                is_float = true;
+                lexer_read_char(l); // 'e' or 'E'
+                if l.ch == 43 || l.ch == 45 {
+                    lexer_read_char(l);
+                }
+                while is_digit(l.ch) {
+                    lexer_read_char(l);
+                }
+            }
+        }
+
+        if is_float {
+            let flit = str_sub(l.input, start, l.pos - start);
+            tok.kind = TOK_FLOAT;
+            tok.lit = flit;
+            tok.val_i64 = lexer_parse_f64_bits(flit);
+            return tok;
+        }
+
         tok.kind = TOK_INT;
         tok.val_i64 = num;
         tok.lit = str_from_int(num);

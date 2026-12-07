@@ -15,9 +15,7 @@ fn weak_upgrade<T>(w: weak T) -> Option<T> {
     if w == nil {
         return option_none();
     }
-    let sc = strong_count(w);
-    if sc > 0 {
-        strong_retain(w);
+    if strong_retain_if_nonzero(w) {
         let obj: T = w;
         return option_some(obj);
     }

@@ -12,6 +12,7 @@ let TOK_IDENT: i64 = 1;
 let TOK_INT: i64 = 2;
 let TOK_STRING: i64 = 3;
 let TOK_BOOL: i64 = 4;
+let TOK_FLOAT: i64 = 5;
 let TOK_FN: i64 = 10;
 let TOK_LET: i64 = 11;
 let TOK_STRUCT: i64 = 12;
@@ -70,6 +71,7 @@ fn token_kind_name(kind: i64) -> string {
     if kind == TOK_INT { return "integer"; }
     if kind == TOK_STRING { return "string"; }
     if kind == TOK_BOOL { return "boolean"; }
+    if kind == TOK_FLOAT { return "float"; }
     if kind == TOK_FN { return "fn"; }
     if kind == TOK_LET { return "let"; }
     if kind == TOK_STRUCT { return "struct"; }
@@ -159,6 +161,9 @@ let AST_ARRAY_LIT: i64 = 32;
 let AST_INTERP_EXPR: i64 = 33;
 let AST_AWAIT_EXPR: i64 = 34;
 let AST_ASYNC_FN_DECL: i64 = 35;
+let AST_FLOAT_LIT: i64 = 36;
+let AST_CAST: i64 = 37;
+let AST_METHOD_CALL: i64 = 38;
 
 // IR Opcode Kinds
 let IR_OP_ALLOC_HEAP: i64 = 1;
@@ -185,6 +190,8 @@ let IR_OP_CONST_FN: i64 = 21;
 let IR_OP_CALL_INDIRECT: i64 = 22;
 let IR_OP_WEAK_RETAIN: i64 = 23;
 let IR_OP_WEAK_RELEASE: i64 = 24;
+let IR_OP_CONST_FLOAT: i64 = 25;
+let IR_OP_CAST: i64 = 26;
 
 // Type Kinds
 let TYPE_VOID: i64 = 0;
@@ -196,4 +203,6 @@ let TYPE_CLASS: i64 = 5;
 let TYPE_RAW: i64 = 6;
 let TYPE_FN: i64 = 7;
 let TYPE_WEAK: i64 = 8;
+let TYPE_F64: i64 = 9;
+let TYPE_F32: i64 = 10;
 

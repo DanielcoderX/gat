@@ -1,0 +1,21 @@
+// Negative compile-time acceptance test: [E0006] on unsafe thread_spawn class capture
+
+import "std/thread.gat";
+
+class UnsafeBox {
+    v: i64;
+}
+
+fn bad_worker(b: UnsafeBox) {
+    print(b.v, "\n");
+}
+
+fn main() -> i64 {
+    let b = new UnsafeBox { v: 1 };
+    let h = thread_spawn(bad_worker, b);
+    let fn_i64: i64 = 0;
+    let h2 = thread_spawn(fn_i64, b);
+    thread_join(h);
+    thread_join(h2);
+    return 0;
+}

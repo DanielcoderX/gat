@@ -27,8 +27,10 @@ import "std/str.gat";
 import "std/fs.gat";
 import "std/process.gat";
 import "std/mod.gat";
+import "cli/lsp.gat";
+import "cli/repl.gat";
 
-fn compile_to_binary_target(src_path: string, out_path: string, target_backend: TargetBackend) -> bool {
+fn compile_to_binary_target_opts(src_path: string, out_path: string, target_backend: TargetBackend, is_debug: i64) -> bool {
     let src = read_file(src_path);
     if str_len(src) == 0 {
         print("[Error] Failed to read source file: ", src_path, "\n");
@@ -67,6 +69,7 @@ fn compile_to_binary_target(src_path: string, out_path: string, target_backend: 
     }
 
     let ir_ctx = ir_new(tc);
+    ir_ctx.debug_info = is_debug;
     ir_build_program(ir_ctx, prog);
     opt_optimize_program(ir_ctx);
 
@@ -76,6 +79,7 @@ fn compile_to_binary_target(src_path: string, out_path: string, target_backend: 
     } else {
         let is_aarch64 = target_is_arm64(target_backend);
         let cg: CodeGen = cg_new_target(target_backend);
+        cg.debug_info = is_debug;
         if is_aarch64 {
             cg_arm64_emit_runtime(cg);
         } else {
@@ -91,6 +95,11 @@ fn compile_to_binary_target(src_path: string, out_path: string, target_backend: 
             }
             fn_cur = fn_cur.next;
         }
+        if is_aarch64 {
+            cg_arm64_emit_deinit_dispatch(cg, ir_ctx);
+        } else {
+            cg_emit_deinit_dispatch(cg, ir_ctx);
+        }
 
         if target_is_macos(target_backend) {
             success = macho_build_executable(ir_ctx, cg, out_path);
@@ -101,6 +110,10 @@ fn compile_to_binary_target(src_path: string, out_path: string, target_backend: 
         }
     }
     return success;
+}
+
+fn compile_to_binary_target(src_path: string, out_path: string, target_backend: TargetBackend) -> bool {
+    return compile_to_binary_target_opts(src_path, out_path, target_backend, 0);
 }
 
 fn compile_to_binary(src_path: string, out_path: string) -> bool {
@@ -137,6 +150,7 @@ fn run_build() -> i64 {
 
     let out_path = "";
     let target_backend = target_detect_host();
+    let is_debug: i64 = 0;
 
     let arg_idx: i64 = 3;
     let opt = get_cmd_arg(arg_idx);
@@ -148,7 +162,7 @@ fn run_build() -> i64 {
             let tname = str_sub(opt, 9, str_len(opt) - 9);
             target_backend = target_from_name(tname);
         } else if str_eq(opt, "-g") || str_eq(opt, "--debug") {
-            // debug mode flag
+            is_debug = 1;
         }
         arg_idx = arg_idx + 1;
         opt = get_cmd_arg(arg_idx);
@@ -162,7 +176,7 @@ fn run_build() -> i64 {
         }
     }
 
-    let ok = compile_to_binary_target(src_path, out_path, target_backend);
+    let ok = compile_to_binary_target_opts(src_path, out_path, target_backend, is_debug);
     if ok {
         print("[gat] Compiled successfully -> ", out_path, "\n");
         return 0;
@@ -173,10 +187,17 @@ fn run_build() -> i64 {
 }
 
 fn run_run() -> i64 {
-    let src_path = get_cmd_arg(2);
+    let is_debug: i64 = 0;
+    let src_arg_idx: i64 = 2;
+    let src_path = get_cmd_arg(src_arg_idx);
+    if str_eq(src_path, "-g") || str_eq(src_path, "--debug") {
+        is_debug = 1;
+        src_arg_idx = 3;
+        src_path = get_cmd_arg(src_arg_idx);
+    }
     if str_len(src_path) == 0 {
         print("[Error] Missing source file for 'gat run'.\n");
-        print("Usage: gat run <source.gat>\n");
+        print("Usage: gat run [-g] <source.gat>\n");
         return 1;
     }
 
@@ -190,7 +211,7 @@ fn run_run() -> i64 {
         temp_out = str_concat(temp_dir, str_concat("gat_run_", str_concat(pid_str, ".exe")));
     }
 
-    let ok = compile_to_binary(src_path, temp_out);
+    let ok = compile_to_binary_target_opts(src_path, temp_out, target_detect_host(), is_debug);
     if !ok {
         print("[gat] Compilation failed.\n");
         return 1;
@@ -209,7 +230,7 @@ fn run_run() -> i64 {
         sb_append(cmd_sb, "\"");
     }
 
-    let arg_idx: i64 = 3;
+    let arg_idx: i64 = src_arg_idx + 1;
     let extra_arg = get_cmd_arg(arg_idx);
     while str_len(extra_arg) > 0 {
         sb_append(cmd_sb, " ");
@@ -562,15 +583,11 @@ fn main() -> i64 {
     }
 
     if str_eq(cmd, "lsp") || str_eq(cmd, "--lsp") {
-        let server_path = "editors/vscode/server.js";
-        let lsp_cmd = str_concat("PATH=$PATH:~/.nvm/versions/node/$(ls ~/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/opt/homebrew/bin node ", server_path);
-        return proc_exec(lsp_cmd);
+        return run_lsp();
     }
 
     if str_eq(cmd, "repl") || str_eq(cmd, "--repl") {
-        let repl_path = "cli/repl.js";
-        let repl_cmd = str_concat("PATH=$PATH:~/.nvm/versions/node/$(ls ~/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/opt/homebrew/bin node ", repl_path);
-        return proc_exec(repl_cmd);
+        return run_repl();
     }
 
     print("[Error] Unknown command '", cmd, "'. Run 'gat help' for usage.\n");

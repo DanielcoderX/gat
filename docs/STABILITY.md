@@ -43,8 +43,9 @@ To earn this promise honestly, this document outlines the exact boundaries of wh
 |---|---|---|
 | **Object Header Layout** | **Stable** | 24-byte header (`[-24: strong_count]`, `[-16: weak_count]`, `[-8: type_tag]`) is frozen for ABI compatibility. |
 | **Deterministic RAII Destructors** (`deinit`) | **Stable** | Immediate synchronous invocation upon `strong_count == 0` is guaranteed. |
-| **Cycle Breaking** (`weak T`, `weak_from`, `weak_upgrade`) | **Stable** | Non-owning weak reference semantics and two-tier deallocation are frozen. |
-| **Thread-Boundary Isolation** | **Stable** | Compile-time prohibition against passing reference-counted types (`class`, `string`, `weak T`) across thread boundaries is frozen. |
+| **Cycle Breaking** (`weak T`, `weak_from`, `weak_upgrade`) | **Stable** | Non-owning weak reference semantics and two-tier atomic deallocation (`strong_retain_if_nonzero` CAS upgrade, freeing only when both `strong_count == 0` and `weak_count == 0`) are frozen. |
+| **Thread-Safe Atomic ARC** (`strong_retain`, `strong_release`, `weak_retain`, `weak_release`) | **Stable** | Hardware atomic refcount updates (`ldaxr`/`stlxr` acquire-release loops on ARM64 for universal ARMv8.0+ compatibility; `lock xadd`/`lock cmpxchg` on x86-64) ensure race-free refcounting across threads sharing memory. |
+| **Thread-Boundary Isolation (`[E0006]`)** | **Stable** | Retained compile-time `[E0006]` error prohibiting direct passing of reference-counted types (`class`, `string`, `weak T`) in `thread_spawn` captures is frozen. |
 
 ### 2.3 Module System & Toolchain (FROZEN)
 
@@ -66,14 +67,20 @@ To earn this promise honestly, this document outlines the exact boundaries of wh
 |---|---|---|---|---|---|
 | **Windows** | x86-64 | PE32+ Standalone `.exe` | Direct `kernel32.dll` / `ws2_32.dll` | Win32 Threads & Critical Sections | **Tier 1 (Stable)** |
 | **Linux** | x86-64 | Static ELF64 Executable | Zero libc direct `syscall` instructions | Direct `sys_clone` & Futex Mutexes | **Tier 1 (Stable)** |
-| **Linux ARM64** | AArch64 | Static ELF64 Executable | Zero libc direct `svc #0` instructions | **Experimental** (missing `sys_clone`) | **Tier 2 (Supported)** |
+| **Linux ARM64** | AArch64 | Static ELF64 Executable | Zero libc direct `svc #0` instructions | Direct `sys_clone` (`0x40711`), `sys_exit` (`93`), `sys_wait4` (`__WALL`), `ldaxr`/`stlxr` mutexes | **Tier 1 (Stable)** |
 | **macOS Apple Silicon** | ARM64 | Mach-O 64-bit Executable / Object | Direct Darwin `svc #0x80` syscalls & native linking | Darwin Thread Runtime & Mutexes | **Tier 1 (Stable)** |
 
 ### Explicit Exclusions & Backend Exceptions
 
 > [!NOTE]
+> **Linux ARM64 Thread Stability & Atomic ARC**:
+> - **Linux ARM64 Threads**: `__gat_thread_spawn` allocates a 64KB stack and invokes `sys_clone` (`x8 = 220`) with flags `0x40711` (`CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SYSVSEM | SIGCHLD`), child threads terminate via `sys_exit` (`x8 = 93`) instead of `sys_exit_group` (`94`, which would terminate the entire process), and `__gat_thread_join` waits via `sys_wait4` (`x8 = 260`, `WNOHANG` unset, `__WALL = 0x40000000`).
+> - **Atomic ARC**: Reference counts in the 24-byte header use `ldaxr`/`stlxr` loops on ARM64 (avoiding ARMv8.1 LSE `ldaddal` to preserve ARMv8.0 compatibility) and `lock xadd` / `lock cmpxchg` on x86-64. `weak_upgrade` uses atomic CAS via `strong_retain_if_nonzero`, and two-tier deallocation frees the backing allocation only when both `strong_count` and `weak_count` reach zero.
+> - **Compile-Time Safety (`[E0006]`)**: Even with atomic ARC, the compile-time `[E0006]` diagnostic rejecting unsafe `class`/`string`/`weak T` captures in `thread_spawn` remains enforced to preserve thread-boundary isolation guarantees.
+
+> [!NOTE]
 > **macOS Mach-O Direct Native Linking**:
-> On macOS ARM64, `gatc` natively links standalone Mach-O executables (`MH_EXECUTE`) directly and invokes macOS `codesign` for ad-hoc signing, eliminating any external compiler or linker (`clang`/`ld64`) requirement. Relocatable Mach-O object files (`.o`) remain fully supported for custom toolchains when requested via `-o file.o`.
+> On macOS ARM64, `gatc` natively links standalone Mach-O executables (`MH_EXECUTE`) and emits an embedded ad-hoc `LC_CODE_SIGNATURE` (SHA-256) directly in `__LINKEDIT`, eliminating any external compiler, linker, or signing tool (`clang`/`ld64`/`codesign`) requirement. Relocatable Mach-O object files (`.o`) remain fully supported for custom toolchains when requested via `-o file.o`.
 
 ---
 
@@ -96,7 +103,7 @@ To earn this promise honestly, this document outlines the exact boundaries of wh
 - **`std/http.gat`**: HTTP/1.1 client request parser, router, sequential server (`http_server_handle_one`), and response serializers.
 
 ### Conditionally Stable Modules
-- **`std/thread.gat`** and **`std/sync.gat`**: **Frozen on Windows x86-64 and Linux x86-64**. Marked **Experimental** on ARM64 targets.
+- **`std/thread.gat`** and **`std/sync.gat`**: **Stable on Windows x86-64, Linux x86-64, Linux ARM64, and macOS ARM64** (with retained `[E0006]` compile-time capture checks and atomic ARC).
 - **`http_server_handle_one_concurrent`**: Frozen on Tier 1 backends.
 
 ---

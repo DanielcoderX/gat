@@ -1,0 +1,168 @@
+// Black-box acceptance test: async/await state-machine lowering + OS kqueue polling
+
+import "std/event.gat";
+import "std/net.gat";
+
+async fn async_leaf_a(x: i64) -> i64 {
+    await async_sleep(10);
+    return x + 10;
+}
+
+async fn async_leaf_b(y: i64) -> i64 {
+    await async_sleep(10);
+    return y * 2;
+}
+
+async fn async_branch_and_loop(flag: bool, n: i64) -> i64 {
+    let acc: i64 = 0;
+    if flag {
+        let a = await async_leaf_a(5);
+        acc = acc + a; // 15
+    } else {
+        let b = await async_leaf_b(5);
+        acc = acc + b;
+    }
+
+    let i: i64 = 0;
+    while i < n {
+        let step = await async_leaf_a(i);
+        acc = acc + step;
+        i = i + 1;
+    }
+    return acc;
+}
+
+async fn async_compound(x: i64, y: i64) -> i64 {
+    // Compound await expression: (await a()) + (await b())
+    return (await async_leaf_a(x)) + (await async_leaf_b(y));
+}
+
+fn main() -> i64 {
+    // 1. Compound await expression in sync main (block_on + kqueue)
+    let c_res = await async_compound(7, 8);
+    // (7 + 10) + (8 * 2) = 17 + 16 = 33
+    if c_res != 33 {
+        print("FAIL compound await: got ", c_res, "\n");
+        return 1;
+    }
+
+    // 2. Control flow (if/else + while) with await
+    let bl_true = await async_branch_and_loop(true, 3);
+    // 15 + (10 + 11 + 12) = 48
+    if bl_true != 48 {
+        print("FAIL async branch/loop true: got ", bl_true, "\n");
+        return 1;
+    }
+
+    let bl_false = await async_branch_and_loop(false, 2);
+    // 10 + (10 + 11) = 31
+    if bl_false != 31 {
+        print("FAIL async branch/loop false: got ", bl_false, "\n");
+        return 1;
+    }
+
+    // 3. Direct OS kqueue poll: timer-only wait (count == 0, timeout_ms > 0)
+    let pfd = event_poll_create();
+    if pfd < 0 {
+        print("FAIL event_poll_create\n");
+        return 1;
+    }
+    let timer_rc = event_poll_wait(pfd, nil, nil, 0, 10);
+    if timer_rc < 0 {
+        print("FAIL event_poll_wait timer: ", timer_rc, "\n");
+        event_poll_close(pfd);
+        return 1;
+    }
+
+    // 4. Direct OS kqueue poll: socket read/write readiness (EVFILT_READ / EVFILT_WRITE)
+    let srv = tcp_listen("127.0.0.1", 19455);
+    if srv == nil {
+        print("FAIL tcp_listen\n");
+        event_poll_close(pfd);
+        return 1;
+    }
+    let cli = tcp_connect("127.0.0.1", 19455);
+    if cli == nil {
+        print("FAIL tcp_connect\n");
+        tcp_listener_close(srv);
+        event_poll_close(pfd);
+        return 1;
+    }
+    let acc_sock = tcp_accept(srv);
+    if acc_sock == nil {
+        print("FAIL tcp_accept\n");
+        tcp_close(cli);
+        tcp_listener_close(srv);
+        event_poll_close(pfd);
+        return 1;
+    }
+
+    // Verify NOT ready for read before data is sent (timeout_ms = 5)
+    let fds_buf: raw i8 = alloc_mem(16);
+    let evs_buf: raw i8 = alloc_mem(16);
+    let fds_arr: raw i64 = fds_buf;
+    let evs_arr: raw i64 = evs_buf;
+
+    fds_arr[0] = acc_sock.fd;
+    evs_arr[0] = 1; // EVENT_READ
+    let pre_ready = event_poll_wait(pfd, fds_arr, evs_arr, 1, 5);
+    if pre_ready != 0 || evs_arr[0] != 0 {
+        print("FAIL kqueue stub check: readable before send! ready=", pre_ready, " mask=", evs_arr[0], "\n");
+        free_mem(fds_buf);
+        free_mem(evs_buf);
+        tcp_close(acc_sock);
+        tcp_close(cli);
+        tcp_listener_close(srv);
+        event_poll_close(pfd);
+        return 1;
+    }
+
+    // Send byte from client, then poll server socket for EVENT_READ
+    let sent = tcp_send(cli, "ping");
+    if sent != 4 {
+        print("FAIL tcp_send\n");
+        free_mem(fds_buf);
+        free_mem(evs_buf);
+        tcp_close(acc_sock);
+        tcp_close(cli);
+        tcp_listener_close(srv);
+        event_poll_close(pfd);
+        return 1;
+    }
+
+    fds_arr[0] = acc_sock.fd;
+    evs_arr[0] = 1; // EVENT_READ
+    let post_ready = event_poll_wait(pfd, fds_arr, evs_arr, 1, 1000);
+    if post_ready < 1 || (evs_arr[0] % 2) != 1 {
+        print("FAIL kqueue EVENT_READ after send: ready=", post_ready, " mask=", evs_arr[0], "\n");
+        free_mem(fds_buf);
+        free_mem(evs_buf);
+        tcp_close(acc_sock);
+        tcp_close(cli);
+        tcp_listener_close(srv);
+        event_poll_close(pfd);
+        return 1;
+    }
+
+    let got = tcp_recv(acc_sock, 16);
+    if !str_eq(got, "ping") {
+        print("FAIL tcp_recv: ", got, "\n");
+        free_mem(fds_buf);
+        free_mem(evs_buf);
+        tcp_close(acc_sock);
+        tcp_close(cli);
+        tcp_listener_close(srv);
+        event_poll_close(pfd);
+        return 1;
+    }
+
+    free_mem(fds_buf);
+    free_mem(evs_buf);
+    tcp_close(acc_sock);
+    tcp_close(cli);
+    tcp_listener_close(srv);
+    event_poll_close(pfd);
+
+    print("[PASS] test_async_kqueue\n");
+    return 0;
+}

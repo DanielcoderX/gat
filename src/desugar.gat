@@ -2,22 +2,161 @@
 // src/desugar.gat - Monomorphization & Coroutine State Machine Desugaring
 // ============================================================================
 
-fn desugar_find_delim(s: string) -> i64 {
-    let len = str_len(s);
-    let i = 0;
-    while i < len - 1 {
-        if str_char(s, i) == 95 && str_char(s, i + 1) == 95 { // "__"
-            return i;
-        }
-        i = i + 1;
-    }
-    return 0 - 1;
+class DesugarSym {
+    name: string;
+    type_name: string;
+    next: DesugarSym;
 }
 
-fn desugar_has_decl(prog: ASTNode, name: string) -> bool {
-    let cur = prog.child;
+class DesugarStateBlock {
+    state_id: i64;
+    head_stmt: ASTNode;
+    tail_stmt: ASTNode;
+    next: DesugarStateBlock;
+}
+
+class AsyncSMBuilder {
+    prog: ASTNode;
+    async_rets: DesugarSym;
+    frame_var: string;
+    frame_class: string;
+    ret_type: string;
+    lifted: DesugarSym;
+    states_head: DesugarStateBlock;
+    states_tail: DesugarStateBlock;
+    next_state_id: i64;
+    sub_slot_seq: i64;
+    temp_seq: i64;
+}
+
+// ----------------------------------------------------------------------------
+// AST Node Constructors & String Utilities
+// ----------------------------------------------------------------------------
+
+fn desugar_new_node(kind: i64) -> ASTNode {
+    return new ASTNode {
+        kind: kind,
+        str_val: "",
+        int_val: 0,
+        type_name: "",
+        type_kind: 0,
+        left: nil, right: nil, child: nil, next: nil,
+        line: 0, col: 0
+    };
+}
+
+fn desugar_make_ident(name: string) -> ASTNode {
+    let n = desugar_new_node(AST_IDENT);
+    n.str_val = name;
+    return n;
+}
+
+fn desugar_make_int(val: i64) -> ASTNode {
+    let n = desugar_new_node(AST_INT_LIT);
+    n.int_val = val;
+    n.str_val = str_from_int(val);
+    n.type_name = "i64";
+    n.type_kind = TYPE_INT;
+    return n;
+}
+
+fn desugar_make_binop(op: string, left: ASTNode, right: ASTNode) -> ASTNode {
+    let n = desugar_new_node(AST_BIN_OP);
+    n.str_val = op;
+    n.left = left;
+    n.right = right;
+    return n;
+}
+
+fn desugar_make_member(obj: ASTNode, field: string) -> ASTNode {
+    let n = desugar_new_node(AST_MEMBER);
+    n.str_val = field;
+    n.left = obj;
+    return n;
+}
+
+fn desugar_make_assign(lhs: ASTNode, rhs: ASTNode) -> ASTNode {
+    let n = desugar_new_node(AST_ASSIGN_STMT);
+    n.left = lhs;
+    n.right = rhs;
+    return n;
+}
+
+fn desugar_make_let(name: string, type_name: string, init_expr: ASTNode) -> ASTNode {
+    let n = desugar_new_node(AST_LET_STMT);
+    n.str_val = name;
+    n.type_name = type_name;
+    n.left = init_expr;
+    return n;
+}
+
+fn desugar_make_call1(fn_name: string, arg1: ASTNode) -> ASTNode {
+    let n = desugar_new_node(AST_CALL);
+    n.str_val = fn_name;
+    if arg1 != nil {
+        arg1.next = nil;
+    }
+    n.child = arg1;
+    return n;
+}
+
+fn desugar_make_block(head_stmt: ASTNode) -> ASTNode {
+    let n = desugar_new_node(AST_BLOCK);
+    n.child = head_stmt;
+    return n;
+}
+
+fn desugar_match_at(s: string, pos: i64, pat: string) -> bool {
+    let slen = str_len(s);
+    let plen = str_len(pat);
+    if pos < 0 || pos + plen > slen {
+        return false;
+    }
+    let j: i64 = 0;
+    while j < plen {
+        if str_char(s, pos + j) != str_char(pat, j) {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn desugar_has_substr(s: string, pat: string) -> bool {
+    let slen = str_len(s);
+    let plen = str_len(pat);
+    if plen == 0 || plen > slen { return false; }
+    let i: i64 = 0;
+    while i <= slen - plen {
+        if desugar_match_at(s, i, pat) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn desugar_sym_push(head: DesugarSym, name: string, type_name: string) -> DesugarSym {
+    return new DesugarSym {
+        name: name,
+        type_name: type_name,
+        next: head
+    };
+}
+
+fn desugar_sym_find(head: DesugarSym, name: string) -> string {
+    let cur = head;
     while cur != nil {
-        if (cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL) && str_eq(cur.str_val, name) {
+        if str_eq(cur.name, name) {
+            return cur.type_name;
+        }
+        cur = cur.next;
+    }
+    return "";
+}
+
+fn desugar_sym_has(head: DesugarSym, name: string) -> bool {
+    let cur = head;
+    while cur != nil {
+        if str_eq(cur.name, name) {
             return true;
         }
         cur = cur.next;
@@ -25,15 +164,330 @@ fn desugar_has_decl(prog: ASTNode, name: string) -> bool {
     return false;
 }
 
-fn desugar_find_template(prog: ASTNode, base_name: string) -> ASTNode {
-    let cur = prog.child;
-    while cur != nil {
-        if (cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL) && str_eq(cur.str_val, base_name) {
-            return cur;
-        }
-        cur = cur.next;
+// ----------------------------------------------------------------------------
+// Balanced Mangling / Unmangling & Type Substitution
+// ----------------------------------------------------------------------------
+
+fn desugar_find_delim(s: string) -> i64 {
+    let check = s;
+    if str_starts_with_prefix(check, "raw ") {
+        check = str_sub(check, 4, str_len(check) - 4);
+    } else if str_starts_with_prefix(check, "weak ") {
+        check = str_sub(check, 5, str_len(check) - 5);
     }
-    return nil;
+    if tc_is_fn_type(check) { return 0 - 1; }
+    let len = str_len(s);
+    let depth: i64 = 0;
+    let p_depth: i64 = 0;
+    let i: i64 = 0;
+    while i < len {
+        let c = str_char(s, i);
+        if c == 40 {
+            p_depth = p_depth + 1;
+            i = i + 1;
+        } else if c == 41 {
+            if p_depth > 0 { p_depth = p_depth - 1; }
+            i = i + 1;
+        } else if desugar_match_at(s, i, "_L_") {
+            depth = depth + 1;
+            i = i + 3;
+        } else if desugar_match_at(s, i, "_R_") {
+            if depth > 0 { depth = depth - 1; }
+            i = i + 3;
+        } else if desugar_match_at(s, i, "_C_") {
+            i = i + 3;
+        } else if depth == 0 && p_depth == 0 && i < len - 1 && c == 95 && str_char(s, i + 1) == 95 {
+            return i;
+        } else {
+            i = i + 1;
+        }
+    }
+    return 0 - 1;
+}
+
+fn desugar_get_arg_at(args_str: string, target_idx: i64) -> string {
+    if target_idx < 0 || str_len(args_str) == 0 {
+        return "";
+    }
+    let len = str_len(args_str);
+    let idx: i64 = 0;
+    let start: i64 = 0;
+    let depth: i64 = 0;
+    let p_depth: i64 = 0;
+    let i: i64 = 0;
+    while i < len {
+        let c = str_char(args_str, i);
+        if c == 40 {
+            p_depth = p_depth + 1;
+            i = i + 1;
+        } else if c == 41 {
+            if p_depth > 0 { p_depth = p_depth - 1; }
+            i = i + 1;
+        } else if desugar_match_at(args_str, i, "_L_") {
+            depth = depth + 1;
+            i = i + 3;
+        } else if desugar_match_at(args_str, i, "_R_") {
+            if depth > 0 { depth = depth - 1; }
+            i = i + 3;
+        } else if desugar_match_at(args_str, i, "_C_") {
+            i = i + 3;
+        } else if depth == 0 && p_depth == 0 && i < len - 1 && c == 95 && str_char(args_str, i + 1) == 95 {
+            if idx == target_idx {
+                return str_sub(args_str, start, i - start);
+            }
+            idx = idx + 1;
+            i = i + 2;
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if idx == target_idx && start <= len {
+        return str_sub(args_str, start, len - start);
+    }
+    return "";
+}
+
+fn desugar_count_args(args_str: string) -> i64 {
+    if str_len(args_str) == 0 { return 0; }
+    let len = str_len(args_str);
+    let count: i64 = 1;
+    let depth: i64 = 0;
+    let p_depth: i64 = 0;
+    let i: i64 = 0;
+    while i < len {
+        let c = str_char(args_str, i);
+        if c == 40 {
+            p_depth = p_depth + 1;
+            i = i + 1;
+        } else if c == 41 {
+            if p_depth > 0 { p_depth = p_depth - 1; }
+            i = i + 1;
+        } else if desugar_match_at(args_str, i, "_L_") {
+            depth = depth + 1;
+            i = i + 3;
+        } else if desugar_match_at(args_str, i, "_R_") {
+            if depth > 0 { depth = depth - 1; }
+            i = i + 3;
+        } else if desugar_match_at(args_str, i, "_C_") {
+            i = i + 3;
+        } else if depth == 0 && p_depth == 0 && i < len - 1 && c == 95 && str_char(args_str, i + 1) == 95 {
+            count = count + 1;
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    return count;
+}
+
+fn desugar_normalize_canon(t_str: string) -> string {
+    let s = t_str;
+    if str_starts_with_prefix(s, "raw ") {
+        s = str_sub(s, 4, str_len(s) - 4);
+    } else if str_starts_with_prefix(s, "weak ") {
+        s = str_sub(s, 5, str_len(s) - 5);
+    }
+    if desugar_find_delim(s) < 0 && desugar_has_substr(s, "_L_") {
+        return desugar_unmangle(t_str);
+    }
+    return t_str;
+}
+
+// Strip ONLY the outermost balanced _L_.._R_ pair
+fn desugar_unmangle(arg_str: string) -> string {
+    let len = str_len(arg_str);
+    if len == 0 { return ""; }
+    if str_starts_with_prefix(arg_str, "raw ") {
+        let inner = str_sub(arg_str, 4, len - 4);
+        return str_concat("raw ", desugar_unmangle(inner));
+    }
+    if str_starts_with_prefix(arg_str, "weak ") {
+        let inner = str_sub(arg_str, 5, len - 5);
+        return str_concat("weak ", desugar_unmangle(inner));
+    }
+    if tc_is_fn_type(arg_str) {
+        let i: i64 = 3;
+        let p_depth: i64 = 0;
+        let rparen_pos: i64 = 0 - 1;
+        while i < len && rparen_pos < 0 {
+            let c = str_char(arg_str, i);
+            if c == 40 { p_depth = p_depth + 1; }
+            else if c == 41 {
+                if p_depth == 0 { rparen_pos = i; }
+                else { p_depth = p_depth - 1; }
+            }
+            i = i + 1;
+        }
+        if rparen_pos >= 3 {
+            let params_str = str_sub(arg_str, 3, rparen_pos - 3);
+            let out = "fn(";
+            if str_len(params_str) > 0 {
+                let plen = str_len(params_str);
+                let pd: i64 = 0;
+                let ps: i64 = 0;
+                let j: i64 = 0;
+                let first_p = true;
+                while j <= plen {
+                    let is_split = false;
+                    if j == plen { is_split = true; }
+                    else {
+                        let ch = str_char(params_str, j);
+                        if ch == 40 { pd = pd + 1; }
+                        else if ch == 41 { pd = pd - 1; }
+                        else if ch == 44 && pd == 0 { is_split = true; }
+                    }
+                    if is_split {
+                        let p_tok = str_sub(params_str, ps, j - ps);
+                        let p_unm = desugar_normalize_canon(p_tok);
+                        if !first_p { out = str_concat(out, ","); }
+                        out = str_concat(out, p_unm);
+                        first_p = false;
+                        ps = j + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+            out = str_concat(out, ")");
+            if rparen_pos + 2 < len && str_char(arg_str, rparen_pos + 1) == 45 && str_char(arg_str, rparen_pos + 2) == 62 {
+                let ret_str = str_sub(arg_str, rparen_pos + 3, len - rparen_pos - 3);
+                out = str_concat(out, "->");
+                out = str_concat(out, desugar_normalize_canon(ret_str));
+            }
+            return out;
+        }
+    }
+    let out = "";
+    let span_start: i64 = 0;
+    let depth: i64 = 0;
+    let i: i64 = 0;
+    while i < len {
+        if desugar_match_at(arg_str, i, "_L_") {
+            if i > span_start {
+                out = str_concat(out, str_sub(arg_str, span_start, i - span_start));
+            }
+            if depth == 0 {
+                out = str_concat(out, "__");
+            } else {
+                out = str_concat(out, "_L_");
+            }
+            depth = depth + 1;
+            i = i + 3;
+            span_start = i;
+        } else if desugar_match_at(arg_str, i, "_C_") {
+            if i > span_start {
+                out = str_concat(out, str_sub(arg_str, span_start, i - span_start));
+            }
+            if depth == 1 {
+                out = str_concat(out, "__");
+            } else {
+                out = str_concat(out, "_C_");
+            }
+            i = i + 3;
+            span_start = i;
+        } else if desugar_match_at(arg_str, i, "_R_") {
+            if i > span_start {
+                out = str_concat(out, str_sub(arg_str, span_start, i - span_start));
+            }
+            if depth == 1 {
+                // Strip outermost matching _R_
+            } else {
+                out = str_concat(out, "_R_");
+            }
+            if depth > 0 { depth = depth - 1; }
+            i = i + 3;
+            span_start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if span_start < len {
+        out = str_concat(out, str_sub(arg_str, span_start, len - span_start));
+    }
+    return out;
+}
+
+// Encode a canonical type as a nested generic argument (using _L_, _C_, _R_)
+fn desugar_mangle_arg(canon: string) -> string {
+    if str_len(canon) == 0 { return ""; }
+    if str_starts_with_prefix(canon, "raw ") {
+        let inner = str_sub(canon, 4, str_len(canon) - 4);
+        return str_concat("raw ", desugar_mangle_arg(inner));
+    }
+    if str_starts_with_prefix(canon, "weak ") {
+        let inner = str_sub(canon, 5, str_len(canon) - 5);
+        return str_concat("weak ", desugar_mangle_arg(inner));
+    }
+    if tc_is_fn_type(canon) {
+        let len = str_len(canon);
+        let i: i64 = 3;
+        let p_depth: i64 = 0;
+        let rparen_pos: i64 = 0 - 1;
+        while i < len && rparen_pos < 0 {
+            let c = str_char(canon, i);
+            if c == 40 { p_depth = p_depth + 1; }
+            else if c == 41 {
+                if p_depth == 0 { rparen_pos = i; }
+                else { p_depth = p_depth - 1; }
+            }
+            i = i + 1;
+        }
+        if rparen_pos >= 3 {
+            let params_str = str_sub(canon, 3, rparen_pos - 3);
+            let out = "fn(";
+            if str_len(params_str) > 0 {
+                let plen = str_len(params_str);
+                let pd: i64 = 0;
+                let ps: i64 = 0;
+                let j: i64 = 0;
+                let first_p = true;
+                while j <= plen {
+                    let is_split = false;
+                    if j == plen { is_split = true; }
+                    else {
+                        let ch = str_char(params_str, j);
+                        if ch == 40 { pd = pd + 1; }
+                        else if ch == 41 { pd = pd - 1; }
+                        else if ch == 44 && pd == 0 { is_split = true; }
+                    }
+                    if is_split {
+                        let p_tok = str_sub(params_str, ps, j - ps);
+                        let p_m = desugar_mangle_arg(desugar_normalize_canon(p_tok));
+                        if !first_p { out = str_concat(out, ","); }
+                        out = str_concat(out, p_m);
+                        first_p = false;
+                        ps = j + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+            out = str_concat(out, ")");
+            if rparen_pos + 2 < len && str_char(canon, rparen_pos + 1) == 45 && str_char(canon, rparen_pos + 2) == 62 {
+                let ret_str = str_sub(canon, rparen_pos + 3, len - rparen_pos - 3);
+                out = str_concat(out, "->");
+                out = str_concat(out, desugar_mangle_arg(desugar_normalize_canon(ret_str)));
+            }
+            return out;
+        }
+    }
+    let delim = desugar_find_delim(canon);
+    if delim < 0 {
+        return canon;
+    }
+    let base = str_sub(canon, 0, delim);
+    let rest = str_sub(canon, delim + 2, str_len(canon) - delim - 2);
+    let n = desugar_count_args(rest);
+    let joined = "";
+    let k: i64 = 0;
+    while k < n {
+        let ak = desugar_get_arg_at(rest, k);
+        let unm = desugar_unmangle(ak);
+        let enc = desugar_mangle_arg(unm);
+        if k > 0 { joined = str_concat(joined, "_C_"); }
+        joined = str_concat(joined, enc);
+        k = k + 1;
+    }
+    return str_concat(base, str_concat("_L_", str_concat(joined, "_R_")));
 }
 
 fn desugar_get_param_index(type_params: string, param_name: string) -> i64 {
@@ -58,64 +512,843 @@ fn desugar_get_param_index(type_params: string, param_name: string) -> i64 {
     return 0 - 1;
 }
 
-fn desugar_get_arg_at(args_str: string, target_idx: i64) -> string {
-    if target_idx < 0 || str_len(args_str) == 0 {
-        return "";
+fn desugar_count_tp(type_params: string) -> i64 {
+    if str_len(type_params) == 0 { return 0; }
+    let len = str_len(type_params);
+    let cnt: i64 = 1;
+    let i: i64 = 0;
+    while i < len {
+        if str_char(type_params, i) == 44 { cnt = cnt + 1; }
+        i = i + 1;
     }
-    let len = str_len(args_str);
+    return cnt;
+}
+
+fn desugar_get_tp_at(type_params: string, target_idx: i64) -> string {
+    if target_idx < 0 || str_len(type_params) == 0 { return ""; }
+    let len = str_len(type_params);
     let idx: i64 = 0;
     let start: i64 = 0;
     let i: i64 = 0;
-    while i < len {
-        if i < len - 1 && str_char(args_str, i) == 95 && str_char(args_str, i + 1) == 95 { // "__"
+    while i <= len {
+        if i == len || str_char(type_params, i) == 44 {
             if idx == target_idx {
-                return str_sub(args_str, start, i - start);
+                return str_sub(type_params, start, i - start);
             }
             idx = idx + 1;
-            i = i + 2;
-            start = i;
-        } else {
-            i = i + 1;
+            start = i + 1;
         }
-    }
-    if idx == target_idx && start <= len {
-        return str_sub(args_str, start, len - start);
+        i = i + 1;
     }
     return "";
 }
 
-// Clone fields and substitute type parameters with concrete arguments
-fn monomorph_instantiate_struct(prog: ASTNode, template: ASTNode, specialized_name: string, args_str: string) -> ASTNode {
-    let head_field: ASTNode = nil;
-    let tail_field: ASTNode = nil;
+fn desugar_subst_type(t_str: string, type_params: string, args_str: string) -> string {
+    if str_len(t_str) == 0 || str_len(args_str) == 0 {
+        return t_str;
+    }
+    if str_starts_with_prefix(t_str, "raw ") {
+        let inner = str_sub(t_str, 4, str_len(t_str) - 4);
+        return str_concat("raw ", desugar_subst_type(inner, type_params, args_str));
+    }
+    if str_starts_with_prefix(t_str, "weak ") {
+        let inner = str_sub(t_str, 5, str_len(t_str) - 5);
+        return str_concat("weak ", desugar_subst_type(inner, type_params, args_str));
+    }
+    if tc_is_fn_type(t_str) {
+        let len = str_len(t_str);
+        let i: i64 = 3;
+        let p_depth: i64 = 0;
+        let rparen_pos: i64 = 0 - 1;
+        while i < len && rparen_pos < 0 {
+            let c = str_char(t_str, i);
+            if c == 40 { p_depth = p_depth + 1; }
+            else if c == 41 {
+                if p_depth == 0 { rparen_pos = i; }
+                else { p_depth = p_depth - 1; }
+            }
+            i = i + 1;
+        }
+        if rparen_pos >= 3 {
+            let params_str = str_sub(t_str, 3, rparen_pos - 3);
+            let ret_str = "void";
+            if rparen_pos + 2 < len && str_char(t_str, rparen_pos + 1) == 45 && str_char(t_str, rparen_pos + 2) == 62 {
+                ret_str = str_sub(t_str, rparen_pos + 3, len - rparen_pos - 3);
+            }
+            let out = "fn(";
+            if str_len(params_str) > 0 {
+                let plen = str_len(params_str);
+                let pd: i64 = 0;
+                let ps: i64 = 0;
+                let j: i64 = 0;
+                let first_p = true;
+                while j <= plen {
+                    let is_split = false;
+                    if j == plen { is_split = true; }
+                    else {
+                        let ch = str_char(params_str, j);
+                        if ch == 40 { pd = pd + 1; }
+                        else if ch == 41 { pd = pd - 1; }
+                        else if ch == 44 && pd == 0 { is_split = true; }
+                    }
+                    if is_split {
+                        let p_tok = str_sub(params_str, ps, j - ps);
+                        let p_norm = desugar_normalize_canon(p_tok);
+                        let p_sub = desugar_subst_type(p_norm, type_params, args_str);
+                        if !str_eq(p_norm, p_tok) {
+                            p_sub = desugar_mangle_arg(p_sub);
+                        }
+                        if !first_p { out = str_concat(out, ","); }
+                        out = str_concat(out, p_sub);
+                        first_p = false;
+                        ps = j + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+            out = str_concat(out, ")->");
+            let r_norm = desugar_normalize_canon(ret_str);
+            let r_sub = desugar_subst_type(r_norm, type_params, args_str);
+            if !str_eq(r_norm, ret_str) {
+                r_sub = desugar_mangle_arg(r_sub);
+            }
+            out = str_concat(out, r_sub);
+            return out;
+        }
+    }
 
-    let f = template.left;
+    let p_idx = desugar_get_param_index(type_params, t_str);
+    if p_idx < 0 && str_len(type_params) == 0 {
+        if str_eq(t_str, "T") { p_idx = 0; }
+        else if str_eq(t_str, "U") { p_idx = 1; }
+    }
+    if p_idx >= 0 {
+        let arg_val = desugar_get_arg_at(args_str, p_idx);
+        if str_len(arg_val) > 0 {
+            return desugar_unmangle(arg_val);
+        }
+    }
+
+    let delim = desugar_find_delim(t_str);
+    if delim > 0 {
+        let base = str_sub(t_str, 0, delim);
+        let sub_args = str_sub(t_str, delim + 2, str_len(t_str) - delim - 2);
+        let n = desugar_count_args(sub_args);
+        let out_args = "";
+        let k: i64 = 0;
+        while k < n {
+            let ak = desugar_get_arg_at(sub_args, k);
+            let unm = desugar_unmangle(ak);
+            let sub_a = desugar_subst_type(unm, type_params, args_str);
+            let enc_a = desugar_mangle_arg(sub_a);
+            if k > 0 { out_args = str_concat(out_args, "__"); }
+            out_args = str_concat(out_args, enc_a);
+            k = k + 1;
+        }
+        return str_concat(base, str_concat("__", out_args));
+    }
+
+    return t_str;
+}
+
+fn desugar_subst_args_list(g_args: string, type_params: string, outer_args: string) -> string {
+    if str_len(g_args) == 0 || str_len(outer_args) == 0 { return g_args; }
+    let n = desugar_count_args(g_args);
+    let out = "";
+    let k: i64 = 0;
+    while k < n {
+        let ak = desugar_get_arg_at(g_args, k);
+        let unm = desugar_unmangle(ak);
+        let sub_a = desugar_subst_type(unm, type_params, outer_args);
+        let enc_a = desugar_mangle_arg(sub_a);
+        if k > 0 { out = str_concat(out, "__"); }
+        out = str_concat(out, enc_a);
+        k = k + 1;
+    }
+    return out;
+}
+
+// ----------------------------------------------------------------------------
+// Program Declaration Lookup Helpers
+// ----------------------------------------------------------------------------
+
+fn desugar_has_decl(prog: ASTNode, name: string) -> bool {
+    let cur = prog.child;
+    while cur != nil {
+        if (cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL) && str_eq(cur.str_val, name) {
+            return true;
+        }
+        cur = cur.next;
+    }
+    return false;
+}
+
+fn desugar_find_template(prog: ASTNode, base_name: string) -> ASTNode {
+    let cur = prog.child;
+    while cur != nil {
+        if (cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL) && str_eq(cur.str_val, base_name) {
+            return cur;
+        }
+        cur = cur.next;
+    }
+    return nil;
+}
+
+fn desugar_is_enum(prog: ASTNode, name: string) -> bool {
+    let cur = prog.child;
+    while cur != nil {
+        if cur.kind == AST_ENUM_DECL && str_eq(cur.str_val, name) {
+            return true;
+        }
+        cur = cur.next;
+    }
+    return false;
+}
+
+fn desugar_has_fn(prog: ASTNode, name: string) -> bool {
+    let cur = prog.child;
+    while cur != nil {
+        if (cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL) && str_eq(cur.str_val, name) {
+            return true;
+        }
+        cur = cur.next;
+    }
+    return false;
+}
+
+fn desugar_find_fn(prog: ASTNode, name: string) -> ASTNode {
+    let cur = prog.child;
+    while cur != nil {
+        if (cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL) && str_eq(cur.str_val, name) {
+            return cur;
+        }
+        cur = cur.next;
+    }
+    return nil;
+}
+
+fn desugar_find_global(prog: ASTNode, name: string) -> ASTNode {
+    let cur = prog.child;
+    while cur != nil {
+        if cur.kind == AST_LET_STMT && str_eq(cur.str_val, name) {
+            return cur;
+        }
+        cur = cur.next;
+    }
+    return nil;
+}
+
+fn desugar_has_var(prog: ASTNode, locals: DesugarSym, name: string) -> bool {
+    if desugar_sym_has(locals, name) { return true; }
+    if desugar_find_global(prog, name) != nil { return true; }
+    return false;
+}
+
+fn desugar_append_decl(prog: ASTNode, decl: ASTNode) {
+    if prog == nil || decl == nil { return; }
+    decl.next = nil;
+    if prog.child == nil {
+        prog.child = decl;
+        return;
+    }
+    let cur = prog.child;
+    while cur.next != nil {
+        cur = cur.next;
+    }
+    cur.next = decl;
+}
+
+fn desugar_prepend_decl(prog: ASTNode, decl: ASTNode) {
+    if prog == nil || decl == nil { return; }
+    decl.next = prog.child;
+    prog.child = decl;
+}
+
+fn desugar_get_field_type(decl: ASTNode, field_name: string) -> string {
+    if decl == nil { return ""; }
+    let f = decl.left;
     while f != nil {
-        let f_type = f.type_name;
-        let is_raw = false;
-        let base_field_type = f_type;
-        if str_starts_with_prefix(f_type, "raw ") {
-            is_raw = true;
-            base_field_type = str_sub(f_type, 4, str_len(f_type) - 4);
+        if str_eq(f.str_val, field_name) {
+            return f.type_name;
         }
+        f = f.next;
+    }
+    return "";
+}
 
-        let p_idx = desugar_get_param_index(template.type_name, base_field_type);
-        if p_idx < 0 && str_len(template.type_name) == 0 {
-            if str_eq(base_field_type, "T") { p_idx = 0; }
-            else if str_eq(base_field_type, "U") { p_idx = 1; }
+fn desugar_build_fn_sig(fn_decl: ASTNode) -> string {
+    if fn_decl == nil { return "fn"; }
+    let ret_t = fn_decl.type_name;
+    if str_len(ret_t) == 0 { ret_t = "void"; }
+    let sig = "fn(";
+    let p = fn_decl.left;
+    let first = true;
+    while p != nil {
+        let pt = p.type_name;
+        if str_len(pt) == 0 { pt = "i64"; }
+        if !first { sig = str_concat(sig, ","); }
+        sig = str_concat(sig, pt);
+        first = false;
+        p = p.next;
+    }
+    sig = str_concat(sig, ")->");
+    sig = str_concat(sig, ret_t);
+    return sig;
+}
+
+// ----------------------------------------------------------------------------
+// AST Cloning & Type Substitution
+// ----------------------------------------------------------------------------
+
+fn desugar_clone_ast(node: ASTNode, tp: string, args: string, is_method: bool, self_type: string) -> ASTNode {
+    if node == nil { return nil; }
+    let cloned_type = node.type_name;
+    if str_len(cloned_type) > 0 && str_len(args) > 0 {
+        cloned_type = desugar_subst_type(cloned_type, tp, args);
+    }
+    let cloned_str = node.str_val;
+    if is_method && node.kind == AST_IDENT && str_eq(cloned_str, "this") {
+        cloned_str = "self";
+    }
+    if node.kind == AST_PARAM && is_method && str_eq(cloned_str, "self") && str_len(self_type) > 0 {
+        cloned_type = self_type;
+    }
+
+    let c_left = desugar_clone_ast(node.left, tp, args, is_method, self_type);
+    let c_right = desugar_clone_ast(node.right, tp, args, is_method, self_type);
+    let c_child = desugar_clone_ast(node.child, tp, args, is_method, self_type);
+    let c_next = desugar_clone_ast(node.next, tp, args, is_method, self_type);
+
+    if (node.kind == AST_CALL || node.kind == AST_METHOD_CALL) && c_right != nil && str_len(args) > 0 {
+        c_right.str_val = desugar_subst_args_list(c_right.str_val, tp, args);
+        c_right.type_name = c_right.str_val;
+    }
+
+    return new ASTNode {
+        kind: node.kind,
+        str_val: cloned_str,
+        int_val: node.int_val,
+        type_name: cloned_type,
+        type_kind: node.type_kind,
+        left: c_left,
+        right: c_right,
+        child: c_child,
+        next: c_next,
+        line: node.line,
+        col: node.col
+    };
+}
+
+// ----------------------------------------------------------------------------
+// Pre-Typecheck Type Inference & Generic Type Argument Unification
+// ----------------------------------------------------------------------------
+
+fn desugar_strip_mod(t_name: string) -> string {
+    if str_starts_with_prefix(t_name, "raw ") {
+        return str_sub(t_name, 4, str_len(t_name) - 4);
+    }
+    if str_starts_with_prefix(t_name, "weak ") {
+        return str_sub(t_name, 5, str_len(t_name) - 5);
+    }
+    return t_name;
+}
+
+fn desugar_has_dot(s: string) -> bool {
+    let len = str_len(s);
+    let i: i64 = 0;
+    while i < len {
+        if str_char(s, i) == 46 { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn desugar_split_dot_left(s: string) -> string {
+    let len = str_len(s);
+    let i: i64 = 0;
+    while i < len {
+        if str_char(s, i) == 46 {
+            return str_sub(s, 0, i);
         }
+        i = i + 1;
+    }
+    return "";
+}
 
-        if p_idx >= 0 {
-            let arg_val = desugar_get_arg_at(args_str, p_idx);
-            if str_len(arg_val) > 0 {
-                if is_raw {
-                    f_type = str_concat("raw ", arg_val);
-                } else {
-                    f_type = arg_val;
+fn desugar_find_method_on_type(prog: ASTNode, type_name: string, mname: string) -> ASTNode {
+    let m_fn = desugar_find_fn(prog, str_concat(type_name, str_concat("__method__", mname)));
+    if m_fn != nil { return m_fn; }
+    let delim = desugar_find_delim(type_name);
+    if delim > 0 {
+        let base = str_sub(type_name, 0, delim);
+        let tpl = desugar_find_template(prog, base);
+        if tpl != nil {
+            let m = tpl.child;
+            while m != nil {
+                if str_eq(m.str_val, mname) { return m; }
+                m = m.next;
+            }
+        }
+    }
+    let decl = desugar_find_template(prog, type_name);
+    if decl != nil {
+        let m = decl.child;
+        while m != nil {
+            if str_eq(m.str_val, mname) { return m; }
+            m = m.next;
+        }
+    }
+    return nil;
+}
+
+fn desugar_contains_tp(t_str: string, tp_list: string) -> bool {
+    if str_len(t_str) == 0 || str_len(tp_list) == 0 { return false; }
+    let s = desugar_strip_mod(t_str);
+    if desugar_get_param_index(tp_list, s) >= 0 { return true; }
+    if tc_is_fn_type(s) {
+        let len = str_len(s);
+        let i: i64 = 3;
+        let pd: i64 = 0;
+        let rp: i64 = 0 - 1;
+        while i < len && rp < 0 {
+            let c = str_char(s, i);
+            if c == 40 { pd = pd + 1; }
+            else if c == 41 {
+                if pd == 0 { rp = i; }
+                else { pd = pd - 1; }
+            }
+            i = i + 1;
+        }
+        if rp >= 3 {
+            let ps = str_sub(s, 3, rp - 3);
+            if str_len(ps) > 0 {
+                let plen = str_len(ps);
+                let pd2: i64 = 0;
+                let st: i64 = 0;
+                let j: i64 = 0;
+                while j <= plen {
+                    let sp = false;
+                    if j == plen { sp = true; }
+                    else {
+                        let c2 = str_char(ps, j);
+                        if c2 == 40 { pd2 = pd2 + 1; }
+                        else if c2 == 41 { pd2 = pd2 - 1; }
+                        else if c2 == 44 && pd2 == 0 { sp = true; }
+                    }
+                    if sp {
+                        let p_tok = desugar_normalize_canon(str_sub(ps, st, j - st));
+                        if desugar_contains_tp(p_tok, tp_list) { return true; }
+                        st = j + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+            if rp + 3 <= len {
+                let rt = desugar_normalize_canon(str_sub(s, rp + 3, len - rp - 3));
+                if desugar_contains_tp(rt, tp_list) { return true; }
+            }
+        }
+        return false;
+    }
+    let delim = desugar_find_delim(s);
+    if delim > 0 {
+        let rest = str_sub(s, delim + 2, str_len(s) - delim - 2);
+        let n = desugar_count_args(rest);
+        let k: i64 = 0;
+        while k < n {
+            let ak = desugar_unmangle(desugar_get_arg_at(rest, k));
+            if desugar_contains_tp(ak, tp_list) { return true; }
+            k = k + 1;
+        }
+    }
+    return false;
+}
+
+fn desugar_unify_type(pattern: string, actual: string, tp_list: string, inferred: DesugarSym) -> DesugarSym {
+    if str_len(pattern) == 0 || str_len(actual) == 0 || str_eq(actual, "nil") {
+        return inferred;
+    }
+    if str_starts_with_prefix(pattern, "raw ") {
+        if str_starts_with_prefix(actual, "raw ") {
+            return desugar_unify_type(
+                str_sub(pattern, 4, str_len(pattern) - 4),
+                str_sub(actual, 4, str_len(actual) - 4),
+                tp_list, inferred
+            );
+        }
+        return inferred;
+    }
+    if str_starts_with_prefix(pattern, "weak ") {
+        if str_starts_with_prefix(actual, "weak ") {
+            return desugar_unify_type(
+                str_sub(pattern, 5, str_len(pattern) - 5),
+                str_sub(actual, 5, str_len(actual) - 5),
+                tp_list, inferred
+            );
+        }
+        return inferred;
+    }
+    if desugar_get_param_index(tp_list, pattern) >= 0 {
+        if !desugar_sym_has(inferred, pattern) && !desugar_contains_tp(actual, tp_list) {
+            return desugar_sym_push(inferred, pattern, actual);
+        }
+        return inferred;
+    }
+    if tc_is_fn_type(pattern) && tc_is_fn_type(actual) {
+        let plen = str_len(pattern);
+        let alen = str_len(actual);
+        let prp: i64 = 0 - 1;
+        let arp: i64 = 0 - 1;
+        let pd: i64 = 0;
+        let i: i64 = 3;
+        while i < plen && prp < 0 {
+            let c = str_char(pattern, i);
+            if c == 40 { pd = pd + 1; }
+            else if c == 41 { if pd == 0 { prp = i; } else { pd = pd - 1; } }
+            i = i + 1;
+        }
+        pd = 0;
+        i = 3;
+        while i < alen && arp < 0 {
+            let c = str_char(actual, i);
+            if c == 40 { pd = pd + 1; }
+            else if c == 41 { if pd == 0 { arp = i; } else { pd = pd - 1; } }
+            i = i + 1;
+        }
+        if prp >= 3 && arp >= 3 {
+            let p_idx: i64 = 0;
+            let p_arg = tc_extract_param_type(pattern, p_idx);
+            let a_arg = tc_extract_param_type(actual, p_idx);
+            while str_len(p_arg) > 0 && str_len(a_arg) > 0 {
+                inferred = desugar_unify_type(
+                    desugar_normalize_canon(p_arg),
+                    desugar_normalize_canon(a_arg),
+                    tp_list, inferred
+                );
+                p_idx = p_idx + 1;
+                p_arg = tc_extract_param_type(pattern, p_idx);
+                a_arg = tc_extract_param_type(actual, p_idx);
+            }
+            let p_ret = "void";
+            if prp + 2 < plen && str_char(pattern, prp + 1) == 45 && str_char(pattern, prp + 2) == 62 {
+                p_ret = str_sub(pattern, prp + 3, plen - prp - 3);
+            }
+            let a_ret = "void";
+            if arp + 2 < alen && str_char(actual, arp + 1) == 45 && str_char(actual, arp + 2) == 62 {
+                a_ret = str_sub(actual, arp + 3, alen - arp - 3);
+            }
+            inferred = desugar_unify_type(
+                desugar_normalize_canon(p_ret),
+                desugar_normalize_canon(a_ret),
+                tp_list, inferred
+            );
+        }
+        return inferred;
+    }
+    let pd = desugar_find_delim(pattern);
+    let ad = desugar_find_delim(actual);
+    if pd > 0 && ad > 0 {
+        let pbase = str_sub(pattern, 0, pd);
+        let abase = str_sub(actual, 0, ad);
+        if str_eq(pbase, abase) {
+            let prest = str_sub(pattern, pd + 2, str_len(pattern) - pd - 2);
+            let arest = str_sub(actual, ad + 2, str_len(actual) - ad - 2);
+            let pn = desugar_count_args(prest);
+            let an = desugar_count_args(arest);
+            let k: i64 = 0;
+            while k < pn && k < an {
+                let pk = desugar_unmangle(desugar_get_arg_at(prest, k));
+                let ak = desugar_unmangle(desugar_get_arg_at(arest, k));
+                inferred = desugar_unify_type(pk, ak, tp_list, inferred);
+                k = k + 1;
+            }
+        }
+    }
+    return inferred;
+}
+
+fn desugar_infer_expr_type_raw(prog: ASTNode, expr: ASTNode, locals: DesugarSym, allow_inst: bool) -> string {
+    if expr == nil { return ""; }
+    if expr.kind == AST_INT_LIT { return "i64"; }
+    if expr.kind == AST_FLOAT_LIT {
+        if str_eq(expr.type_name, "f32") { return "f32"; }
+        return "f64";
+    }
+    if expr.kind == AST_STR_LIT || expr.kind == AST_INTERP_EXPR { return "string"; }
+    if expr.kind == AST_BOOL_LIT { return "bool"; }
+    if expr.kind == AST_ARRAY_LIT { return "array"; }
+    if expr.kind == AST_PRINT { return "void"; }
+    if expr.kind == AST_CAST { return expr.type_name; }
+    if expr.kind == AST_NEW { return expr.type_name; }
+
+    if expr.kind == AST_IDENT {
+        if str_eq(expr.str_val, "true") || str_eq(expr.str_val, "false") { return "bool"; }
+        if str_eq(expr.str_val, "nil") { return ""; }
+        let lt = desugar_sym_find(locals, expr.str_val);
+        if str_len(lt) > 0 { return lt; }
+        let g = desugar_find_global(prog, expr.str_val);
+        if g != nil {
+            if str_len(g.type_name) > 0 { return g.type_name; }
+            return desugar_infer_expr_type_raw(prog, g.left, nil, allow_inst);
+        }
+        let f = desugar_find_fn(prog, expr.str_val);
+        if f != nil {
+            return desugar_build_fn_sig(f);
+        }
+        return "";
+    }
+
+    if expr.kind == AST_MEMBER {
+        if expr.left != nil {
+            if expr.left.kind == AST_IDENT {
+                if desugar_is_enum(prog, expr.left.str_val) {
+                    return expr.left.str_val;
                 }
             }
         }
+        let base_t = desugar_infer_expr_type_raw(prog, expr.left, locals, allow_inst);
+        base_t = desugar_strip_mod(base_t);
+        if str_len(base_t) > 0 {
+            if allow_inst {
+                monomorph_check_type(prog, base_t);
+            }
+            let td = desugar_find_template(prog, base_t);
+            if td != nil {
+                return desugar_get_field_type(td, expr.str_val);
+            }
+        }
+        return "";
+    }
 
+    if expr.kind == AST_CALL {
+        let cname = expr.str_val;
+        if tc_is_builtin(cname) {
+            return tc_builtin_ret_type(cname);
+        }
+        if desugar_has_dot(cname) {
+            let left_part = desugar_split_dot_left(cname);
+            if desugar_is_enum(prog, left_part) {
+                return left_part;
+            }
+        }
+        let local_t = desugar_sym_find(locals, cname);
+        if str_len(local_t) > 0 && tc_is_fn_type(local_t) {
+            return tc_extract_fn_ret_type(local_t);
+        }
+        let f = desugar_find_fn(prog, cname);
+        if f != nil {
+            if f.child == nil {
+                return f.type_name;
+            }
+            let tp_list = f.child.str_val;
+            if expr.right != nil {
+                if str_len(expr.right.str_val) > 0 {
+                    return desugar_subst_type(f.type_name, tp_list, expr.right.str_val);
+                }
+            }
+            // Try inference for return type
+            let inferred: DesugarSym = nil;
+            let p = f.left;
+            let a = expr.child;
+            while p != nil && a != nil {
+                let at = desugar_infer_expr_type_raw(prog, a, locals, allow_inst);
+                inferred = desugar_unify_type(p.type_name, at, tp_list, inferred);
+                p = p.next;
+                a = a.next;
+            }
+            let n_tp = desugar_count_tp(tp_list);
+            let args_out = "";
+            let ok = true;
+            let k: i64 = 0;
+            while k < n_tp && ok {
+                let tp_k = desugar_get_tp_at(tp_list, k);
+                let val_k = desugar_sym_find(inferred, tp_k);
+                if str_len(val_k) == 0 {
+                    ok = false;
+                } else {
+                    if k > 0 { args_out = str_concat(args_out, "__"); }
+                    args_out = str_concat(args_out, desugar_mangle_arg(val_k));
+                }
+                k = k + 1;
+            }
+            if ok {
+                return desugar_subst_type(f.type_name, tp_list, args_out);
+            }
+            return f.type_name;
+        }
+        return "";
+    }
+
+    if expr.kind == AST_METHOD_CALL {
+        if expr.left != nil {
+            if expr.left.kind == AST_IDENT {
+                let lhs = expr.left.str_val;
+                if desugar_is_enum(prog, lhs) {
+                    return lhs;
+                }
+                if !desugar_has_var(prog, locals, lhs) {
+                    let mod_fn = desugar_find_fn(prog, str_concat(lhs, str_concat(".", expr.str_val)));
+                    if mod_fn != nil { return mod_fn.type_name; }
+                    return "";
+                }
+            }
+        }
+        let recv_t = desugar_strip_mod(desugar_infer_expr_type_raw(prog, expr.left, locals, allow_inst));
+        if str_len(recv_t) > 0 {
+            if allow_inst {
+                monomorph_check_type(prog, recv_t);
+            }
+            let m = desugar_find_method_on_type(prog, recv_t, expr.str_val);
+            if m != nil {
+                let delim = desugar_find_delim(recv_t);
+                if delim > 0 && str_eq(m.str_val, expr.str_val) {
+                    let base = str_sub(recv_t, 0, delim);
+                    let args_s = str_sub(recv_t, delim + 2, str_len(recv_t) - delim - 2);
+                    let tpl = desugar_find_template(prog, base);
+                    if tpl != nil {
+                        let sub_ret = desugar_subst_type(m.type_name, tpl.type_name, args_s);
+                        if str_eq(sub_ret, "Self") { return recv_t; }
+                        return sub_ret;
+                    }
+                }
+                if str_eq(m.type_name, "Self") { return recv_t; }
+                return m.type_name;
+            }
+        }
+        return "";
+    }
+
+    if expr.kind == AST_BIN_OP {
+        let op = expr.str_val;
+        if str_eq(op, "==") || str_eq(op, "!=") || str_eq(op, "<") ||
+           str_eq(op, "<=") || str_eq(op, ">") || str_eq(op, ">=") ||
+           str_eq(op, "&&") || str_eq(op, "||") {
+            return "bool";
+        }
+        let lt = desugar_infer_expr_type_raw(prog, expr.left, locals, allow_inst);
+        let rt = desugar_infer_expr_type_raw(prog, expr.right, locals, allow_inst);
+        if str_eq(lt, "f64") || str_eq(rt, "f64") { return "f64"; }
+        if str_eq(lt, "f32") || str_eq(rt, "f32") { return "f32"; }
+        return "i64";
+    }
+
+    if expr.kind == AST_UN_OP {
+        if str_eq(expr.str_val, "!") { return "bool"; }
+        if str_eq(expr.str_val, "-") { return desugar_infer_expr_type_raw(prog, expr.left, locals, allow_inst); }
+        if str_eq(expr.str_val, "raw") {
+            let it = desugar_infer_expr_type_raw(prog, expr.left, locals, allow_inst);
+            if str_len(it) > 0 { return str_concat("raw ", it); }
+        }
+        return "i64";
+    }
+
+    if expr.kind == AST_AWAIT_EXPR {
+        return desugar_infer_expr_type_raw(prog, expr.left, locals, allow_inst);
+    }
+
+    if str_len(expr.type_name) > 0 {
+        return expr.type_name;
+    }
+    return "";
+}
+
+fn desugar_infer_expr_type(prog: ASTNode, expr: ASTNode, locals: DesugarSym) -> string {
+    return desugar_infer_expr_type_raw(prog, expr, locals, true);
+}
+
+fn desugar_type_depth(t_str: string) -> i64 {
+    let s = desugar_strip_mod(t_str);
+    let len = str_len(s);
+    if len == 0 { return 0; }
+    let has_top_delim = desugar_find_delim(s) >= 0;
+    let cur: i64 = 0;
+    let max_d: i64 = 0;
+    let i: i64 = 0;
+    while i < len {
+        if desugar_match_at(s, i, "_L_") {
+            cur = cur + 1;
+            if cur > max_d { max_d = cur; }
+            i = i + 3;
+        } else if desugar_match_at(s, i, "_R_") {
+            if cur > 0 { cur = cur - 1; }
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+    }
+    if has_top_delim {
+        return 1 + max_d;
+    }
+    return max_d;
+}
+
+// ----------------------------------------------------------------------------
+// Monomorphization (Structs/Classes, Methods, Generic Functions)
+// ----------------------------------------------------------------------------
+
+fn monomorph_instantiate_fn(tpl_fn: ASTNode, spec_name: string, tp: string, args_str: string, self_type: string) -> ASTNode {
+    let is_method = str_len(self_type) > 0;
+    let spec_params = desugar_clone_ast(tpl_fn.left, tp, args_str, is_method, self_type);
+    let spec_body = desugar_clone_ast(tpl_fn.right, tp, args_str, is_method, self_type);
+    let spec_ret = desugar_subst_type(tpl_fn.type_name, tp, args_str);
+    if is_method && str_eq(spec_ret, "Self") && str_len(self_type) > 0 {
+        spec_ret = self_type;
+    }
+
+    // Preserve any leftover inner generic type params if this was a generic method on a generic struct
+    let rem_tp: ASTNode = nil;
+    if is_method {
+        if tpl_fn.child != nil {
+            rem_tp = new ASTNode {
+                kind: AST_IDENT,
+                str_val: tpl_fn.child.str_val,
+                int_val: 0,
+                type_name: tpl_fn.child.type_name,
+                type_kind: 0,
+                left: nil, right: nil, child: nil, next: nil,
+                line: tpl_fn.line, col: tpl_fn.col
+            };
+        }
+    }
+
+    return new ASTNode {
+        kind: tpl_fn.kind,
+        str_val: spec_name,
+        int_val: 0,
+        type_name: spec_ret,
+        type_kind: 0,
+        left: spec_params,
+        right: spec_body,
+        child: rem_tp,
+        next: nil,
+        line: tpl_fn.line,
+        col: tpl_fn.col
+    };
+}
+
+fn monomorph_instantiate_struct(prog: ASTNode, template: ASTNode, specialized_name: string, args_str: string) -> ASTNode {
+    let spec_decl = new ASTNode {
+        kind: template.kind,
+        str_val: specialized_name,
+        int_val: 0,
+        type_name: "",
+        type_kind: 0,
+        left: nil,
+        right: nil,
+        child: nil,
+        next: nil,
+        line: template.line,
+        col: template.col
+    };
+    desugar_prepend_decl(prog, spec_decl);
+
+    let head_field: ASTNode = nil;
+    let tail_field: ASTNode = nil;
+    let tp = template.type_name;
+
+    let f = template.left;
+    while f != nil {
+        let f_type = desugar_subst_type(f.type_name, tp, args_str);
         monomorph_check_type(prog, f_type);
 
         let field_node = new ASTNode {
@@ -124,7 +1357,8 @@ fn monomorph_instantiate_struct(prog: ASTNode, template: ASTNode, specialized_na
             int_val: 0,
             type_name: f_type,
             type_kind: 0,
-            left: nil, right: nil, child: nil, next: nil
+            left: nil, right: nil, child: nil, next: nil,
+            line: f.line, col: f.col
         };
         if head_field == nil {
             head_field = field_node;
@@ -136,24 +1370,16 @@ fn monomorph_instantiate_struct(prog: ASTNode, template: ASTNode, specialized_na
         f = f.next;
     }
 
-    return new ASTNode {
-        kind: template.kind,
-        str_val: specialized_name,
-        int_val: 0,
-        type_name: "", // Specialized concrete type
-        type_kind: 0,
-        left: head_field,
-        right: template.right,
-        child: nil, next: nil
-    };
+    spec_decl.left = head_field;
+    spec_decl.right = desugar_clone_ast(template.right, tp, args_str, true, specialized_name);
+    return spec_decl;
 }
 
-// Check and monomorphize type if it's a generic specialization
 fn monomorph_check_type(prog: ASTNode, type_str: string) {
-    let check_name = type_str;
-    if str_starts_with_prefix(check_name, "raw ") {
-        check_name = str_sub(check_name, 4, str_len(check_name) - 4);
-    }
+    if str_len(type_str) == 0 { return; }
+    let check_name = desugar_strip_mod(type_str);
+    if tc_is_fn_type(check_name) { return; }
+    if desugar_type_depth(check_name) > 12 { return; }
     let delim = desugar_find_delim(check_name);
     if delim > 0 {
         if !desugar_has_decl(prog, check_name) {
@@ -162,89 +1388,815 @@ fn monomorph_check_type(prog: ASTNode, type_str: string) {
 
             let tpl = desugar_find_template(prog, base_name);
             if tpl != nil {
-                let specialized = monomorph_instantiate_struct(prog, tpl, check_name, args_str);
-                // Append specialized struct to program declarations
-                specialized.next = prog.child;
-                prog.child = specialized;
+                monomorph_instantiate_struct(prog, tpl, check_name, args_str);
             }
         }
     }
 }
 
-// Scan expression tree for specialized generic types
-fn monomorph_scan_expr(prog: ASTNode, expr: ASTNode) {
-    if expr == nil { return; }
-    if expr.kind == AST_NEW {
-        monomorph_check_type(prog, expr.type_name);
+fn monomorph_ensure_method(prog: ASTNode, recv_t: string, mname: string) -> bool {
+    if str_len(recv_t) == 0 || str_len(mname) == 0 { return false; }
+    if desugar_type_depth(recv_t) > 12 { return false; }
+    let m_spec_name = str_concat(recv_t, str_concat("__method__", mname));
+    if desugar_has_fn(prog, m_spec_name) { return false; }
+    let delim = desugar_find_delim(recv_t);
+    if delim <= 0 { return false; }
+    let base = str_sub(recv_t, 0, delim);
+    let args_str = str_sub(recv_t, delim + 2, str_len(recv_t) - delim - 2);
+    let tpl = desugar_find_template(prog, base);
+    if tpl == nil { return false; }
+    let m = tpl.child;
+    while m != nil {
+        if str_eq(m.str_val, mname) {
+            let m_fn = monomorph_instantiate_fn(m, m_spec_name, tpl.type_name, args_str, recv_t);
+            desugar_append_decl(prog, m_fn);
+            return true;
+        }
+        m = m.next;
     }
-    monomorph_scan_expr(prog, expr.left);
-    monomorph_scan_expr(prog, expr.right);
-    monomorph_scan_expr(prog, expr.child);
-    monomorph_scan_expr(prog, expr.next);
+    return false;
 }
 
-// Scan statement tree for specialized generic types
-fn monomorph_scan_stmt(prog: ASTNode, stmt: ASTNode) {
-    if stmt == nil { return; }
-    if stmt.kind == AST_LET_STMT {
-        if str_len(stmt.type_name) > 0 {
-            monomorph_check_type(prog, stmt.type_name);
+fn monomorph_try_call(prog: ASTNode, expr: ASTNode, locals: DesugarSym) -> bool {
+    if expr == nil { return false; }
+    if expr.kind != AST_CALL { return false; }
+    let fn_tpl = desugar_find_fn(prog, expr.str_val);
+    if fn_tpl == nil { return false; }
+    if fn_tpl.child == nil { return false; }
+    let tp_list = fn_tpl.child.str_val;
+    if str_len(tp_list) == 0 { return false; }
+
+    let args_str = "";
+    let has_explicit = false;
+    if expr.right != nil {
+        if str_len(expr.right.str_val) > 0 {
+            has_explicit = true;
+            args_str = expr.right.str_val;
+            if desugar_contains_tp(args_str, tp_list) {
+                return false;
+            }
         }
     }
-    monomorph_scan_expr(prog, stmt.left);
-    monomorph_scan_expr(prog, stmt.right);
-    monomorph_scan_stmt(prog, stmt.child);
-    monomorph_scan_stmt(prog, stmt.next);
+    if !has_explicit {
+        // Need at least 1 parameter to infer type args
+        if fn_tpl.left == nil { return false; }
+        let inferred: DesugarSym = nil;
+        let p = fn_tpl.left;
+        let a = expr.child;
+        while p != nil && a != nil {
+            let at = desugar_infer_expr_type(prog, a, locals);
+            inferred = desugar_unify_type(p.type_name, at, tp_list, inferred);
+            p = p.next;
+            a = a.next;
+        }
+        let n_tp = desugar_count_tp(tp_list);
+        let k: i64 = 0;
+        while k < n_tp {
+            let tp_k = desugar_get_tp_at(tp_list, k);
+            let val_k = desugar_sym_find(inferred, tp_k);
+            if str_len(val_k) == 0 {
+                return false;
+            }
+            if k > 0 { args_str = str_concat(args_str, "__"); }
+            args_str = str_concat(args_str, desugar_mangle_arg(val_k));
+            k = k + 1;
+        }
+    }
+
+    let spec_name = str_concat(fn_tpl.str_val, str_concat("__", args_str));
+    if desugar_type_depth(spec_name) > 12 { return false; }
+    if !desugar_has_fn(prog, spec_name) {
+        let spec_fn = monomorph_instantiate_fn(fn_tpl, spec_name, tp_list, args_str, "");
+        desugar_append_decl(prog, spec_fn);
+    }
+    expr.str_val = spec_name;
+    expr.right = nil;
+    return true;
 }
 
-// ----------------------------------------------------------------------------
-// 1. Monomorphization Pass
-// ----------------------------------------------------------------------------
-fn monomorphize_program(prog: ASTNode) {
-    if prog == nil { return; }
+fn monomorph_scan_expr(prog: ASTNode, expr: ASTNode, locals: DesugarSym) -> bool {
+    if expr == nil { return false; }
+    let changed = false;
 
-    // Scan all declarations for type usage
+    if expr.kind == AST_NEW || expr.kind == AST_CAST {
+        let had = desugar_has_decl(prog, desugar_strip_mod(expr.type_name));
+        monomorph_check_type(prog, expr.type_name);
+        if !had && desugar_has_decl(prog, desugar_strip_mod(expr.type_name)) {
+            changed = true;
+        }
+    }
+
+    if expr.kind == AST_METHOD_CALL {
+        if monomorph_scan_expr(prog, expr.left, locals) { changed = true; }
+        let a = expr.child;
+        while a != nil {
+            if monomorph_scan_expr(prog, a, locals) { changed = true; }
+            a = a.next;
+        }
+
+        let handled = false;
+        if expr.left != nil {
+            if expr.left.kind == AST_IDENT {
+                let lhs = expr.left.str_val;
+                if desugar_is_enum(prog, lhs) {
+                    expr.kind = AST_CALL;
+                    expr.str_val = str_concat(lhs, str_concat(".", expr.str_val));
+                    expr.left = nil;
+                    expr.right = nil;
+                    changed = true;
+                    handled = true;
+                } else if !desugar_has_var(prog, locals, lhs) {
+                    expr.kind = AST_CALL;
+                    expr.str_val = str_concat(lhs, str_concat(".", expr.str_val));
+                    expr.left = nil;
+                    changed = true;
+                    handled = true;
+                }
+            }
+        }
+        if !handled {
+            let recv_t = desugar_strip_mod(desugar_infer_expr_type(prog, expr.left, locals));
+            if str_len(recv_t) > 0 {
+                monomorph_check_type(prog, recv_t);
+                if monomorph_ensure_method(prog, recv_t, expr.str_val) {
+                    changed = true;
+                }
+                let recv = expr.left;
+                let orig_args = expr.child;
+                recv.next = orig_args;
+                expr.kind = AST_CALL;
+                expr.str_val = str_concat(recv_t, str_concat("__method__", expr.str_val));
+                expr.left = nil;
+                expr.child = recv;
+                changed = true;
+            }
+        }
+        if expr.kind == AST_CALL {
+            if monomorph_try_call(prog, expr, locals) { changed = true; }
+        }
+        return changed;
+    }
+
+    if expr.kind == AST_CALL {
+        let a = expr.child;
+        while a != nil {
+            if monomorph_scan_expr(prog, a, locals) { changed = true; }
+            a = a.next;
+        }
+        if monomorph_try_call(prog, expr, locals) { changed = true; }
+        return changed;
+    }
+
+    if expr.kind == AST_NEW {
+        let init = expr.child;
+        while init != nil {
+            if monomorph_scan_expr(prog, init.left, locals) { changed = true; }
+            init = init.next;
+        }
+        return changed;
+    }
+
+    if expr.kind == AST_ARRAY_LIT || expr.kind == AST_PRINT {
+        let e = expr.child;
+        while e != nil {
+            if monomorph_scan_expr(prog, e, locals) { changed = true; }
+            e = e.next;
+        }
+        return changed;
+    }
+
+    if monomorph_scan_expr(prog, expr.left, locals) { changed = true; }
+    if monomorph_scan_expr(prog, expr.right, locals) { changed = true; }
+    if monomorph_scan_expr(prog, expr.child, locals) { changed = true; }
+    return changed;
+}
+
+fn monomorph_scan_block(prog: ASTNode, block: ASTNode, locals: DesugarSym) -> bool {
+    if block == nil { return false; }
+    let changed = false;
+    let cur_locals = locals;
+    let s = block.child;
+    while s != nil {
+        if s.kind == AST_LET_STMT {
+            if str_len(s.type_name) > 0 {
+                let had = desugar_has_decl(prog, desugar_strip_mod(s.type_name));
+                monomorph_check_type(prog, s.type_name);
+                if !had && desugar_has_decl(prog, desugar_strip_mod(s.type_name)) {
+                    changed = true;
+                }
+            }
+            if monomorph_scan_expr(prog, s.left, cur_locals) { changed = true; }
+            let vt = s.type_name;
+            if str_len(vt) == 0 {
+                vt = desugar_infer_expr_type(prog, s.left, cur_locals);
+            }
+            cur_locals = desugar_sym_push(cur_locals, s.str_val, vt);
+        } else if s.kind == AST_ASSIGN_STMT {
+            if monomorph_scan_expr(prog, s.left, cur_locals) { changed = true; }
+            if monomorph_scan_expr(prog, s.right, cur_locals) { changed = true; }
+        } else if s.kind == AST_IF_STMT {
+            if monomorph_scan_expr(prog, s.left, cur_locals) { changed = true; }
+            if monomorph_scan_block(prog, s.right, cur_locals) { changed = true; }
+            if s.child != nil {
+                if s.child.kind == AST_BLOCK {
+                    if monomorph_scan_block(prog, s.child, cur_locals) { changed = true; }
+                } else {
+                    let wrap = desugar_make_block(s.child);
+                    if monomorph_scan_block(prog, wrap, cur_locals) { changed = true; }
+                }
+            }
+        } else if s.kind == AST_WHILE_STMT {
+            if monomorph_scan_expr(prog, s.left, cur_locals) { changed = true; }
+            if monomorph_scan_block(prog, s.right, cur_locals) { changed = true; }
+        } else if s.kind == AST_MATCH_STMT {
+            if monomorph_scan_expr(prog, s.left, cur_locals) { changed = true; }
+            let arm = s.child;
+            while arm != nil {
+                let arm_locals = cur_locals;
+                let bv = arm.left;
+                while bv != nil {
+                    arm_locals = desugar_sym_push(arm_locals, bv.str_val, "i64");
+                    bv = bv.next;
+                }
+                if monomorph_scan_block(prog, arm.right, arm_locals) { changed = true; }
+                arm = arm.next;
+            }
+        } else if s.kind == AST_BLOCK {
+            if monomorph_scan_block(prog, s, cur_locals) { changed = true; }
+        } else if s.kind == AST_RETURN_STMT || s.kind == AST_EXPR_STMT {
+            if monomorph_scan_expr(prog, s.left, cur_locals) { changed = true; }
+        }
+        s = s.next;
+    }
+    return changed;
+}
+
+fn monomorph_lower_nongeneric_methods(prog: ASTNode) {
     let cur = prog.child;
     while cur != nil {
-        if cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL {
-            // Check return type
-            if str_len(cur.type_name) > 0 {
-                monomorph_check_type(prog, cur.type_name);
-            }
-            // Check parameters
-            let p = cur.left;
-            while p != nil {
-                if str_len(p.type_name) > 0 {
-                    monomorph_check_type(prog, p.type_name);
+        if (cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL) && str_len(cur.type_name) == 0 && cur.child != nil {
+            let m = cur.child;
+            while m != nil {
+                let m_next = m.next;
+                m.next = nil;
+                let m_name = str_concat(cur.str_val, str_concat("__method__", m.str_val));
+                if !desugar_has_fn(prog, m_name) {
+                    let lowered_m = monomorph_instantiate_fn(m, m_name, "", "", cur.str_val);
+                    desugar_append_decl(prog, lowered_m);
                 }
-                p = p.next;
+                m = m_next;
             }
-            // Scan function body
-            monomorph_scan_stmt(prog, cur.right);
-        } else if cur.kind == AST_LET_STMT {
-            if str_len(cur.type_name) > 0 {
-                monomorph_check_type(prog, cur.type_name);
-            }
-            monomorph_scan_expr(prog, cur.left);
+            cur.child = nil;
         }
         cur = cur.next;
     }
+}
 
-    // Clear type_name from generic templates to avoid unspecialized type errors
+fn desugar_has_unspecialized_new(node: ASTNode, tp_list: string) -> bool {
+    if node == nil { return false; }
+    if node.kind == AST_NEW {
+        if desugar_contains_tp(node.type_name, tp_list) {
+            return true;
+        }
+    }
+    if desugar_has_unspecialized_new(node.left, tp_list) { return true; }
+    if desugar_has_unspecialized_new(node.right, tp_list) { return true; }
+    if desugar_has_unspecialized_new(node.child, tp_list) { return true; }
+    if desugar_has_unspecialized_new(node.next, tp_list) { return true; }
+    return false;
+}
+
+fn desugar_type_refs_generic_struct(prog: ASTNode, t_str: string) -> bool {
+    let s = desugar_strip_mod(t_str);
+    let len = str_len(s);
+    if len == 0 { return false; }
+    if tc_is_fn_type(s) {
+        let i: i64 = 3;
+        let pd: i64 = 0;
+        let rp: i64 = 0 - 1;
+        while i < len && rp < 0 {
+            let c = str_char(s, i);
+            if c == 40 { pd = pd + 1; }
+            else if c == 41 {
+                if pd == 0 { rp = i; }
+                else { pd = pd - 1; }
+            }
+            i = i + 1;
+        }
+        if rp >= 3 {
+            let ps = str_sub(s, 3, rp - 3);
+            if str_len(ps) > 0 {
+                let plen = str_len(ps);
+                let pd2: i64 = 0;
+                let st: i64 = 0;
+                let j: i64 = 0;
+                while j <= plen {
+                    let sp = false;
+                    if j == plen { sp = true; }
+                    else {
+                        let c2 = str_char(ps, j);
+                        if c2 == 40 { pd2 = pd2 + 1; }
+                        else if c2 == 41 { pd2 = pd2 - 1; }
+                        else if c2 == 44 && pd2 == 0 { sp = true; }
+                    }
+                    if sp {
+                        let pt = desugar_normalize_canon(str_sub(ps, st, j - st));
+                        if desugar_type_refs_generic_struct(prog, pt) { return true; }
+                        st = j + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+            if rp + 3 <= len {
+                let rt = desugar_normalize_canon(str_sub(s, rp + 3, len - rp - 3));
+                if desugar_type_refs_generic_struct(prog, rt) { return true; }
+            }
+        }
+        return false;
+    }
+    let delim = desugar_find_delim(s);
+    if delim > 0 {
+        let base = str_sub(s, 0, delim);
+        let tpl = desugar_find_template(prog, base);
+        if tpl != nil && str_len(tpl.type_name) > 0 {
+            return true;
+        }
+        let rest = str_sub(s, delim + 2, len - delim - 2);
+        let n = desugar_count_args(rest);
+        let k: i64 = 0;
+        while k < n {
+            let ak = desugar_unmangle(desugar_get_arg_at(rest, k));
+            if desugar_type_refs_generic_struct(prog, ak) { return true; }
+            k = k + 1;
+        }
+        return false;
+    }
+    let tpl2 = desugar_find_template(prog, s);
+    if tpl2 != nil && str_len(tpl2.type_name) > 0 {
+        return true;
+    }
+    return false;
+}
+
+fn desugar_node_refs_generic_struct(prog: ASTNode, node: ASTNode) -> bool {
+    if node == nil { return false; }
+    if str_len(node.type_name) > 0 {
+        if desugar_type_refs_generic_struct(prog, node.type_name) {
+            return true;
+        }
+    }
+    if (node.kind == AST_CALL || node.kind == AST_METHOD_CALL) && node.right != nil {
+        if str_len(node.right.str_val) > 0 {
+            let g_args = node.right.str_val;
+            let n = desugar_count_args(g_args);
+            let k: i64 = 0;
+            while k < n {
+                let ak = desugar_unmangle(desugar_get_arg_at(g_args, k));
+                if desugar_type_refs_generic_struct(prog, ak) {
+                    return true;
+                }
+                k = k + 1;
+            }
+        }
+    }
+    if desugar_node_refs_generic_struct(prog, node.left) { return true; }
+    if desugar_node_refs_generic_struct(prog, node.right) { return true; }
+    if desugar_node_refs_generic_struct(prog, node.child) { return true; }
+    if desugar_node_refs_generic_struct(prog, node.next) { return true; }
+    return false;
+}
+
+fn desugar_fn_refs_generic_struct(prog: ASTNode, fn_decl: ASTNode) -> bool {
+    if fn_decl == nil { return false; }
+    if str_len(fn_decl.type_name) > 0 {
+        if desugar_type_refs_generic_struct(prog, fn_decl.type_name) {
+            return true;
+        }
+    }
+    if desugar_node_refs_generic_struct(prog, fn_decl.left) { return true; }
+    if desugar_node_refs_generic_struct(prog, fn_decl.right) { return true; }
+    return false;
+}
+
+fn desugar_fn_has_generic_method_call(prog: ASTNode, node: ASTNode, locals: DesugarSym, tp_s: string) -> bool {
+    if node == nil { return false; }
+    if node.kind == AST_BLOCK {
+        let cur_locals = locals;
+        let s = node.child;
+        while s != nil {
+            if s.kind == AST_LET_STMT {
+                if desugar_fn_has_generic_method_call(prog, s.left, cur_locals, tp_s) {
+                    return true;
+                }
+                let vt = s.type_name;
+                if str_len(vt) == 0 {
+                    vt = desugar_infer_expr_type_raw(prog, s.left, cur_locals, false);
+                }
+                cur_locals = desugar_sym_push(cur_locals, s.str_val, vt);
+            } else {
+                if desugar_fn_has_generic_method_call(prog, s, cur_locals, tp_s) {
+                    return true;
+                }
+            }
+            s = s.next;
+        }
+        return false;
+    }
+    if node.kind == AST_MATCH_STMT {
+        if desugar_fn_has_generic_method_call(prog, node.left, locals, tp_s) { return true; }
+        let arm = node.child;
+        while arm != nil {
+            let arm_locals = locals;
+            let bv = arm.left;
+            while bv != nil {
+                arm_locals = desugar_sym_push(arm_locals, bv.str_val, "i64");
+                bv = bv.next;
+            }
+            if desugar_fn_has_generic_method_call(prog, arm.right, arm_locals, tp_s) { return true; }
+            arm = arm.next;
+        }
+        return false;
+    }
+    if node.kind == AST_IF_STMT {
+        if desugar_fn_has_generic_method_call(prog, node.left, locals, tp_s) { return true; }
+        if desugar_fn_has_generic_method_call(prog, node.right, locals, tp_s) { return true; }
+        if desugar_fn_has_generic_method_call(prog, node.child, locals, tp_s) { return true; }
+        return false;
+    }
+    if node.kind == AST_WHILE_STMT {
+        if desugar_fn_has_generic_method_call(prog, node.left, locals, tp_s) { return true; }
+        if desugar_fn_has_generic_method_call(prog, node.right, locals, tp_s) { return true; }
+        return false;
+    }
+    if node.kind == AST_METHOD_CALL {
+        if desugar_fn_has_generic_method_call(prog, node.left, locals, tp_s) { return true; }
+        let a = node.child;
+        while a != nil {
+            if desugar_fn_has_generic_method_call(prog, a, locals, tp_s) { return true; }
+            a = a.next;
+        }
+        let handled = false;
+        if node.left != nil {
+            if node.left.kind == AST_IDENT {
+                let lhs = node.left.str_val;
+                if desugar_is_enum(prog, lhs) || !desugar_has_var(prog, locals, lhs) {
+                    handled = true;
+                }
+            }
+        }
+        if !handled {
+            let recv_t = desugar_strip_mod(desugar_infer_expr_type_raw(prog, node.left, locals, false));
+            if str_len(recv_t) == 0 || desugar_contains_tp(recv_t, tp_s) || desugar_type_refs_generic_struct(prog, recv_t) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind == AST_MEMBER {
+        if desugar_fn_has_generic_method_call(prog, node.left, locals, tp_s) { return true; }
+        let is_enum = false;
+        if node.left != nil {
+            if node.left.kind == AST_IDENT {
+                if desugar_is_enum(prog, node.left.str_val) { is_enum = true; }
+            }
+        }
+        if !is_enum {
+            let base_t = desugar_strip_mod(desugar_infer_expr_type_raw(prog, node.left, locals, false));
+            if str_len(base_t) > 0 && (desugar_contains_tp(base_t, tp_s) || desugar_type_refs_generic_struct(prog, base_t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind == AST_CALL || node.kind == AST_ARRAY_LIT || node.kind == AST_PRINT {
+        let e = node.child;
+        while e != nil {
+            if desugar_fn_has_generic_method_call(prog, e, locals, tp_s) { return true; }
+            e = e.next;
+        }
+        return false;
+    }
+    if node.kind == AST_NEW {
+        let init = node.child;
+        while init != nil {
+            if desugar_fn_has_generic_method_call(prog, init.left, locals, tp_s) { return true; }
+            init = init.next;
+        }
+        return false;
+    }
+    if desugar_fn_has_generic_method_call(prog, node.left, locals, tp_s) { return true; }
+    if desugar_fn_has_generic_method_call(prog, node.right, locals, tp_s) { return true; }
+    if desugar_fn_has_generic_method_call(prog, node.child, locals, tp_s) { return true; }
+    return false;
+}
+
+fn desugar_calls_any(node: ASTNode, dropped_fns: DesugarSym) -> bool {
+    if node == nil { return false; }
+    if node.kind == AST_CALL {
+        if desugar_sym_has(dropped_fns, node.str_val) {
+            return true;
+        }
+    }
+    if desugar_calls_any(node.left, dropped_fns) { return true; }
+    if desugar_calls_any(node.right, dropped_fns) { return true; }
+    if desugar_calls_any(node.child, dropped_fns) { return true; }
+    if desugar_calls_any(node.next, dropped_fns) { return true; }
+    return false;
+}
+
+fn desugar_lower_remaining_methods(prog: ASTNode, node: ASTNode, locals: DesugarSym) {
+    if node == nil { return; }
+
+    if node.kind == AST_BLOCK {
+        let cur_locals = locals;
+        let s = node.child;
+        while s != nil {
+            if s.kind == AST_LET_STMT {
+                desugar_lower_remaining_methods(prog, s.left, cur_locals);
+                let vt = s.type_name;
+                if str_len(vt) == 0 {
+                    vt = desugar_infer_expr_type(prog, s.left, cur_locals);
+                }
+                cur_locals = desugar_sym_push(cur_locals, s.str_val, vt);
+            } else {
+                desugar_lower_remaining_methods(prog, s, cur_locals);
+            }
+            s = s.next;
+        }
+        return;
+    }
+
+    if node.kind == AST_MATCH_STMT {
+        desugar_lower_remaining_methods(prog, node.left, locals);
+        let arm = node.child;
+        while arm != nil {
+            let arm_locals = locals;
+            let bv = arm.left;
+            while bv != nil {
+                arm_locals = desugar_sym_push(arm_locals, bv.str_val, "i64");
+                bv = bv.next;
+            }
+            desugar_lower_remaining_methods(prog, arm.right, arm_locals);
+            arm = arm.next;
+        }
+        return;
+    }
+
+    if node.kind == AST_METHOD_CALL {
+        desugar_lower_remaining_methods(prog, node.left, locals);
+        let a = node.child;
+        while a != nil {
+            desugar_lower_remaining_methods(prog, a, locals);
+            a = a.next;
+        }
+
+        let handled = false;
+        if node.left != nil {
+            if node.left.kind == AST_IDENT {
+                let lhs = node.left.str_val;
+                if desugar_is_enum(prog, lhs) {
+                    node.kind = AST_CALL;
+                    node.str_val = str_concat(lhs, str_concat(".", node.str_val));
+                    node.left = nil;
+                    node.right = nil;
+                    handled = true;
+                } else if !desugar_has_var(prog, locals, lhs) {
+                    node.kind = AST_CALL;
+                    node.str_val = str_concat(lhs, str_concat(".", node.str_val));
+                    node.left = nil;
+                    handled = true;
+                }
+            }
+        }
+        if !handled {
+            let recv_t = desugar_strip_mod(desugar_infer_expr_type(prog, node.left, locals));
+            if str_len(recv_t) > 0 {
+                let recv = node.left;
+                let orig_args = node.child;
+                recv.next = orig_args;
+                node.kind = AST_CALL;
+                node.str_val = str_concat(recv_t, str_concat("__method__", node.str_val));
+                node.left = nil;
+                node.child = recv;
+            }
+        }
+        return;
+    }
+
+    if node.kind == AST_CALL || node.kind == AST_ARRAY_LIT || node.kind == AST_PRINT {
+        let e = node.child;
+        while e != nil {
+            desugar_lower_remaining_methods(prog, e, locals);
+            e = e.next;
+        }
+        return;
+    }
+
+    if node.kind == AST_NEW {
+        let init = node.child;
+        while init != nil {
+            desugar_lower_remaining_methods(prog, init.left, locals);
+            init = init.next;
+        }
+        return;
+    }
+
+    desugar_lower_remaining_methods(prog, node.left, locals);
+    desugar_lower_remaining_methods(prog, node.right, locals);
+    desugar_lower_remaining_methods(prog, node.child, locals);
+}
+
+fn monomorphize_program(prog: ASTNode) {
+    if prog == nil { return; }
+
+    monomorph_lower_nongeneric_methods(prog);
+
+    let changed = true;
+    let iters: i64 = 0;
+    while changed && iters < 64 {
+        changed = false;
+        iters = iters + 1;
+        let cur = prog.child;
+        while cur != nil {
+            if (cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL) && cur.child == nil {
+                if str_len(cur.type_name) > 0 {
+                    let had = desugar_has_decl(prog, desugar_strip_mod(cur.type_name));
+                    monomorph_check_type(prog, cur.type_name);
+                    if !had && desugar_has_decl(prog, desugar_strip_mod(cur.type_name)) {
+                        changed = true;
+                    }
+                }
+                let fn_locals: DesugarSym = nil;
+                let p = cur.left;
+                while p != nil {
+                    if str_len(p.type_name) > 0 {
+                        let had = desugar_has_decl(prog, desugar_strip_mod(p.type_name));
+                        monomorph_check_type(prog, p.type_name);
+                        if !had && desugar_has_decl(prog, desugar_strip_mod(p.type_name)) {
+                            changed = true;
+                        }
+                    }
+                    fn_locals = desugar_sym_push(fn_locals, p.str_val, p.type_name);
+                    p = p.next;
+                }
+                if monomorph_scan_block(prog, cur.right, fn_locals) {
+                    changed = true;
+                }
+            } else if (cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL) && str_len(cur.type_name) == 0 {
+                let f = cur.left;
+                while f != nil {
+                    if str_len(f.type_name) > 0 {
+                        let had = desugar_has_decl(prog, desugar_strip_mod(f.type_name));
+                        monomorph_check_type(prog, f.type_name);
+                        if !had && desugar_has_decl(prog, desugar_strip_mod(f.type_name)) {
+                            changed = true;
+                        }
+                    }
+                    f = f.next;
+                }
+                if cur.right != nil {
+                    let d_locals = desugar_sym_push(nil, "self", cur.str_val);
+                    if monomorph_scan_block(prog, cur.right, d_locals) {
+                        changed = true;
+                    }
+                }
+            } else if cur.kind == AST_LET_STMT {
+                if str_len(cur.type_name) > 0 {
+                    monomorph_check_type(prog, cur.type_name);
+                }
+                if monomorph_scan_expr(prog, cur.left, nil) {
+                    changed = true;
+                }
+            }
+            cur = cur.next;
+        }
+    }
+
+    // Drop surviving generic functions that cannot be type-erased (reference
+    // generic structs/classes, unspecialized `new`, generic/type-param method
+    // calls, or transitively call another dropped generic function).
+    // Must run BEFORE clearing template.type_name on generic struct/class decls.
+    let dropped_fns: DesugarSym = nil;
+    let prev: ASTNode = nil;
+    let cur = prog.child;
+    while cur != nil {
+        let nxt = cur.next;
+        let remove_cur = false;
+        if (cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL) && cur.child != nil {
+            let tp_s = cur.child.str_val;
+            let fn_locals: DesugarSym = nil;
+            let p = cur.left;
+            while p != nil {
+                fn_locals = desugar_sym_push(fn_locals, p.str_val, p.type_name);
+                p = p.next;
+            }
+            if desugar_has_substr(cur.str_val, "__method__") ||
+               desugar_has_unspecialized_new(cur.right, tp_s) ||
+               desugar_fn_refs_generic_struct(prog, cur) ||
+               desugar_fn_has_generic_method_call(prog, cur.right, fn_locals, tp_s) {
+                remove_cur = true;
+                dropped_fns = desugar_sym_push(dropped_fns, cur.str_val, "1");
+            }
+        }
+        if remove_cur {
+            if prev == nil {
+                prog.child = nxt;
+            } else {
+                prev.next = nxt;
+            }
+        } else {
+            prev = cur;
+        }
+        cur = nxt;
+    }
+
+    let drop_changed = dropped_fns != nil;
+    while drop_changed {
+        drop_changed = false;
+        prev = nil;
+        cur = prog.child;
+        while cur != nil {
+            let nxt = cur.next;
+            let remove_cur = false;
+            if (cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL) && cur.child != nil {
+                if desugar_calls_any(cur.right, dropped_fns) {
+                    remove_cur = true;
+                    dropped_fns = desugar_sym_push(dropped_fns, cur.str_val, "1");
+                    drop_changed = true;
+                }
+            }
+            if remove_cur {
+                if prev == nil {
+                    prog.child = nxt;
+                } else {
+                    prev.next = nxt;
+                }
+            } else {
+                prev = cur;
+            }
+            cur = nxt;
+        }
+    }
+
+    // Clear type_name/methods/deinit from uninstantiated generic templates
+    // and clear type params from kept type-erased generic functions
     cur = prog.child;
     while cur != nil {
         if (cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL) && str_len(cur.type_name) > 0 {
             cur.type_name = "";
+            cur.child = nil;
+            cur.right = nil;
+        } else if (cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL) && cur.child != nil {
+            cur.child = nil;
+        }
+        cur = cur.next;
+    }
+
+    cur = prog.child;
+    while cur != nil {
+        if cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL {
+            let fn_locals: DesugarSym = nil;
+            let p = cur.left;
+            while p != nil {
+                fn_locals = desugar_sym_push(fn_locals, p.str_val, p.type_name);
+                p = p.next;
+            }
+            desugar_lower_remaining_methods(prog, cur.right, fn_locals);
         }
         cur = cur.next;
     }
 }
 
 // ----------------------------------------------------------------------------
-// 2. Coroutine Lowering Pass
-// Note: async fn and await currently lower eagerly to synchronous functions;
-// resumable state-machine coroutine suspension is planned for a future release.
+// 2. Resumable Async/Await State Machine Lowering
 // ----------------------------------------------------------------------------
+
+fn desugar_has_await_expr(node: ASTNode) -> bool {
+    if node == nil { return false; }
+    if node.kind == AST_AWAIT_EXPR { return true; }
+    if node.kind == AST_CALL || node.kind == AST_METHOD_CALL || node.kind == AST_PRINT || node.kind == AST_ARRAY_LIT {
+        let a = node.child;
+        while a != nil {
+            if desugar_has_await_expr(a) { return true; }
+            a = a.next;
+        }
+        if node.left != nil {
+            if desugar_has_await_expr(node.left) { return true; }
+        }
+        return false;
+    }
+    if node.kind == AST_NEW {
+        let init = node.child;
+        while init != nil {
+            if desugar_has_await_expr(init.left) { return true; }
+            init = init.next;
+        }
+        return false;
+    }
+    if desugar_has_await_expr(node.left) { return true; }
+    if desugar_has_await_expr(node.right) { return true; }
+    return false;
+}
 
 fn desugar_has_await(node: ASTNode) -> bool {
     if node == nil { return false; }
@@ -256,41 +2208,1187 @@ fn desugar_has_await(node: ASTNode) -> bool {
     return false;
 }
 
-// Desugar standalone await in sync context (await expr -> expr)
-fn desugar_expr_await(node: ASTNode) -> ASTNode {
-    if node == nil { return nil; }
-    if node.kind == AST_AWAIT_EXPR {
-        return desugar_expr_await(node.left);
+fn desugar_infer_await_ret(prog: ASTNode, async_rets: DesugarSym, sub_expr: ASTNode, locals: DesugarSym) -> string {
+    if sub_expr != nil {
+        if sub_expr.kind == AST_CALL {
+            let rt = desugar_sym_find(async_rets, sub_expr.str_val);
+            if str_len(rt) > 0 {
+                if str_eq(rt, "void") { return "i64"; }
+                return rt;
+            }
+            if str_eq(sub_expr.str_val, "async_sleep") || str_eq(sub_expr.str_val, "async_read_ready") ||
+               str_eq(sub_expr.str_val, "async_write_ready") {
+                return "i64";
+            }
+        }
     }
-    node.left = desugar_expr_await(node.left);
-    node.right = desugar_expr_await(node.right);
-    node.child = desugar_expr_await(node.child);
-    node.next = desugar_expr_await(node.next);
-    return node;
+    if sub_expr != nil {
+        let t = desugar_infer_expr_type(prog, sub_expr, locals);
+        if str_len(t) > 0 && !str_starts_with_prefix(t, "__AsyncFrame_") && !str_eq(t, "raw i8") && !str_eq(t, "void") {
+            return t;
+        }
+    }
+    return "i64";
 }
 
-fn desugar_stmt_await(stmt: ASTNode) {
+class HoistCtx {
+    prog: ASTNode;
+    async_rets: DesugarSym;
+    locals: DesugarSym;
+    tmp_seq: i64;
+    pre_head: ASTNode;
+    pre_tail: ASTNode;
+}
+
+fn hoist_append_pre(h: HoistCtx, stmt: ASTNode) {
+    stmt.next = nil;
+    if h.pre_head == nil {
+        h.pre_head = stmt;
+        h.pre_tail = stmt;
+    } else {
+        h.pre_tail.next = stmt;
+        h.pre_tail = stmt;
+    }
+}
+
+fn hoist_expr_awaits(h: HoistCtx, expr: ASTNode) -> ASTNode {
+    if expr == nil { return nil; }
+
+    if expr.kind == AST_AWAIT_EXPR {
+        expr.left = hoist_expr_awaits(h, expr.left);
+        let res_t = desugar_infer_await_ret(h.prog, h.async_rets, expr.left, h.locals);
+        let tmp_name = str_concat("__aw_tmp_", str_from_int(h.tmp_seq));
+        h.tmp_seq = h.tmp_seq + 1;
+        let let_stmt = desugar_make_let(tmp_name, res_t, expr);
+        let_stmt.line = expr.line;
+        let_stmt.col = expr.col;
+        hoist_append_pre(h, let_stmt);
+        h.locals = desugar_sym_push(h.locals, tmp_name, res_t);
+        let id_node = desugar_make_ident(tmp_name);
+        id_node.type_name = res_t;
+        id_node.line = expr.line;
+        id_node.col = expr.col;
+        return id_node;
+    }
+
+    if expr.kind == AST_CALL || expr.kind == AST_METHOD_CALL || expr.kind == AST_PRINT || expr.kind == AST_ARRAY_LIT {
+        expr.left = hoist_expr_awaits(h, expr.left);
+        let a = expr.child;
+        let new_head: ASTNode = nil;
+        let new_tail: ASTNode = nil;
+        while a != nil {
+            let nxt = a.next;
+            a.next = nil;
+            let ha = hoist_expr_awaits(h, a);
+            ha.next = nil;
+            if new_head == nil {
+                new_head = ha;
+                new_tail = ha;
+            } else {
+                new_tail.next = ha;
+                new_tail = ha;
+            }
+            a = nxt;
+        }
+        expr.child = new_head;
+        return expr;
+    }
+
+    if expr.kind == AST_NEW {
+        let init = expr.child;
+        while init != nil {
+            init.left = hoist_expr_awaits(h, init.left);
+            init = init.next;
+        }
+        return expr;
+    }
+
+    expr.left = hoist_expr_awaits(h, expr.left);
+    expr.right = hoist_expr_awaits(h, expr.right);
+    return expr;
+}
+
+fn hoist_block_awaits(h: HoistCtx, block: ASTNode) {
+    if block == nil { return; }
+    let saved_locals = h.locals;
+    let new_head: ASTNode = nil;
+    let new_tail: ASTNode = nil;
+    let s = block.child;
+    while s != nil {
+        let nxt = s.next;
+        s.next = nil;
+        h.pre_head = nil;
+        h.pre_tail = nil;
+
+        if s.kind == AST_LET_STMT {
+            let is_direct_aw = false;
+            if s.left != nil {
+                if s.left.kind == AST_AWAIT_EXPR { is_direct_aw = true; }
+            }
+            if is_direct_aw {
+                s.left.left = hoist_expr_awaits(h, s.left.left);
+                if str_len(s.type_name) == 0 {
+                    s.type_name = desugar_infer_await_ret(h.prog, h.async_rets, s.left.left, h.locals);
+                }
+            } else {
+                s.left = hoist_expr_awaits(h, s.left);
+                if str_len(s.type_name) == 0 {
+                    s.type_name = desugar_infer_expr_type(h.prog, s.left, h.locals);
+                }
+            }
+            let vt = s.type_name;
+            if str_len(vt) == 0 { vt = "i64"; }
+            h.locals = desugar_sym_push(h.locals, s.str_val, vt);
+        } else if s.kind == AST_ASSIGN_STMT {
+            s.left = hoist_expr_awaits(h, s.left);
+            s.right = hoist_expr_awaits(h, s.right);
+        } else if s.kind == AST_EXPR_STMT {
+            let is_expr_aw = false;
+            if s.left != nil {
+                if s.left.kind == AST_AWAIT_EXPR { is_expr_aw = true; }
+            }
+            if is_expr_aw {
+                s.left.left = hoist_expr_awaits(h, s.left.left);
+            } else {
+                s.left = hoist_expr_awaits(h, s.left);
+            }
+        } else if s.kind == AST_RETURN_STMT {
+            s.left = hoist_expr_awaits(h, s.left);
+        } else if s.kind == AST_IF_STMT {
+            s.left = hoist_expr_awaits(h, s.left);
+            let cond_pre_h = h.pre_head;
+            let cond_pre_t = h.pre_tail;
+            h.pre_head = nil;
+            h.pre_tail = nil;
+            hoist_block_awaits(h, s.right);
+            if s.child != nil {
+                if s.child.kind == AST_BLOCK {
+                    hoist_block_awaits(h, s.child);
+                } else {
+                    let wrap = desugar_make_block(s.child);
+                    hoist_block_awaits(h, wrap);
+                    s.child = wrap;
+                }
+            }
+            h.pre_head = cond_pre_h;
+            h.pre_tail = cond_pre_t;
+        } else if s.kind == AST_WHILE_STMT {
+            // Do NOT hoist s.left out of while (condition must re-evaluate per iteration)
+            hoist_block_awaits(h, s.right);
+            h.pre_head = nil;
+            h.pre_tail = nil;
+        } else if s.kind == AST_MATCH_STMT {
+            s.left = hoist_expr_awaits(h, s.left);
+            let m_pre_h = h.pre_head;
+            let m_pre_t = h.pre_tail;
+            h.pre_head = nil;
+            h.pre_tail = nil;
+            let arm = s.child;
+            while arm != nil {
+                hoist_block_awaits(h, arm.right);
+                arm = arm.next;
+            }
+            h.pre_head = m_pre_h;
+            h.pre_tail = m_pre_t;
+        } else if s.kind == AST_BLOCK {
+            hoist_block_awaits(h, s);
+            h.pre_head = nil;
+            h.pre_tail = nil;
+        }
+
+        if h.pre_head != nil {
+            if new_head == nil {
+                new_head = h.pre_head;
+                new_tail = h.pre_tail;
+            } else {
+                new_tail.next = h.pre_head;
+                new_tail = h.pre_tail;
+            }
+        }
+        if new_head == nil {
+            new_head = s;
+            new_tail = s;
+        } else {
+            new_tail.next = s;
+            new_tail = s;
+        }
+
+        s = nxt;
+    }
+    block.child = new_head;
+    h.locals = saved_locals;
+}
+
+// ----------------------------------------------------------------------------
+// Async State Machine Lowering (for AST_ASYNC_FN_DECL)
+// ----------------------------------------------------------------------------
+
+fn sm_new_state(b: AsyncSMBuilder) -> i64 {
+    let sid = b.next_state_id;
+    b.next_state_id = b.next_state_id + 1;
+    let blk = new DesugarStateBlock {
+        state_id: sid,
+        head_stmt: nil,
+        tail_stmt: nil,
+        next: nil
+    };
+    if b.states_head == nil {
+        b.states_head = blk;
+        b.states_tail = blk;
+    } else {
+        b.states_tail.next = blk;
+        b.states_tail = blk;
+    }
+    return sid;
+}
+
+fn sm_find_state(b: AsyncSMBuilder, sid: i64) -> DesugarStateBlock {
+    let cur = b.states_head;
+    while cur != nil {
+        if cur.state_id == sid { return cur; }
+        cur = cur.next;
+    }
+    return nil;
+}
+
+fn sm_append_stmt(b: AsyncSMBuilder, sid: i64, stmt: ASTNode) {
     if stmt == nil { return; }
-    stmt.left = desugar_expr_await(stmt.left);
-    stmt.right = desugar_expr_await(stmt.right);
-    desugar_stmt_await(stmt.child);
-    desugar_stmt_await(stmt.next);
+    let sb = sm_find_state(b, sid);
+    if sb == nil { return; }
+    stmt.next = nil;
+    if sb.head_stmt == nil {
+        sb.head_stmt = stmt;
+        sb.tail_stmt = stmt;
+    } else {
+        sb.tail_stmt.next = stmt;
+        sb.tail_stmt = stmt;
+    }
+}
+
+fn sm_ensure_lifted(b: AsyncSMBuilder, name: string, type_name: string) {
+    if str_len(name) == 0 { return; }
+    if !desugar_sym_has(b.lifted, name) {
+        let t = type_name;
+        if str_len(t) == 0 { t = "i64"; }
+        b.lifted = desugar_sym_push(b.lifted, name, t);
+    }
+}
+
+fn sm_collect_locals(b: AsyncSMBuilder, block: ASTNode, locals: DesugarSym) {
+    if block == nil { return; }
+    let cur_locals = locals;
+    let s = block.child;
+    while s != nil {
+        if s.kind == AST_LET_STMT {
+            let vt = s.type_name;
+            if str_len(vt) == 0 {
+                vt = desugar_infer_expr_type(b.prog, s.left, cur_locals);
+                if str_len(vt) == 0 { vt = "i64"; }
+                s.type_name = vt;
+            }
+            sm_ensure_lifted(b, s.str_val, vt);
+            cur_locals = desugar_sym_push(cur_locals, s.str_val, vt);
+        } else if s.kind == AST_IF_STMT {
+            sm_collect_locals(b, s.right, cur_locals);
+            if s.child != nil {
+                if s.child.kind == AST_BLOCK {
+                    sm_collect_locals(b, s.child, cur_locals);
+                } else {
+                    let w = desugar_make_block(s.child);
+                    sm_collect_locals(b, w, cur_locals);
+                }
+            }
+        } else if s.kind == AST_WHILE_STMT {
+            sm_collect_locals(b, s.right, cur_locals);
+        } else if s.kind == AST_MATCH_STMT {
+            let arm = s.child;
+            while arm != nil {
+                let arm_locals = cur_locals;
+                let bv = arm.left;
+                while bv != nil {
+                    sm_ensure_lifted(b, bv.str_val, "i64");
+                    arm_locals = desugar_sym_push(arm_locals, bv.str_val, "i64");
+                    bv = bv.next;
+                }
+                sm_collect_locals(b, arm.right, arm_locals);
+                arm = arm.next;
+            }
+        } else if s.kind == AST_BLOCK {
+            sm_collect_locals(b, s, cur_locals);
+        }
+        s = s.next;
+    }
+}
+
+fn sm_lift_expr(b: AsyncSMBuilder, expr: ASTNode) -> ASTNode {
+    if expr == nil { return nil; }
+    if expr.kind == AST_IDENT {
+        if desugar_sym_has(b.lifted, expr.str_val) {
+            let mem = desugar_make_member(desugar_make_ident(b.frame_var), expr.str_val);
+            mem.line = expr.line;
+            mem.col = expr.col;
+            return mem;
+        }
+        return expr;
+    }
+    if expr.kind == AST_MEMBER {
+        expr.left = sm_lift_expr(b, expr.left);
+        return expr;
+    }
+    if expr.kind == AST_CALL || expr.kind == AST_METHOD_CALL || expr.kind == AST_PRINT || expr.kind == AST_ARRAY_LIT {
+        expr.left = sm_lift_expr(b, expr.left);
+        let a = expr.child;
+        let nh: ASTNode = nil;
+        let nt: ASTNode = nil;
+        while a != nil {
+            let nxt = a.next;
+            a.next = nil;
+            let la = sm_lift_expr(b, a);
+            la.next = nil;
+            if nh == nil { nh = la; nt = la; }
+            else { nt.next = la; nt = la; }
+            a = nxt;
+        }
+        expr.child = nh;
+        return expr;
+    }
+    if expr.kind == AST_NEW {
+        let init = expr.child;
+        while init != nil {
+            init.left = sm_lift_expr(b, init.left);
+            init = init.next;
+        }
+        return expr;
+    }
+    expr.left = sm_lift_expr(b, expr.left);
+    expr.right = sm_lift_expr(b, expr.right);
+    return expr;
+}
+
+fn sm_make_return_seq(b: AsyncSMBuilder, ret_expr: ASTNode) -> ASTNode {
+    let head: ASTNode = nil;
+    let tail: ASTNode = nil;
+    if ret_expr != nil && !str_eq(b.ret_type, "void") {
+        let st_res = desugar_make_assign(
+            desugar_make_member(desugar_make_ident(b.frame_var), "__result"),
+            sm_lift_expr(b, ret_expr)
+        );
+        head = st_res;
+        tail = st_res;
+    }
+    let st_fd = desugar_make_assign(
+        desugar_make_member(desugar_make_ident(b.frame_var), "__wait_fd"),
+        desugar_make_int(0 - 1)
+    );
+    let st_wk = desugar_make_assign(
+        desugar_make_member(desugar_make_ident(b.frame_var), "__wait_kind"),
+        desugar_make_int(0)
+    );
+    let st_state = desugar_make_assign(
+        desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+        desugar_make_int(0 - 1)
+    );
+    let ret_s = desugar_new_node(AST_RETURN_STMT);
+    ret_s.left = desugar_make_int(1);
+
+    st_fd.next = st_wk;
+    st_wk.next = st_state;
+    st_state.next = ret_s;
+    if head == nil {
+        return st_fd;
+    }
+    tail.next = st_fd;
+    return head;
+}
+
+fn sm_lift_nonawait_stmt(b: AsyncSMBuilder, stmt: ASTNode) -> ASTNode {
+    if stmt == nil { return nil; }
+    if stmt.kind == AST_LET_STMT {
+        let rhs = sm_lift_expr(b, stmt.left);
+        return desugar_make_assign(
+            desugar_make_member(desugar_make_ident(b.frame_var), stmt.str_val),
+            rhs
+        );
+    }
+    if stmt.kind == AST_ASSIGN_STMT {
+        stmt.left = sm_lift_expr(b, stmt.left);
+        stmt.right = sm_lift_expr(b, stmt.right);
+        return stmt;
+    }
+    if stmt.kind == AST_EXPR_STMT {
+        stmt.left = sm_lift_expr(b, stmt.left);
+        return stmt;
+    }
+    if stmt.kind == AST_RETURN_STMT {
+        return desugar_make_block(sm_make_return_seq(b, stmt.left));
+    }
+    if stmt.kind == AST_BLOCK {
+        let nh: ASTNode = nil;
+        let nt: ASTNode = nil;
+        let s = stmt.child;
+        while s != nil {
+            let nxt = s.next;
+            s.next = nil;
+            let ls = sm_lift_nonawait_stmt(b, s);
+            ls.next = nil;
+            if nh == nil { nh = ls; nt = ls; }
+            else { nt.next = ls; nt = ls; }
+            s = nxt;
+        }
+        stmt.child = nh;
+        return stmt;
+    }
+    if stmt.kind == AST_IF_STMT {
+        stmt.left = sm_lift_expr(b, stmt.left);
+        stmt.right = sm_lift_nonawait_stmt(b, stmt.right);
+        if stmt.child != nil {
+            stmt.child = sm_lift_nonawait_stmt(b, stmt.child);
+        }
+        return stmt;
+    }
+    if stmt.kind == AST_WHILE_STMT {
+        stmt.left = sm_lift_expr(b, stmt.left);
+        stmt.right = sm_lift_nonawait_stmt(b, stmt.right);
+        return stmt;
+    }
+    if stmt.kind == AST_MATCH_STMT {
+        stmt.left = sm_lift_expr(b, stmt.left);
+        let arm = stmt.child;
+        while arm != nil {
+            let lifted_body = sm_lift_nonawait_stmt(b, arm.right);
+            // Copy pattern bindings into frame fields at top of arm body
+            let bv = arm.left;
+            let bind_head: ASTNode = nil;
+            let bind_tail: ASTNode = nil;
+            while bv != nil {
+                let tmp_b = str_concat("__mb_", bv.str_val);
+                let orig_b = bv.str_val;
+                bv.str_val = tmp_b;
+                let cp_s = desugar_make_assign(
+                    desugar_make_member(desugar_make_ident(b.frame_var), orig_b),
+                    desugar_make_ident(tmp_b)
+                );
+                if bind_head == nil { bind_head = cp_s; bind_tail = cp_s; }
+                else { bind_tail.next = cp_s; bind_tail = cp_s; }
+                bv = bv.next;
+            }
+            if bind_head != nil {
+                bind_tail.next = lifted_body.child;
+                lifted_body.child = bind_head;
+            }
+            arm.right = lifted_body;
+            arm = arm.next;
+        }
+        return stmt;
+    }
+    return stmt;
+}
+
+fn sm_emit_await(b: AsyncSMBuilder, cur_state: i64, sub_expr: ASTNode, dst_field: string) -> i64 {
+    let slot_id = b.sub_slot_seq;
+    b.sub_slot_seq = slot_id + 1;
+    let sub_field = str_concat("__sub_task_", str_from_int(slot_id));
+    sm_ensure_lifted(b, sub_field, "__AsyncFrameHeader");
+
+    let poll_state = sm_new_state(b);
+
+    let lifted_sub = sm_lift_expr(b, sub_expr);
+    sm_append_stmt(b, cur_state, desugar_make_assign(
+        desugar_make_member(desugar_make_ident(b.frame_var), sub_field),
+        lifted_sub
+    ));
+    sm_append_stmt(b, cur_state, desugar_make_assign(
+        desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+        desugar_make_int(poll_state)
+    ));
+
+    let tag = str_from_int(poll_state);
+    let v_sub = str_concat("__sub_", tag);
+    let v_fn = str_concat("__fn_", tag);
+    let v_rc = str_concat("__rc_", tag);
+
+    sm_append_stmt(b, poll_state, desugar_make_let(
+        v_sub, "__AsyncFrameHeader",
+        desugar_make_member(desugar_make_ident(b.frame_var), sub_field)
+    ));
+    sm_append_stmt(b, poll_state, desugar_make_let(
+        v_fn, "fn(raw i8)->i64",
+        desugar_make_member(desugar_make_ident(v_sub), "__step_fn")
+    ));
+    sm_append_stmt(b, poll_state, desugar_make_let(
+        v_rc, "i64",
+        desugar_make_call1(v_fn, desugar_make_ident(v_sub))
+    ));
+
+    // if __rc == 0 { __frame.__wait_fd = __sub.__wait_fd; __frame.__wait_kind = __sub.__wait_kind; return 0; }
+    let s1 = desugar_make_assign(
+        desugar_make_member(desugar_make_ident(b.frame_var), "__wait_fd"),
+        desugar_make_member(desugar_make_ident(v_sub), "__wait_fd")
+    );
+    let s2 = desugar_make_assign(
+        desugar_make_member(desugar_make_ident(b.frame_var), "__wait_kind"),
+        desugar_make_member(desugar_make_ident(v_sub), "__wait_kind")
+    );
+    let s3 = desugar_new_node(AST_RETURN_STMT);
+    s3.left = desugar_make_int(0);
+    s1.next = s2;
+    s2.next = s3;
+
+    let pend_if = desugar_new_node(AST_IF_STMT);
+    pend_if.left = desugar_make_binop("==", desugar_make_ident(v_rc), desugar_make_int(0));
+    pend_if.right = desugar_make_block(s1);
+    sm_append_stmt(b, poll_state, pend_if);
+
+    if str_len(dst_field) > 0 {
+        sm_append_stmt(b, poll_state, desugar_make_assign(
+            desugar_make_member(desugar_make_ident(b.frame_var), dst_field),
+            desugar_make_member(desugar_make_ident(v_sub), "__result")
+        ));
+    }
+
+    return poll_state;
+}
+
+fn sm_emit_stmts(b: AsyncSMBuilder, cur_state: i64, stmt_list: ASTNode) -> i64 {
+    let cur = cur_state;
+    let s = stmt_list;
+    while s != nil && cur >= 0 {
+        let nxt = s.next;
+        s.next = nil;
+
+        if s.kind == AST_LET_STMT {
+            let is_aw = false;
+            if s.left != nil { if s.left.kind == AST_AWAIT_EXPR { is_aw = true; } }
+            if is_aw {
+                cur = sm_emit_await(b, cur, s.left.left, s.str_val);
+            } else {
+                sm_append_stmt(b, cur, sm_lift_nonawait_stmt(b, s));
+            }
+        } else if s.kind == AST_ASSIGN_STMT {
+            sm_append_stmt(b, cur, sm_lift_nonawait_stmt(b, s));
+        } else if s.kind == AST_EXPR_STMT {
+            let is_aw = false;
+            if s.left != nil { if s.left.kind == AST_AWAIT_EXPR { is_aw = true; } }
+            if is_aw {
+                cur = sm_emit_await(b, cur, s.left.left, "");
+            } else {
+                sm_append_stmt(b, cur, sm_lift_nonawait_stmt(b, s));
+            }
+        } else if s.kind == AST_RETURN_STMT {
+            let seq = sm_make_return_seq(b, s.left);
+            while seq != nil {
+                let sn = seq.next;
+                seq.next = nil;
+                sm_append_stmt(b, cur, seq);
+                seq = sn;
+            }
+            cur = 0 - 1;
+        } else if s.kind == AST_BLOCK {
+            cur = sm_emit_stmts(b, cur, s.child);
+        } else if s.kind == AST_IF_STMT {
+            if !desugar_has_await(s) {
+                sm_append_stmt(b, cur, sm_lift_nonawait_stmt(b, s));
+            } else {
+                let s_then = sm_new_state(b);
+                let s_join = sm_new_state(b);
+                let s_else = s_join;
+                if s.child != nil {
+                    s_else = sm_new_state(b);
+                }
+                let br = desugar_new_node(AST_IF_STMT);
+                br.left = sm_lift_expr(b, s.left);
+                br.right = desugar_make_block(desugar_make_assign(
+                    desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+                    desugar_make_int(s_then)
+                ));
+                br.child = desugar_make_block(desugar_make_assign(
+                    desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+                    desugar_make_int(s_else)
+                ));
+                sm_append_stmt(b, cur, br);
+
+                let then_end = sm_emit_stmts(b, s_then, s.right.child);
+                if then_end >= 0 {
+                    sm_append_stmt(b, then_end, desugar_make_assign(
+                        desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+                        desugar_make_int(s_join)
+                    ));
+                }
+
+                if s.child != nil {
+                    let else_stmts = s.child;
+                    if s.child.kind == AST_BLOCK {
+                        else_stmts = s.child.child;
+                    }
+                    let else_end = sm_emit_stmts(b, s_else, else_stmts);
+                    if else_end >= 0 {
+                        sm_append_stmt(b, else_end, desugar_make_assign(
+                            desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+                            desugar_make_int(s_join)
+                        ));
+                    }
+                }
+                cur = s_join;
+            }
+        } else if s.kind == AST_WHILE_STMT {
+            if !desugar_has_await(s) {
+                sm_append_stmt(b, cur, sm_lift_nonawait_stmt(b, s));
+            } else {
+                let s_hdr = sm_new_state(b);
+                let s_body = sm_new_state(b);
+                let s_exit = sm_new_state(b);
+
+                sm_append_stmt(b, cur, desugar_make_assign(
+                    desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+                    desugar_make_int(s_hdr)
+                ));
+
+                let hdr_cur = s_hdr;
+                let cond_expr = s.left;
+                if desugar_has_await_expr(cond_expr) {
+                    let h = new HoistCtx {
+                        prog: b.prog,
+                        async_rets: b.async_rets,
+                        locals: b.lifted,
+                        tmp_seq: b.temp_seq,
+                        pre_head: nil,
+                        pre_tail: nil
+                    };
+                    cond_expr = hoist_expr_awaits(h, cond_expr);
+                    b.temp_seq = h.tmp_seq;
+                    let pre = h.pre_head;
+                    while pre != nil {
+                        sm_ensure_lifted(b, pre.str_val, pre.type_name);
+                        pre = pre.next;
+                    }
+                    hdr_cur = sm_emit_stmts(b, hdr_cur, h.pre_head);
+                }
+
+                if hdr_cur >= 0 {
+                    let br = desugar_new_node(AST_IF_STMT);
+                    br.left = sm_lift_expr(b, cond_expr);
+                    br.right = desugar_make_block(desugar_make_assign(
+                        desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+                        desugar_make_int(s_body)
+                    ));
+                    br.child = desugar_make_block(desugar_make_assign(
+                        desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+                        desugar_make_int(s_exit)
+                    ));
+                    sm_append_stmt(b, hdr_cur, br);
+                }
+
+                let body_end = sm_emit_stmts(b, s_body, s.right.child);
+                if body_end >= 0 {
+                    sm_append_stmt(b, body_end, desugar_make_assign(
+                        desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+                        desugar_make_int(s_hdr)
+                    ));
+                }
+
+                cur = s_exit;
+            }
+        } else if s.kind == AST_MATCH_STMT {
+            if !desugar_has_await(s) {
+                sm_append_stmt(b, cur, sm_lift_nonawait_stmt(b, s));
+            } else {
+                let s_join = sm_new_state(b);
+                let arm = s.child;
+                while arm != nil {
+                    let s_arm = sm_new_state(b);
+                    let arm_stmts = arm.right.child;
+                    let arm_end = sm_emit_stmts(b, s_arm, arm_stmts);
+                    if arm_end >= 0 {
+                        sm_append_stmt(b, arm_end, desugar_make_assign(
+                            desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+                            desugar_make_int(s_join)
+                        ));
+                    }
+
+                    // Rewrite arm body to copy bindings + transition to s_arm
+                    let bh: ASTNode = nil;
+                    let bt: ASTNode = nil;
+                    let bv = arm.left;
+                    while bv != nil {
+                        let tmp_b = str_concat("__mb_", bv.str_val);
+                        let orig_b = bv.str_val;
+                        bv.str_val = tmp_b;
+                        let cp_s = desugar_make_assign(
+                            desugar_make_member(desugar_make_ident(b.frame_var), orig_b),
+                            desugar_make_ident(tmp_b)
+                        );
+                        if bh == nil { bh = cp_s; bt = cp_s; }
+                        else { bt.next = cp_s; bt = cp_s; }
+                        bv = bv.next;
+                    }
+                    let tr_s = desugar_make_assign(
+                        desugar_make_member(desugar_make_ident(b.frame_var), "__state"),
+                        desugar_make_int(s_arm)
+                    );
+                    if bh == nil { bh = tr_s; }
+                    else { bt.next = tr_s; }
+                    arm.right = desugar_make_block(bh);
+
+                    arm = arm.next;
+                }
+                s.left = sm_lift_expr(b, s.left);
+                sm_append_stmt(b, cur, s);
+                cur = s_join;
+            }
+        }
+
+        s = nxt;
+    }
+    return cur;
+}
+
+fn desugar_ensure_frame_header(prog: ASTNode) {
+    if desugar_has_decl(prog, "__AsyncFrameHeader") { return; }
+    let f1 = desugar_new_node(AST_FIELD_DECL); f1.str_val = "__step_fn"; f1.type_name = "fn(raw i8)->i64";
+    let f2 = desugar_new_node(AST_FIELD_DECL); f2.str_val = "__state"; f2.type_name = "i64";
+    let f3 = desugar_new_node(AST_FIELD_DECL); f3.str_val = "__result"; f3.type_name = "i64";
+    let f4 = desugar_new_node(AST_FIELD_DECL); f4.str_val = "__wait_fd"; f4.type_name = "i64";
+    let f5 = desugar_new_node(AST_FIELD_DECL); f5.str_val = "__wait_kind"; f5.type_name = "i64";
+    f1.next = f2; f2.next = f3; f3.next = f4; f4.next = f5;
+
+    let cls = desugar_new_node(AST_CLASS_DECL);
+    cls.str_val = "__AsyncFrameHeader";
+    cls.left = f1;
+    desugar_prepend_decl(prog, cls);
+}
+
+fn desugar_lower_async_fn(prog: ASTNode, async_rets: DesugarSym, fn_decl: ASTNode) {
+    let fn_name = fn_decl.str_val;
+    let orig_ret = fn_decl.type_name;
+    if str_len(orig_ret) == 0 { orig_ret = "void"; }
+
+    let frame_class = str_concat("__AsyncFrame_", fn_name);
+    let step_fn_name = str_concat("__async_step_", fn_name);
+
+    // Build initial param sym table
+    let init_locals: DesugarSym = nil;
+    let p = fn_decl.left;
+    while p != nil {
+        let pt = p.type_name;
+        if str_len(pt) == 0 { pt = "i64"; }
+        init_locals = desugar_sym_push(init_locals, p.str_val, pt);
+        p = p.next;
+    }
+
+    // Step 1: Hoist nested/compound awaits left-to-right
+    let h = new HoistCtx {
+        prog: prog,
+        async_rets: async_rets,
+        locals: init_locals,
+        tmp_seq: 0,
+        pre_head: nil,
+        pre_tail: nil
+    };
+    hoist_block_awaits(h, fn_decl.right);
+
+    // Step 2: Setup SM builder & collect all params + locals onto frame class
+    let b = new AsyncSMBuilder {
+        prog: prog,
+        async_rets: async_rets,
+        frame_var: "__frame",
+        frame_class: frame_class,
+        ret_type: orig_ret,
+        lifted: nil,
+        states_head: nil,
+        states_tail: nil,
+        next_state_id: 0,
+        sub_slot_seq: 0,
+        temp_seq: h.tmp_seq
+    };
+
+    p = fn_decl.left;
+    while p != nil {
+        let pt = p.type_name;
+        if str_len(pt) == 0 { pt = "i64"; }
+        sm_ensure_lifted(b, p.str_val, pt);
+        p = p.next;
+    }
+    sm_collect_locals(b, fn_decl.right, init_locals);
+
+    // Step 3: Build state machine states starting at state 0
+    let s0 = sm_new_state(b);
+    let end_s = sm_emit_stmts(b, s0, fn_decl.right.child);
+    if end_s >= 0 {
+        let term_seq = sm_make_return_seq(b, nil);
+        while term_seq != nil {
+            let tn = term_seq.next;
+            term_seq.next = nil;
+            sm_append_stmt(b, end_s, term_seq);
+            term_seq = tn;
+        }
+    }
+
+    // Step 4: Emit class __AsyncFrame_<fn>
+    let fh: ASTNode = nil;
+    let ft: ASTNode = nil;
+    let f1 = desugar_new_node(AST_FIELD_DECL); f1.str_val = "__step_fn"; f1.type_name = "fn(raw i8)->i64";
+    let f2 = desugar_new_node(AST_FIELD_DECL); f2.str_val = "__state"; f2.type_name = "i64";
+    let f3 = desugar_new_node(AST_FIELD_DECL); f3.str_val = "__result"; f3.type_name = "i64";
+    let f4 = desugar_new_node(AST_FIELD_DECL); f4.str_val = "__wait_fd"; f4.type_name = "i64";
+    let f5 = desugar_new_node(AST_FIELD_DECL); f5.str_val = "__wait_kind"; f5.type_name = "i64";
+    f1.next = f2; f2.next = f3; f3.next = f4; f4.next = f5;
+    fh = f1; ft = f5;
+
+    let lf = b.lifted;
+    while lf != nil {
+        let lf_node = desugar_new_node(AST_FIELD_DECL);
+        lf_node.str_val = lf.name;
+        lf_node.type_name = lf.type_name;
+        ft.next = lf_node;
+        ft = lf_node;
+        lf = lf.next;
+    }
+
+    let frame_cls_node = desugar_new_node(AST_CLASS_DECL);
+    frame_cls_node.str_val = frame_class;
+    frame_cls_node.left = fh;
+    frame_cls_node.line = fn_decl.line;
+    frame_cls_node.col = fn_decl.col;
+    desugar_prepend_decl(prog, frame_cls_node);
+
+    // Step 5: Emit fn __async_step_<fn>(__raw_frame: raw i8) -> i64
+    let raw_p = desugar_new_node(AST_PARAM);
+    raw_p.str_val = "__raw_frame";
+    raw_p.type_name = "raw i8";
+
+    let cast_frame = desugar_make_let("__frame", frame_class, desugar_make_ident("__raw_frame"));
+
+    // Build else-if chain over states 0 .. next_state_id - 1
+    let dispatch_chain: ASTNode = nil;
+    let sid = b.next_state_id - 1;
+    while sid >= 0 {
+        let sb = sm_find_state(b, sid);
+        let blk_body: ASTNode = nil;
+        if sb != nil { blk_body = sb.head_stmt; }
+        let if_st = desugar_new_node(AST_IF_STMT);
+        if_st.left = desugar_make_binop(
+            "==",
+            desugar_make_member(desugar_make_ident("__frame"), "__state"),
+            desugar_make_int(sid)
+        );
+        if_st.right = desugar_make_block(blk_body);
+        if_st.child = dispatch_chain;
+        dispatch_chain = if_st;
+        sid = sid - 1;
+    }
+
+    let while_loop = desugar_new_node(AST_WHILE_STMT);
+    while_loop.left = desugar_make_binop(
+        ">=",
+        desugar_make_member(desugar_make_ident("__frame"), "__state"),
+        desugar_make_int(0)
+    );
+    while_loop.right = desugar_make_block(dispatch_chain);
+
+    let step_ret = desugar_new_node(AST_RETURN_STMT);
+    step_ret.left = desugar_make_int(1);
+
+    cast_frame.next = while_loop;
+    while_loop.next = step_ret;
+
+    let step_fn = desugar_new_node(AST_FN_DECL);
+    step_fn.str_val = step_fn_name;
+    step_fn.type_name = "i64";
+    step_fn.left = raw_p;
+    step_fn.right = desugar_make_block(cast_frame);
+    step_fn.line = fn_decl.line;
+    step_fn.col = fn_decl.col;
+    desugar_append_decl(prog, step_fn);
+
+    // Step 6: Rewrite fn_decl into regular constructor returning frame
+    fn_decl.kind = AST_FN_DECL;
+    fn_decl.type_name = frame_class;
+
+    let ih: ASTNode = nil;
+    let it: ASTNode = nil;
+    let i1 = desugar_new_node(AST_FIELD_INIT); i1.str_val = "__step_fn"; i1.left = desugar_make_ident(step_fn_name);
+    let i2 = desugar_new_node(AST_FIELD_INIT); i2.str_val = "__state"; i2.left = desugar_make_int(0);
+    let i3 = desugar_new_node(AST_FIELD_INIT); i3.str_val = "__result"; i3.left = desugar_make_int(0);
+    let i4 = desugar_new_node(AST_FIELD_INIT); i4.str_val = "__wait_fd"; i4.left = desugar_make_int(0 - 1);
+    let i5 = desugar_new_node(AST_FIELD_INIT); i5.str_val = "__wait_kind"; i5.left = desugar_make_int(0);
+    i1.next = i2; i2.next = i3; i3.next = i4; i4.next = i5;
+    ih = i1; it = i5;
+
+    lf = b.lifted;
+    while lf != nil {
+        let fi = desugar_new_node(AST_FIELD_INIT);
+        fi.str_val = lf.name;
+        let is_param = false;
+        p = fn_decl.left;
+        while p != nil {
+            if str_eq(p.str_val, lf.name) { is_param = true; }
+            p = p.next;
+        }
+        if is_param {
+            fi.left = desugar_make_ident(lf.name);
+        } else {
+            fi.left = desugar_make_int(0);
+        }
+        it.next = fi;
+        it = fi;
+        lf = lf.next;
+    }
+
+    let new_frame = desugar_new_node(AST_NEW);
+    new_frame.type_name = frame_class;
+    new_frame.child = ih;
+    let ctor_ret = desugar_new_node(AST_RETURN_STMT);
+    ctor_ret.left = new_frame;
+    fn_decl.right = desugar_make_block(ctor_ret);
+}
+
+// ----------------------------------------------------------------------------
+// Synchronous Function block_on Lowering
+// ----------------------------------------------------------------------------
+
+fn sync_make_block_on_seq(sub_expr: ASTNode, dst_var: string, dst_type: string, seq_id: i64) -> ASTNode {
+    let tag = str_from_int(seq_id);
+    let v_task = str_concat("__blk_task_", tag);
+    let v_pfd = str_concat("__blk_pfd_", tag);
+    let v_done = str_concat("__blk_done_", tag);
+    let v_fds = str_concat("__blk_fds_", tag);
+    let v_evs = str_concat("__blk_evs_", tag);
+    let v_fn = str_concat("__blk_fn_", tag);
+    let v_rc = str_concat("__blk_rc_", tag);
+    let v_wk = str_concat("__blk_wk_", tag);
+    let v_wfd = str_concat("__blk_wfd_", tag);
+
+    let s1 = desugar_make_let(v_task, "__AsyncFrameHeader", sub_expr);
+    let s2 = desugar_make_let(v_pfd, "i64", desugar_make_call1("event_poll_create", nil));
+    let s3 = desugar_make_let(v_done, "i64", desugar_make_int(0));
+    let s4 = desugar_make_let(v_fds, "raw i64", desugar_make_call1("alloc_mem", desugar_make_int(8)));
+    let s5 = desugar_make_let(v_evs, "raw i64", desugar_make_call1("alloc_mem", desugar_make_int(8)));
+
+    // Loop body
+    let l1 = desugar_make_let(v_fn, "fn(raw i8)->i64", desugar_make_member(desugar_make_ident(v_task), "__step_fn"));
+    let l2 = desugar_make_let(v_rc, "i64", desugar_make_call1(v_fn, desugar_make_ident(v_task)));
+
+    // else branch: poll wait
+    let w1 = desugar_make_let(v_wk, "i64", desugar_make_member(desugar_make_ident(v_task), "__wait_kind"));
+    let w2 = desugar_make_let(v_wfd, "i64", desugar_make_member(desugar_make_ident(v_task), "__wait_fd"));
+
+    // if wk == 3 { if wfd > 0 { event_poll_wait(pfd, fds, evs, 0, wfd); } }
+    let t_call = desugar_new_node(AST_CALL);
+    t_call.str_val = "event_poll_wait";
+    let ta1 = desugar_make_ident(v_pfd);
+    let ta2 = desugar_make_ident(v_fds);
+    let ta3 = desugar_make_ident(v_evs);
+    let ta4 = desugar_make_int(0);
+    let ta5 = desugar_make_ident(v_wfd);
+    ta1.next = ta2; ta2.next = ta3; ta3.next = ta4; ta4.next = ta5;
+    t_call.child = ta1;
+    let t_stmt = desugar_new_node(AST_EXPR_STMT); t_stmt.left = t_call;
+
+    let timer_pos_if = desugar_new_node(AST_IF_STMT);
+    timer_pos_if.left = desugar_make_binop(">", desugar_make_ident(v_wfd), desugar_make_int(0));
+    timer_pos_if.right = desugar_make_block(t_stmt);
+
+    // else if wk == 1 || wk == 2 { fds[0] = wfd; evs[0] = wk; event_poll_wait(pfd, fds, evs, 1, -1); }
+    let idx_fds = desugar_new_node(AST_INDEX);
+    idx_fds.left = desugar_make_ident(v_fds);
+    idx_fds.right = desugar_make_int(0);
+    let st_fds = desugar_make_assign(idx_fds, desugar_make_ident(v_wfd));
+
+    let idx_evs = desugar_new_node(AST_INDEX);
+    idx_evs.left = desugar_make_ident(v_evs);
+    idx_evs.right = desugar_make_int(0);
+    let st_evs = desugar_make_assign(idx_evs, desugar_make_ident(v_wk));
+
+    let io_call = desugar_new_node(AST_CALL);
+    io_call.str_val = "event_poll_wait";
+    let ia1 = desugar_make_ident(v_pfd);
+    let ia2 = desugar_make_ident(v_fds);
+    let ia3 = desugar_make_ident(v_evs);
+    let ia4 = desugar_make_int(1);
+    let ia5 = desugar_make_int(0 - 1);
+    ia1.next = ia2; ia2.next = ia3; ia3.next = ia4; ia4.next = ia5;
+    io_call.child = ia1;
+    let io_stmt = desugar_new_node(AST_EXPR_STMT); io_stmt.left = io_call;
+    st_fds.next = st_evs;
+    st_evs.next = io_stmt;
+
+    let io_if = desugar_new_node(AST_IF_STMT);
+    io_if.left = desugar_make_binop(
+        "||",
+        desugar_make_binop("==", desugar_make_ident(v_wk), desugar_make_int(1)),
+        desugar_make_binop("==", desugar_make_ident(v_wk), desugar_make_int(2))
+    );
+    io_if.right = desugar_make_block(st_fds);
+
+    let wk_if = desugar_new_node(AST_IF_STMT);
+    wk_if.left = desugar_make_binop("==", desugar_make_ident(v_wk), desugar_make_int(3));
+    wk_if.right = desugar_make_block(timer_pos_if);
+    wk_if.child = io_if;
+
+    w1.next = w2;
+    w2.next = wk_if;
+
+    let rc_if = desugar_new_node(AST_IF_STMT);
+    rc_if.left = desugar_make_binop("!=", desugar_make_ident(v_rc), desugar_make_int(0));
+    rc_if.right = desugar_make_block(desugar_make_assign(desugar_make_ident(v_done), desugar_make_int(1)));
+    rc_if.child = desugar_make_block(w1);
+
+    l1.next = l2;
+    l2.next = rc_if;
+
+    let while_s = desugar_new_node(AST_WHILE_STMT);
+    while_s.left = desugar_make_binop("==", desugar_make_ident(v_done), desugar_make_int(0));
+    while_s.right = desugar_make_block(l1);
+
+    let free1 = desugar_new_node(AST_EXPR_STMT);
+    free1.left = desugar_make_call1("free_mem", desugar_make_ident(v_fds));
+    let free2 = desugar_new_node(AST_EXPR_STMT);
+    free2.left = desugar_make_call1("free_mem", desugar_make_ident(v_evs));
+    let close_p = desugar_new_node(AST_EXPR_STMT);
+    close_p.left = desugar_make_call1("event_poll_close", desugar_make_ident(v_pfd));
+
+    s1.next = s2; s2.next = s3; s3.next = s4; s4.next = s5;
+    s5.next = while_s; while_s.next = free1; free1.next = free2; free2.next = close_p;
+
+    if str_len(dst_var) > 0 {
+        let dt = dst_type;
+        if str_len(dt) == 0 { dt = "i64"; }
+        let res_let = desugar_make_let(dst_var, dt, desugar_make_member(desugar_make_ident(v_task), "__result"));
+        close_p.next = res_let;
+    }
+
+    return s1;
+}
+
+fn sync_lower_block_awaits(block: ASTNode, seq_box: ASTNode) {
+    if block == nil { return; }
+    let nh: ASTNode = nil;
+    let nt: ASTNode = nil;
+    let s = block.child;
+    while s != nil {
+        let nxt = s.next;
+        s.next = nil;
+
+        let is_let_aw = false;
+        if s.kind == AST_LET_STMT {
+            if s.left != nil { if s.left.kind == AST_AWAIT_EXPR { is_let_aw = true; } }
+        }
+        let is_expr_aw = false;
+        if s.kind == AST_EXPR_STMT {
+            if s.left != nil { if s.left.kind == AST_AWAIT_EXPR { is_expr_aw = true; } }
+        }
+        if is_let_aw {
+            let sid = seq_box.int_val;
+            seq_box.int_val = sid + 1;
+            let seq = sync_make_block_on_seq(s.left.left, s.str_val, s.type_name, sid);
+            while seq != nil {
+                let sn = seq.next;
+                seq.next = nil;
+                if nh == nil { nh = seq; nt = seq; }
+                else { nt.next = seq; nt = seq; }
+                seq = sn;
+            }
+        } else if is_expr_aw {
+            let sid = seq_box.int_val;
+            seq_box.int_val = sid + 1;
+            let seq = sync_make_block_on_seq(s.left.left, "", "", sid);
+            while seq != nil {
+                let sn = seq.next;
+                seq.next = nil;
+                if nh == nil { nh = seq; nt = seq; }
+                else { nt.next = seq; nt = seq; }
+                seq = sn;
+            }
+        } else {
+            if s.kind == AST_IF_STMT {
+                sync_lower_block_awaits(s.right, seq_box);
+                if s.child != nil {
+                    if s.child.kind == AST_BLOCK {
+                        sync_lower_block_awaits(s.child, seq_box);
+                    } else {
+                        let w = desugar_make_block(s.child);
+                        sync_lower_block_awaits(w, seq_box);
+                        s.child = w;
+                    }
+                }
+            } else if s.kind == AST_WHILE_STMT {
+                sync_lower_block_awaits(s.right, seq_box);
+            } else if s.kind == AST_MATCH_STMT {
+                let arm = s.child;
+                while arm != nil {
+                    sync_lower_block_awaits(arm.right, seq_box);
+                    arm = arm.next;
+                }
+            } else if s.kind == AST_BLOCK {
+                sync_lower_block_awaits(s, seq_box);
+            }
+            if nh == nil { nh = s; nt = s; }
+            else { nt.next = s; nt = s; }
+        }
+
+        s = nxt;
+    }
+    block.child = nh;
 }
 
 fn desugar_coroutines(prog: ASTNode) {
     if prog == nil { return; }
 
+    let async_rets: DesugarSym = nil;
+    let has_any_async = false;
+
     let cur = prog.child;
     while cur != nil {
         if cur.kind == AST_ASYNC_FN_DECL {
-            // Transform async fn into regular fn driven by coroutine state machine
-            cur.kind = AST_FN_DECL;
-
-            // Desugar any internal await expressions in the body
-            desugar_stmt_await(cur.right);
+            has_any_async = true;
+            async_rets = desugar_sym_push(async_rets, cur.str_val, cur.type_name);
         } else if cur.kind == AST_FN_DECL {
-            // Desugar any await calls inside normal functions
-            desugar_stmt_await(cur.right);
+            if desugar_has_await(cur.right) {
+                has_any_async = true;
+            }
+        }
+        cur = cur.next;
+    }
+
+    if !has_any_async {
+        return;
+    }
+
+    desugar_ensure_frame_header(prog);
+
+    // Collect list of async fn decls first so appending step fns doesn't re-visit
+    let async_list: ASTNode = prog.child;
+    cur = async_list;
+    while cur != nil {
+        if cur.kind == AST_ASYNC_FN_DECL {
+            desugar_lower_async_fn(prog, async_rets, cur);
+        }
+        cur = cur.next;
+    }
+
+    // Lower await expressions in synchronous functions via block_on
+    let seq_box = desugar_make_int(0);
+    cur = prog.child;
+    while cur != nil {
+        if cur.kind == AST_FN_DECL {
+            if desugar_has_await(cur.right) {
+                let init_locals: DesugarSym = nil;
+                let p = cur.left;
+                while p != nil {
+                    init_locals = desugar_sym_push(init_locals, p.str_val, p.type_name);
+                    p = p.next;
+                }
+                let h = new HoistCtx {
+                    prog: prog,
+                    async_rets: async_rets,
+                    locals: init_locals,
+                    tmp_seq: 0,
+                    pre_head: nil,
+                    pre_tail: nil
+                };
+                hoist_block_awaits(h, cur.right);
+                sync_lower_block_awaits(cur.right, seq_box);
+            }
         }
         cur = cur.next;
     }

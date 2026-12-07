@@ -1,0 +1,272 @@
+// Black-box acceptance test: Real TLS 1.3 loopback handshake, X.509 Ed25519 verification,
+// wrong-CA / wrong-host rejection, binary NUL-byte AEAD encrypted exchange, tls_close.
+
+import "std/crypto.gat";
+import "std/net.gat";
+import "std/tls.gat";
+import "std/thread.gat";
+
+struct TlsSrvArgs {
+    listener_fd: i64;
+    cert_ptr: raw i8;
+    cert_len: i64;
+    sk_ptr: raw i8;
+    accept_count: i64;
+    server_ok: raw i64;
+}
+
+fn tls_srv_worker(arg: raw TlsSrvArgs) {
+    let i: i64 = 0;
+    while i < arg.accept_count {
+        let cfd = net_accept(arg.listener_fd);
+        if cfd >= 0 {
+            let tcp = new TcpStream { fd: cfd };
+            let ts = tls_server_handshake(tcp, arg.cert_ptr, arg.cert_len, arg.sk_ptr);
+            if ts != nil {
+                // Read 12 bytes (including NUL bytes) and echo back inverted/tagged
+                let rx: raw i8 = alloc_mem(64);
+                let got: i64 = 0;
+                while got < 12 {
+                    let n = tls_recv_bytes(ts, rx + got, 64 - got);
+                    if n <= 0 {
+                        got = 999; // break
+                    } else {
+                        got = got + n;
+                    }
+                }
+                if got == 12 {
+                    let tx: raw i8 = alloc_mem(12);
+                    let k: i64 = 0;
+                    while k < 12 {
+                        tx[k] = crypto_xor8(crypto_get_u8(rx, k), 0x5A);
+                        k = k + 1;
+                    }
+                    let sent = tls_send_bytes(ts, tx, 12);
+                    if sent == 12 {
+                        arg.server_ok[0] = arg.server_ok[0] + 1;
+                    }
+                    free_mem(tx);
+                }
+                free_mem(rx);
+                tls_close(ts);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn build_expired_ed25519_cert(cn_host: string, subject_pk32: raw i8, issuer_sk32: raw i8, out_der: TlsBuffer) {
+    let tbs_body = tls_buf_new(512);
+    tls_buf_write_u8(tbs_body, 0xA0); tls_buf_write_u8(tbs_body, 0x03);
+    tls_buf_write_u8(tbs_body, 0x02); tls_buf_write_u8(tbs_body, 0x01); tls_buf_write_u8(tbs_body, 0x02);
+    tls_buf_write_u8(tbs_body, 0x02); tls_buf_write_u8(tbs_body, 0x01); tls_buf_write_u8(tbs_body, 0x02);
+    der_write_ed25519_alg_id(tbs_body);
+    der_write_name_cn(cn_host, tbs_body);
+
+    // validity SEQUENCE with notAfter in the past (2021-01-01)
+    let val_body = tls_buf_new(32);
+    tls_buf_write_u8(val_body, 0x17); tls_buf_write_u8(val_body, 13);
+    tls_buf_write_bytes(val_body, "200101000000Z", 13);
+    tls_buf_write_u8(val_body, 0x17); tls_buf_write_u8(val_body, 13);
+    tls_buf_write_bytes(val_body, "210101000000Z", 13);
+    der_wrap_tag(0x30, val_body, tbs_body);
+    tls_buf_free(val_body);
+
+    der_write_name_cn(cn_host, tbs_body);
+
+    let spki_body = tls_buf_new(48);
+    der_write_ed25519_alg_id(spki_body);
+    tls_buf_write_u8(spki_body, 0x03);
+    tls_buf_write_u8(spki_body, 33);
+    tls_buf_write_u8(spki_body, 0x00);
+    tls_buf_write_raw(spki_body, subject_pk32, 32);
+    der_wrap_tag(0x30, spki_body, tbs_body);
+    tls_buf_free(spki_body);
+
+    let tbs_der = tls_buf_new(tbs_body.len + 8);
+    der_wrap_tag(0x30, tbs_body, tbs_der);
+    tls_buf_free(tbs_body);
+
+    let sig64: raw i8 = alloc_mem(64);
+    ed25519_sign(issuer_sk32, tbs_der.buf, tbs_der.len, sig64);
+
+    let cert_body = tls_buf_new(tbs_der.len + 80);
+    tls_buf_write_buf(cert_body, tbs_der);
+    der_write_ed25519_alg_id(cert_body);
+    tls_buf_write_u8(cert_body, 0x03);
+    tls_buf_write_u8(cert_body, 65);
+    tls_buf_write_u8(cert_body, 0x00);
+    tls_buf_write_raw(cert_body, sig64, 64);
+
+    der_wrap_tag(0x30, cert_body, out_der);
+    tls_buf_free(tbs_der);
+    tls_buf_free(cert_body);
+    free_mem(sig64);
+}
+
+fn main() -> i64 {
+    // Generate Ed25519 keypair + valid X.509 cert for 127.0.0.1
+    let sk: raw i8 = alloc_mem(32);
+    let pk: raw i8 = alloc_mem(32);
+    if crypto_random_bytes(sk, 32) != 0 {
+        print("FAIL crypto_random_bytes\n");
+        return 1;
+    }
+    ed25519_pubkey(sk, pk);
+
+    let cert_buf = tls_buf_new(512);
+    x509_create_ed25519_cert("127.0.0.1", pk, sk, cert_buf);
+
+    let listener = tcp_listen("127.0.0.1", 19443);
+    if listener == nil {
+        print("FAIL tcp_listen 19443\n");
+        return 1;
+    }
+
+    let ok_flag_mem: raw i8 = alloc_mem(8);
+    let ok_flag: raw i64 = ok_flag_mem;
+    ok_flag[0] = 0;
+
+    let srv_args_mem: raw i8 = alloc_mem(64);
+    let srv_args: raw TlsSrvArgs = srv_args_mem;
+    srv_args.listener_fd = listener.fd;
+    srv_args.cert_ptr = cert_buf.buf;
+    srv_args.cert_len = cert_buf.len;
+    srv_args.sk_ptr = sk;
+    srv_args.accept_count = 2; // 1 rejected wrong-CA attempt + 1 valid handshake
+    srv_args.server_ok = ok_flag;
+
+    let th = thread_spawn(tls_srv_worker, srv_args);
+
+    // 1. Wrong CA pubkey MUST be rejected
+    let wrong_pk: raw i8 = alloc_mem(32);
+    crypto_copy(wrong_pk, pk, 32);
+    wrong_pk[0] = crypto_xor8(crypto_get_u8(wrong_pk, 0), 0xFF);
+    let bad_ca_stream = tls_connect_with_ca("127.0.0.1", 19443, wrong_pk);
+    free_mem(wrong_pk);
+    if bad_ca_stream != nil {
+        print("FAIL wrong CA was accepted!\n");
+        tls_close(bad_ca_stream);
+        return 1;
+    }
+
+    // 2. Valid CA + valid SAN/CN ("127.0.0.1") MUST succeed and exchange binary NUL bytes
+    let stream = tls_connect_with_ca("127.0.0.1", 19443, pk);
+    if stream == nil || !stream.is_handshake_done || stream.negotiated_ver != tls_ver_1_3() {
+        print("FAIL valid tls_connect_with_ca\n");
+        return 1;
+    }
+
+    let payload: raw i8 = alloc_mem(12);
+    payload[0] = 0x41;
+    payload[1] = 0x00; // NUL byte
+    payload[2] = 0x42;
+    payload[3] = 0x00; // NUL byte
+    payload[4] = 0x7F;
+    payload[5] = 0x80;
+    payload[6] = 0x00;
+    payload[7] = 0xFF;
+    payload[8] = 0x10;
+    payload[9] = 0x20;
+    payload[10] = 0x00;
+    payload[11] = 0x55;
+
+    let nsent = tls_send_bytes(stream, payload, 12);
+    if nsent != 12 {
+        print("FAIL tls_send_bytes: ", nsent, "\n");
+        return 1;
+    }
+
+    let resp: raw i8 = alloc_mem(64);
+    let got: i64 = 0;
+    while got < 12 {
+        let nr = tls_recv_bytes(stream, resp + got, 64 - got);
+        if nr <= 0 {
+            print("FAIL tls_recv_bytes EOF early: got=", got, "\n");
+            return 1;
+        }
+        got = got + nr;
+    }
+
+    let k: i64 = 0;
+    while k < 12 {
+        let exp_b = crypto_xor8(crypto_get_u8(payload, k), 0x5A);
+        let got_b = crypto_get_u8(resp, k);
+        if got_b != exp_b {
+            print("FAIL AEAD binary payload mismatch at idx ", k, "\n");
+            return 1;
+        }
+        k = k + 1;
+    }
+
+    tls_close(stream);
+    thread_join(th);
+    tcp_listener_close(listener);
+
+    if ok_flag[0] != 1 {
+        print("FAIL server_ok=", ok_flag[0], "\n");
+        return 1;
+    }
+
+    // 3. Wrong-host certificate MUST be rejected
+    let bad_cert_buf = tls_buf_new(512);
+    x509_create_ed25519_cert("wrong.host.invalid", pk, sk, bad_cert_buf);
+    let listener2 = tcp_listen("127.0.0.1", 19444);
+    if listener2 == nil {
+        print("FAIL tcp_listen 19444\n");
+        return 1;
+    }
+    ok_flag[0] = 0;
+    srv_args.listener_fd = listener2.fd;
+    srv_args.cert_ptr = bad_cert_buf.buf;
+    srv_args.cert_len = bad_cert_buf.len;
+    srv_args.accept_count = 1;
+    let th2 = thread_spawn(tls_srv_worker, srv_args);
+
+    let bad_host_stream = tls_connect_with_ca("127.0.0.1", 19444, pk);
+    if bad_host_stream != nil {
+        print("FAIL wrong hostname cert was accepted!\n");
+        tls_close(bad_host_stream);
+        return 1;
+    }
+    thread_join(th2);
+    tcp_listener_close(listener2);
+
+    // 4. Expired certificate (notAfter in the past) MUST be rejected
+    let exp_cert_buf = tls_buf_new(512);
+    build_expired_ed25519_cert("127.0.0.1", pk, sk, exp_cert_buf);
+    let listener3 = tcp_listen("127.0.0.1", 19445);
+    if listener3 == nil {
+        print("FAIL tcp_listen 19445\n");
+        return 1;
+    }
+    ok_flag[0] = 0;
+    srv_args.listener_fd = listener3.fd;
+    srv_args.cert_ptr = exp_cert_buf.buf;
+    srv_args.cert_len = exp_cert_buf.len;
+    srv_args.accept_count = 1;
+    let th3 = thread_spawn(tls_srv_worker, srv_args);
+
+    let exp_stream = tls_connect_with_ca("127.0.0.1", 19445, pk);
+    if exp_stream != nil {
+        print("FAIL expired cert was accepted!\n");
+        tls_close(exp_stream);
+        return 1;
+    }
+    thread_join(th3);
+    tcp_listener_close(listener3);
+
+    free_mem(payload);
+    free_mem(resp);
+    free_mem(ok_flag_mem);
+    free_mem(srv_args_mem);
+    tls_buf_free(cert_buf);
+    tls_buf_free(bad_cert_buf);
+    tls_buf_free(exp_cert_buf);
+    crypto_zero(sk, 32);
+    free_mem(sk);
+    free_mem(pk);
+
+    print("[PASS] test_tls_loopback\n");
+    return 0;
+}

@@ -40,6 +40,10 @@ let A64_COND_EQ: i64 = 0;
 let A64_COND_NE: i64 = 1;
 let A64_COND_CS: i64 = 2;
 let A64_COND_CC: i64 = 3;
+let A64_COND_MI: i64 = 4;
+let A64_COND_PL: i64 = 5;
+let A64_COND_HI: i64 = 8;
+let A64_COND_LS: i64 = 9;
 let A64_COND_GE: i64 = 10;
 let A64_COND_LT: i64 = 11;
 let A64_COND_GT: i64 = 12;
@@ -297,8 +301,12 @@ fn a64_cset(code: ByteBuffer, rd: i64, cond: i64) {
     else if cond == A64_COND_LT { inv_cond = A64_COND_GE; }
     else if cond == A64_COND_GT { inv_cond = A64_COND_LE; }
     else if cond == A64_COND_LE { inv_cond = A64_COND_GT; }
-    else if cond == A64_COND_CS { inv_cond = A64_COND_CC; }
-    else if cond == A64_COND_CC { inv_cond = A64_COND_CS; }
+    else if cond == 2 { inv_cond = 3; } // CS <-> CC
+    else if cond == 3 { inv_cond = 2; }
+    else if cond == 4 { inv_cond = 5; } // MI <-> PL
+    else if cond == 5 { inv_cond = 4; }
+    else if cond == 8 { inv_cond = 9; } // HI <-> LS
+    else if cond == 9 { inv_cond = 8; }
 
     let inst: i64 = 2594113504 + (inv_cond * 4096) + rd;
     a64_emit(code, inst);
@@ -369,6 +377,315 @@ fn a64_adr(code: ByteBuffer, rd: i64, offset_bytes: i64) {
     let immlo = off % 4;
     let immhi = (off / 4) % 524288;
     let inst: i64 = 268435456 + (immlo * 536870912) + (immhi * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// ----------------------------------------------------------------------------
+// 32-bit GP, Control Flow & Atomic Encoders
+// ----------------------------------------------------------------------------
+
+// MOVZ Wd, #imm16 (0x52800000)
+fn a64_movz_w(code: ByteBuffer, rd: i64, imm16: i64) {
+    let imm = imm16;
+    if imm < 0 { imm = imm + 65536; }
+    imm = imm % 65536;
+    let inst: i64 = 1384120320 + (imm * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// CMP Wn, #imm12 (0x7100001F)
+fn a64_cmp_w_imm(code: ByteBuffer, rn: i64, imm12: i64) {
+    let imm = imm12 % 4096;
+    let inst: i64 = 1895825439 + (imm * 1024) + (rn * 32);
+    a64_emit(code, inst);
+}
+
+// LDRSW Xt, [Xn, #pimm] (0xB9800000, scaled by 4)
+fn a64_ldrsw_imm(code: ByteBuffer, rt: i64, rn: i64, offset: i64) {
+    let scale = (offset / 4) % 4096;
+    let inst: i64 = 3112173568 + (scale * 1024) + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// UDIV Xd, Xn, Xm (0x9AC00800)
+fn a64_udiv_reg(code: ByteBuffer, rd: i64, rn: i64, rm: i64) {
+    let inst: i64 = 2596276224 + (rm * 65536) + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// CBZ Xt, offset_words (0xB4000000)
+fn a64_cbz(code: ByteBuffer, rt: i64, offset_words: i64) {
+    let off = offset_words;
+    if off < 0 { off = off + 524288; }
+    off = off % 524288;
+    let inst: i64 = 3019898880 + (off * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// CBNZ Xt, offset_words (0xB5000000)
+fn a64_cbnz(code: ByteBuffer, rt: i64, offset_words: i64) {
+    let off = offset_words;
+    if off < 0 { off = off + 524288; }
+    off = off % 524288;
+    let inst: i64 = 3036676096 + (off * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// CBNZ Wt, offset_words (0x35000000)
+fn a64_cbnz_w(code: ByteBuffer, rt: i64, offset_words: i64) {
+    let off = offset_words;
+    if off < 0 { off = off + 524288; }
+    off = off % 524288;
+    let inst: i64 = 889192448 + (off * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// LDAXR Xt, [Xn] (0xC85FFC00)
+fn a64_ldaxr(code: ByteBuffer, rt: i64, rn: i64) {
+    let inst: i64 = 3361733632 + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// STLXR Ws, Xt, [Xn] (0xC800FC00)
+fn a64_stlxr(code: ByteBuffer, rs: i64, rt: i64, rn: i64) {
+    let inst: i64 = 3355507712 + (rs * 65536) + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// LDAXP Xt1, Xt2, [Xn] (0xC87F8000)
+fn a64_ldaxp(code: ByteBuffer, rt1: i64, rt2: i64, rn: i64) {
+    let inst: i64 = 3363799040 + (rt2 * 1024) + (rn * 32) + rt1;
+    a64_emit(code, inst);
+}
+
+// STLXP Ws, Xt1, Xt2, [Xn] (0xC8208000)
+fn a64_stlxp(code: ByteBuffer, rs: i64, rt1: i64, rt2: i64, rn: i64) {
+    let inst: i64 = 3357573120 + (rs * 65536) + (rt2 * 1024) + (rn * 32) + rt1;
+    a64_emit(code, inst);
+}
+
+// LDAR Xt, [Xn] (0xC8DFFC00)
+fn a64_ldar(code: ByteBuffer, rt: i64, rn: i64) {
+    let inst: i64 = 3370122240 + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// STLR Xt, [Xn] (0xC89FFC00)
+fn a64_stlr(code: ByteBuffer, rt: i64, rn: i64) {
+    let inst: i64 = 3365927936 + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// LDAXR Wt, [Xn] (0x885FFC00)
+fn a64_ldaxr_w(code: ByteBuffer, rt: i64, rn: i64) {
+    let inst: i64 = 2287991808 + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// STLXR Ws, Wt, [Xn] (0x8800FC00)
+fn a64_stlxr_w(code: ByteBuffer, rs: i64, rt: i64, rn: i64) {
+    let inst: i64 = 2281765888 + (rs * 65536) + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// STLR Wt, [Xn] (0x889FFC00)
+fn a64_stlr_w(code: ByteBuffer, rt: i64, rn: i64) {
+    let inst: i64 = 2292186112 + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// CLREX (0xD5033F5F)
+fn a64_clrex(code: ByteBuffer) {
+    a64_emit(code, 3573759839);
+}
+
+// ----------------------------------------------------------------------------
+// Scalar Floating-Point Encoders (f64 / D and f32 / S)
+// ----------------------------------------------------------------------------
+
+// FMOV Dd, Xn (0x9E670000)
+fn a64_fmov_d_x(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 2657550336 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FMOV Xd, Dn (0x9E660000)
+fn a64_fmov_x_d(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 2657484800 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FMOV Sd, Wn (0x1E270000)
+fn a64_fmov_s_w(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 505872384 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FMOV Wd, Sn (0x1E260000)
+fn a64_fmov_w_s(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 505806848 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FMOV Dd, Dn (0x1E604000)
+fn a64_fmov_d_d(code: ByteBuffer, rd: i64, rn: i64) {
+    if rd == rn { return; }
+    let inst: i64 = 509624320 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FMOV Sd, Sn (0x1E204000)
+fn a64_fmov_s_s(code: ByteBuffer, rd: i64, rn: i64) {
+    if rd == rn { return; }
+    let inst: i64 = 505430016 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// LDR Dt, [Xn, #pimm] (0xFD400000, scaled by 8)
+fn a64_ldr_d_imm(code: ByteBuffer, rt: i64, rn: i64, offset: i64) {
+    let scale = (offset / 8) % 4096;
+    let inst: i64 = 4248829952 + (scale * 1024) + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// STR Dt, [Xn, #pimm] (0xFD000000, scaled by 8)
+fn a64_str_d_imm(code: ByteBuffer, rt: i64, rn: i64, offset: i64) {
+    let scale = (offset / 8) % 4096;
+    let inst: i64 = 4244635648 + (scale * 1024) + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// LDR St, [Xn, #pimm] (0xBD400000, scaled by 4)
+fn a64_ldr_s_imm(code: ByteBuffer, rt: i64, rn: i64, offset: i64) {
+    let scale = (offset / 4) % 4096;
+    let inst: i64 = 3175088128 + (scale * 1024) + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// STR St, [Xn, #pimm] (0xBD000000, scaled by 4)
+fn a64_str_s_imm(code: ByteBuffer, rt: i64, rn: i64, offset: i64) {
+    let scale = (offset / 4) % 4096;
+    let inst: i64 = 3170893824 + (scale * 1024) + (rn * 32) + rt;
+    a64_emit(code, inst);
+}
+
+// FADD Dd, Dn, Dm (0x1E602800)
+fn a64_fadd_d(code: ByteBuffer, rd: i64, rn: i64, rm: i64) {
+    let inst: i64 = 509618176 + (rm * 65536) + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FSUB Dd, Dn, Dm (0x1E603800)
+fn a64_fsub_d(code: ByteBuffer, rd: i64, rn: i64, rm: i64) {
+    let inst: i64 = 509622272 + (rm * 65536) + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FMUL Dd, Dn, Dm (0x1E600800)
+fn a64_fmul_d(code: ByteBuffer, rd: i64, rn: i64, rm: i64) {
+    let inst: i64 = 509609984 + (rm * 65536) + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FDIV Dd, Dn, Dm (0x1E601800)
+fn a64_fdiv_d(code: ByteBuffer, rd: i64, rn: i64, rm: i64) {
+    let inst: i64 = 509614080 + (rm * 65536) + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FNEG Dd, Dn (0x1E614000)
+fn a64_fneg_d(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 509689856 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FCMP Dn, Dm (0x1E602000)
+fn a64_fcmp_d(code: ByteBuffer, rn: i64, rm: i64) {
+    let inst: i64 = 509616128 + (rm * 65536) + (rn * 32);
+    a64_emit(code, inst);
+}
+
+// FCMP Dn, #0.0 (0x1E602008)
+fn a64_fcmp_d_zero(code: ByteBuffer, rn: i64) {
+    let inst: i64 = 509616136 + (rn * 32);
+    a64_emit(code, inst);
+}
+
+// FADD Sd, Sn, Sm (0x1E202800)
+fn a64_fadd_s(code: ByteBuffer, rd: i64, rn: i64, rm: i64) {
+    let inst: i64 = 505423872 + (rm * 65536) + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FSUB Sd, Sn, Sm (0x1E203800)
+fn a64_fsub_s(code: ByteBuffer, rd: i64, rn: i64, rm: i64) {
+    let inst: i64 = 505427968 + (rm * 65536) + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FMUL Sd, Sn, Sm (0x1E200800)
+fn a64_fmul_s(code: ByteBuffer, rd: i64, rn: i64, rm: i64) {
+    let inst: i64 = 505415680 + (rm * 65536) + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FDIV Sd, Sn, Sm (0x1E201800)
+fn a64_fdiv_s(code: ByteBuffer, rd: i64, rn: i64, rm: i64) {
+    let inst: i64 = 505419776 + (rm * 65536) + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FNEG Sd, Sn (0x1E214000)
+fn a64_fneg_s(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 505495552 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FCMP Sn, Sm (0x1E202000)
+fn a64_fcmp_s(code: ByteBuffer, rn: i64, rm: i64) {
+    let inst: i64 = 505421824 + (rm * 65536) + (rn * 32);
+    a64_emit(code, inst);
+}
+
+// FCMP Sn, #0.0 (0x1E202008)
+fn a64_fcmp_s_zero(code: ByteBuffer, rn: i64) {
+    let inst: i64 = 505421832 + (rn * 32);
+    a64_emit(code, inst);
+}
+
+// FCVT Dd, Sn (0x1E22C000)
+fn a64_fcvt_d_s(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 505593856 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FCVT Sd, Dn (0x1E624000)
+fn a64_fcvt_s_d(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 509755392 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// SCVTF Dd, Xn (0x9E620000)
+fn a64_scvtf_d_x(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 2657222656 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// SCVTF Sd, Xn (0x9E220000)
+fn a64_scvtf_s_x(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 2653028352 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FCVTZS Xd, Dn (0x9E780000)
+fn a64_fcvtzs_x_d(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 2658664448 + (rn * 32) + rd;
+    a64_emit(code, inst);
+}
+
+// FCVTZS Xd, Sn (0x9E380000)
+fn a64_fcvtzs_x_s(code: ByteBuffer, rd: i64, rn: i64) {
+    let inst: i64 = 2654470144 + (rn * 32) + rd;
     a64_emit(code, inst);
 }
 

@@ -1,9 +1,45 @@
 // ============================================================================
-// src/wasm.gat - WebAssembly (WASM 1.0) Binary Emitter
+// src/wasm.gat - WebAssembly (WASM 1.0 / WASI) Binary Emitter
 // ============================================================================
+
+class WasmInstSlot {
+    inst: IRInst;
+    idx: i64;
+    prev: WasmInstSlot;
+    next: WasmInstSlot;
+}
+
+class WasmLabelMap {
+    name: string;
+    block_id: i64;
+    inst_idx: i64;
+    slot: WasmInstSlot;
+    caller_count: i64;
+    min_caller_idx: i64;
+    max_caller_idx: i64;
+    next: WasmLabelMap;
+}
+
+class WasmBlock {
+    id: i64;
+    first_slot: WasmInstSlot;
+    last_slot: WasmInstSlot;
+    next: WasmBlock;
+}
+
+class WasmCtx {
+    ir_ctx: IRContext;
+    num_imports: i64;
+    alloc_fn_idx: i64;
+    print_str_idx: i64;
+    print_i64_idx: i64;
+    print_bool_idx: i64;
+    label_map: WasmLabelMap;
+}
 
 fn wasm_write_u32_leb(bb: ByteBuffer, val: i64) {
     let v = val;
+    if v < 0 { v = 0; }
     let more = true;
     while more {
         let b = v % 128;
@@ -21,14 +57,18 @@ fn wasm_write_i64_leb(bb: ByteBuffer, val: i64) {
     let v = val;
     let more = true;
     while more {
-        let byte = v % 128;
-        v = v / 128;
-        if byte < 0 { byte = byte + 128; }
-        if (v == 0 && (byte % 128) < 64) || (v == (0 - 1) && (byte % 128) >= 64) {
-            bb_write_u8(bb, byte);
+        let q = v / 128;
+        let rem = v % 128;
+        if rem < 0 {
+            rem = rem + 128;
+            q = q - 1;
+        }
+        v = q;
+        if (v == 0 && rem < 64) || (v == (0 - 1) && rem >= 64) {
+            bb_write_u8(bb, rem);
             more = false;
         } else {
-            bb_write_u8(bb, byte + 128);
+            bb_write_u8(bb, rem + 128);
         }
     }
 }
@@ -57,54 +97,1388 @@ fn wasm_find_func_index(ir_ctx: IRContext, name: string) -> i64 {
     return 0 - 1;
 }
 
+fn wasm_find_func_obj(ir_ctx: IRContext, name: string) -> IRFunc {
+    let fn_cur = ir_ctx.funcs_head;
+    while fn_cur != nil {
+        if str_eq(fn_cur.name, name) {
+            return fn_cur;
+        }
+        if str_starts_with_prefix(fn_cur.name, "__gat_user_") {
+            let stripped = str_sub(fn_cur.name, 11, str_len(fn_cur.name) - 11);
+            if str_eq(stripped, name) {
+                return fn_cur;
+            }
+        }
+        fn_cur = fn_cur.next;
+    }
+    return nil;
+}
+
+fn wasm_find_string_addr(ir_ctx: IRContext, label: string) -> i64 {
+    let sc = ir_ctx.strings_head;
+    while sc != nil {
+        if str_eq(sc.label, label) {
+            return 1024 + sc.rdata_offset;
+        }
+        sc = sc.next;
+    }
+    return 0;
+}
+
 fn wasm_write_section(out: ByteBuffer, sec_id: i64, content: ByteBuffer) {
     bb_write_u8(out, sec_id);
     wasm_write_u32_leb(out, content.size);
     bb_write_bytes(out, content.data, content.size);
 }
 
+fn wasm_write_memarg(bb: ByteBuffer, align_pow: i64, offset: i64) {
+    wasm_write_u32_leb(bb, align_pow);
+    wasm_write_u32_leb(bb, offset);
+}
+
+// ----------------------------------------------------------------------------
+// Internal WASM Helpers (Bump Allocator, WASI Print, _start)
+// ----------------------------------------------------------------------------
+
+fn wasm_emit_alloc_helper(sec_code: ByteBuffer) {
+    // Type: (i64 size) -> (i64 ptr)
+    // local 0 = size (i64), local 1 = ptr (i32), local 2 = end_ptr (i32)
+    let body = bb_new(128);
+    wasm_write_u32_leb(body, 1);   // 1 local entry
+    wasm_write_u32_leb(body, 2);   // 2 locals
+    bb_write_u8(body, 0x7F);       // i32
+
+    // ptr = global.get 0
+    bb_write_u8(body, 0x23); wasm_write_u32_leb(body, 0);
+    bb_write_u8(body, 0x22); wasm_write_u32_leb(body, 1); // local.tee 1
+
+    // aligned_size = ((i32.wrap_i64(size) + 15) >> 4) << 4
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 0); // local.get 0
+    bb_write_u8(body, 0xA7);                            // i32.wrap_i64
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 15);
+    bb_write_u8(body, 0x6A);                            // i32.add
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 4);
+    bb_write_u8(body, 0x76);                            // i32.shr_u
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 4);
+    bb_write_u8(body, 0x74);                            // i32.shl
+
+    // Ensure minimum 16-byte bump
+    bb_write_u8(body, 0x22); wasm_write_u32_leb(body, 2); // local.tee 2
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 16);
+    bb_write_u8(body, 0x49);                            // i32.lt_u
+    bb_write_u8(body, 0x04); bb_write_u8(body, 0x40);   // if
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 16);
+    bb_write_u8(body, 0x21); wasm_write_u32_leb(body, 2);
+    bb_write_u8(body, 0x0B);                            // end
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 2);
+
+    // end_ptr = ptr + aligned_size; global.set 0
+    bb_write_u8(body, 0x6A);                            // i32.add
+    bb_write_u8(body, 0x22); wasm_write_u32_leb(body, 2); // local.tee 2
+    bb_write_u8(body, 0x24); wasm_write_u32_leb(body, 0); // global.set 0
+
+    // Grow memory if end_ptr > (memory.size << 16)
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 2);
+    bb_write_u8(body, 0x3F); bb_write_u8(body, 0x00);   // memory.size 0
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 16);
+    bb_write_u8(body, 0x74);                            // i32.shl
+    bb_write_u8(body, 0x4B);                            // i32.gt_u
+    bb_write_u8(body, 0x04); bb_write_u8(body, 0x40);   // if
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 2);
+    bb_write_u8(body, 0x3F); bb_write_u8(body, 0x00);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 16);
+    bb_write_u8(body, 0x74);
+    bb_write_u8(body, 0x6B);                            // i32.sub
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 65535);
+    bb_write_u8(body, 0x6A);                            // i32.add
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 16);
+    bb_write_u8(body, 0x76);                            // i32.shr_u
+    bb_write_u8(body, 0x40); bb_write_u8(body, 0x00);   // memory.grow 0
+    bb_write_u8(body, 0x1A);                            // drop
+    bb_write_u8(body, 0x0B);                            // end
+
+    // Return (i64)ptr
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 1);
+    bb_write_u8(body, 0xAD);                            // i64.extend_i32_u
+    bb_write_u8(body, 0x0B);                            // end
+
+    wasm_write_u32_leb(sec_code, body.size);
+    bb_write_bytes(sec_code, body.data, body.size);
+    free_mem(body.data);
+}
+
+fn wasm_emit_wasi_print_str(sec_code: ByteBuffer) {
+    // Type: (i64 s) -> ()
+    // local 0 = s (i64), local 1 = ptr (i32), local 2 = len (i32)
+    let body = bb_new(128);
+    wasm_write_u32_leb(body, 1);
+    wasm_write_u32_leb(body, 2);
+    bb_write_u8(body, 0x7F); // i32
+
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 0);
+    bb_write_u8(body, 0x50);                            // i64.eqz
+    bb_write_u8(body, 0x04); bb_write_u8(body, 0x40);   // if
+    bb_write_u8(body, 0x0F);                            // return
+    bb_write_u8(body, 0x0B);                            // end
+
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 0);
+    bb_write_u8(body, 0xA7);                            // i32.wrap_i64
+    bb_write_u8(body, 0x21); wasm_write_u32_leb(body, 1); // ptr
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x21); wasm_write_u32_leb(body, 2); // len = 0
+
+    bb_write_u8(body, 0x02); bb_write_u8(body, 0x40);   // block
+    bb_write_u8(body, 0x03); bb_write_u8(body, 0x40);   // loop
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 1);
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 2);
+    bb_write_u8(body, 0x6A);                            // i32.add
+    bb_write_u8(body, 0x2D); wasm_write_memarg(body, 0, 0); // i32.load8_u
+    bb_write_u8(body, 0x45);                            // i32.eqz
+    bb_write_u8(body, 0x0D); wasm_write_u32_leb(body, 1); // br_if 1
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 2);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 1);
+    bb_write_u8(body, 0x6A);                            // i32.add
+    bb_write_u8(body, 0x21); wasm_write_u32_leb(body, 2);
+    bb_write_u8(body, 0x0C); wasm_write_u32_leb(body, 0); // br 0
+    bb_write_u8(body, 0x0B);                            // end loop
+    bb_write_u8(body, 0x0B);                            // end block
+
+    // [0] = ptr, [4] = len
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 1);
+    bb_write_u8(body, 0x36); wasm_write_memarg(body, 2, 0); // i32.store offset=0
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 2);
+    bb_write_u8(body, 0x36); wasm_write_memarg(body, 2, 4); // i32.store offset=4
+
+    // fd_write(1, 0, 1, 8)
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 1);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 1);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 8);
+    bb_write_u8(body, 0x10); wasm_write_u32_leb(body, 0); // call fd_write (idx 0)
+    bb_write_u8(body, 0x1A);                            // drop
+    bb_write_u8(body, 0x0B);                            // end
+
+    wasm_write_u32_leb(sec_code, body.size);
+    bb_write_bytes(sec_code, body.data, body.size);
+    free_mem(body.data);
+}
+
+fn wasm_emit_wasi_print_i64(sec_code: ByteBuffer) {
+    // Type: (i64 v) -> ()
+    // local 0 = v (i64), local 1 = pos (i32), local 2 = is_neg (i32), local 3 = uv (i64)
+    let body = bb_new(192);
+    wasm_write_u32_leb(body, 2);
+    wasm_write_u32_leb(body, 2); bb_write_u8(body, 0x7F); // i32 x 2
+    wasm_write_u32_leb(body, 1); bb_write_u8(body, 0x7E); // i64 x 1
+
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 128);
+    bb_write_u8(body, 0x21); wasm_write_u32_leb(body, 1); // pos = 128
+
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 0);
+    bb_write_u8(body, 0x42); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x53);                            // i64.lt_s
+    bb_write_u8(body, 0x04); bb_write_u8(body, 0x40);   // if
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 1);
+    bb_write_u8(body, 0x21); wasm_write_u32_leb(body, 2); // is_neg = 1
+    bb_write_u8(body, 0x42); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 0);
+    bb_write_u8(body, 0x7D);                            // i64.sub
+    bb_write_u8(body, 0x21); wasm_write_u32_leb(body, 3); // uv = -v
+    bb_write_u8(body, 0x05);                            // else
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x21); wasm_write_u32_leb(body, 2); // is_neg = 0
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 0);
+    bb_write_u8(body, 0x21); wasm_write_u32_leb(body, 3); // uv = v
+    bb_write_u8(body, 0x0B);                            // end
+
+    // do-while loop writing digits backwards from 127 into [64..127]
+    bb_write_u8(body, 0x03); bb_write_u8(body, 0x40);   // loop
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 1);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 1);
+    bb_write_u8(body, 0x6B);                            // i32.sub
+    bb_write_u8(body, 0x22); wasm_write_u32_leb(body, 1); // local.tee 1 (pos)
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 3);
+    bb_write_u8(body, 0x42); wasm_write_i64_leb(body, 10);
+    bb_write_u8(body, 0x82);                            // i64.rem_u
+    bb_write_u8(body, 0xA7);                            // i32.wrap_i64
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 48);
+    bb_write_u8(body, 0x6A);                            // i32.add
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0); // i32.store8
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 3);
+    bb_write_u8(body, 0x42); wasm_write_i64_leb(body, 10);
+    bb_write_u8(body, 0x80);                            // i64.div_u
+    bb_write_u8(body, 0x22); wasm_write_u32_leb(body, 3); // local.tee 3
+    bb_write_u8(body, 0x42); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x52);                            // i64.ne
+    bb_write_u8(body, 0x0D); wasm_write_u32_leb(body, 0); // br_if 0
+    bb_write_u8(body, 0x0B);                            // end loop
+
+    // Prepend '-' if is_neg != 0
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 2);
+    bb_write_u8(body, 0x04); bb_write_u8(body, 0x40);   // if
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 1);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 1);
+    bb_write_u8(body, 0x6B);
+    bb_write_u8(body, 0x22); wasm_write_u32_leb(body, 1);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 45);
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0);
+    bb_write_u8(body, 0x0B);                            // end
+
+    // [0] = pos, [4] = 128 - pos
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 1);
+    bb_write_u8(body, 0x36); wasm_write_memarg(body, 2, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 128);
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 1);
+    bb_write_u8(body, 0x6B);
+    bb_write_u8(body, 0x36); wasm_write_memarg(body, 2, 4);
+
+    // fd_write(1, 0, 1, 8)
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 1);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 1);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 8);
+    bb_write_u8(body, 0x10); wasm_write_u32_leb(body, 0);
+    bb_write_u8(body, 0x1A);
+    bb_write_u8(body, 0x0B);
+
+    wasm_write_u32_leb(sec_code, body.size);
+    bb_write_bytes(sec_code, body.data, body.size);
+    free_mem(body.data);
+}
+
+fn wasm_emit_wasi_print_bool(sec_code: ByteBuffer) {
+    // Type: (i64 b) -> ()
+    let body = bb_new(192);
+    wasm_write_u32_leb(body, 0);
+
+    bb_write_u8(body, 0x20); wasm_write_u32_leb(body, 0);
+    bb_write_u8(body, 0x42); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x52);                            // i64.ne
+    bb_write_u8(body, 0x04); bb_write_u8(body, 0x40);   // if (b != 0)
+    // Write "true" to [64..67], len = 4
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 64);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 116); // 't'
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 65);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 114); // 'r'
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 66);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 117); // 'u'
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 67);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 101); // 'e'
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 4);
+    bb_write_u8(body, 0x36); wasm_write_memarg(body, 2, 4);
+    bb_write_u8(body, 0x05);                            // else
+    // Write "false" to [64..68], len = 5
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 64);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 102); // 'f'
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 65);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 97);  // 'a'
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 66);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 108); // 'l'
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 67);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 115); // 's'
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 68);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 101); // 'e'
+    bb_write_u8(body, 0x3A); wasm_write_memarg(body, 0, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 5);
+    bb_write_u8(body, 0x36); wasm_write_memarg(body, 2, 4);
+    bb_write_u8(body, 0x0B);                            // end
+
+    // [0] = 64, fd_write(1, 0, 1, 8)
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 64);
+    bb_write_u8(body, 0x36); wasm_write_memarg(body, 2, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 1);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 0);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 1);
+    bb_write_u8(body, 0x41); wasm_write_i64_leb(body, 8);
+    bb_write_u8(body, 0x10); wasm_write_u32_leb(body, 0);
+    bb_write_u8(body, 0x1A);
+    bb_write_u8(body, 0x0B);
+
+    wasm_write_u32_leb(sec_code, body.size);
+    bb_write_bytes(sec_code, body.data, body.size);
+    free_mem(body.data);
+}
+
+fn wasm_emit_start_fn(sec_code: ByteBuffer, main_fn_idx: i64, main_param_count: i64) {
+    let body = bb_new(64);
+    wasm_write_u32_leb(body, 0);
+    let p: i64 = 0;
+    let pc = main_param_count;
+    if pc < 0 { pc = 0; }
+    if pc > 5 { pc = 5; }
+    while p < pc {
+        bb_write_u8(body, 0x42); wasm_write_i64_leb(body, 0);
+        p = p + 1;
+    }
+    bb_write_u8(body, 0x10); wasm_write_u32_leb(body, main_fn_idx);
+    bb_write_u8(body, 0x1A); // drop main's i64 result
+    bb_write_u8(body, 0x0B); // end
+
+    wasm_write_u32_leb(sec_code, body.size);
+    bb_write_bytes(sec_code, body.data, body.size);
+    free_mem(body.data);
+}
+
+// ----------------------------------------------------------------------------
+// Single-Instruction Lowering (Non-Branch/Jump/Label)
+// ----------------------------------------------------------------------------
+
+fn wasm_emit_set_dest(bb: ByteBuffer, dest: i64) {
+    if dest > 0 {
+        bb_write_u8(bb, 0x21); // local.set
+        wasm_write_u32_leb(bb, wasm_local_idx(dest));
+    } else {
+        bb_write_u8(bb, 0x1A); // drop
+    }
+}
+
+fn wasm_emit_single_inst(wctx: WasmCtx, bb: ByteBuffer, inst: IRInst) {
+    let op = inst.op;
+
+    if op == 8 || op == 10 || op == 25 { // IR_OP_CONST_INT / IR_OP_CONST_BOOL / IR_OP_CONST_FLOAT
+        bb_write_u8(bb, 0x42); // i64.const
+        wasm_write_i64_leb(bb, inst.int_val);
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 9 { // IR_OP_CONST_STR
+        let addr = wasm_find_string_addr(wctx.ir_ctx, inst.str_val);
+        bb_write_u8(bb, 0x42); // i64.const
+        wasm_write_i64_leb(bb, addr);
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 21 { // IR_OP_CONST_FN
+        let callee_idx = wasm_find_func_index(wctx.ir_ctx, inst.str_val);
+        let fn_val: i64 = 0;
+        if callee_idx >= 0 {
+            fn_val = callee_idx + wctx.num_imports;
+        }
+        bb_write_u8(bb, 0x42); // i64.const
+        wasm_write_i64_leb(bb, fn_val);
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 7 { // IR_OP_COPY
+        bb_write_u8(bb, 0x20); // local.get
+        wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 26 { // IR_OP_CAST (type_kind = target, extra = source)
+        let tgt = inst.type_kind;
+        let src_k = inst.extra;
+        bb_write_u8(bb, 0x20);
+        wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        if tgt == 9 && src_k == 1 { // i64 -> f64
+            bb_write_u8(bb, 0xB9); // f64.convert_i64_s
+            bb_write_u8(bb, 0xBD); // i64.reinterpret_f64
+        } else if tgt == 1 && src_k == 9 { // f64 -> i64
+            bb_write_u8(bb, 0xBF); // f64.reinterpret_i64
+            bb_write_u8(bb, 0xB0); // i64.trunc_f64_s
+        } else if tgt == 10 && src_k == 9 { // f64 -> f32
+            bb_write_u8(bb, 0xBF); // f64.reinterpret_i64
+            bb_write_u8(bb, 0xB6); // f32.demote_f64
+            bb_write_u8(bb, 0xBC); // i32.reinterpret_f32
+            bb_write_u8(bb, 0xAD); // i64.extend_i32_u
+        } else if tgt == 9 && src_k == 10 { // f32 -> f64
+            bb_write_u8(bb, 0xA7); // i32.wrap_i64
+            bb_write_u8(bb, 0xBE); // f32.reinterpret_i32
+            bb_write_u8(bb, 0xBB); // f64.promote_f32
+            bb_write_u8(bb, 0xBD); // i64.reinterpret_f64
+        } else if tgt == 10 && src_k == 1 { // i64 -> f32
+            bb_write_u8(bb, 0xB4); // f32.convert_i64_s
+            bb_write_u8(bb, 0xBC); // i32.reinterpret_f32
+            bb_write_u8(bb, 0xAD); // i64.extend_i32_u
+        } else if tgt == 1 && src_k == 10 { // f32 -> i64
+            bb_write_u8(bb, 0xA7); // i32.wrap_i64
+            bb_write_u8(bb, 0xBE); // f32.reinterpret_i32
+            bb_write_u8(bb, 0xAE); // i64.trunc_f32_s
+        }
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 11 { // IR_OP_BIN_OP
+        let op_s = inst.str_val;
+        if inst.type_kind == 9 { // TYPE_F64
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+            bb_write_u8(bb, 0xBF); // f64.reinterpret_i64
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src2));
+            bb_write_u8(bb, 0xBF); // f64.reinterpret_i64
+            if str_eq(op_s, "+") { bb_write_u8(bb, 0xA0); bb_write_u8(bb, 0xBD); }
+            else if str_eq(op_s, "-") { bb_write_u8(bb, 0xA1); bb_write_u8(bb, 0xBD); }
+            else if str_eq(op_s, "*") { bb_write_u8(bb, 0xA2); bb_write_u8(bb, 0xBD); }
+            else if str_eq(op_s, "/") { bb_write_u8(bb, 0xA3); bb_write_u8(bb, 0xBD); }
+            else if str_eq(op_s, "==") { bb_write_u8(bb, 0x61); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "!=") { bb_write_u8(bb, 0x62); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "<") { bb_write_u8(bb, 0x63); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, ">") { bb_write_u8(bb, 0x64); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "<=") { bb_write_u8(bb, 0x65); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, ">=") { bb_write_u8(bb, 0x66); bb_write_u8(bb, 0xAD); }
+            else { bb_write_u8(bb, 0xA0); bb_write_u8(bb, 0xBD); }
+        } else if inst.type_kind == 10 { // TYPE_F32
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+            bb_write_u8(bb, 0xA7); bb_write_u8(bb, 0xBE);
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src2));
+            bb_write_u8(bb, 0xA7); bb_write_u8(bb, 0xBE);
+            if str_eq(op_s, "+") { bb_write_u8(bb, 0x92); bb_write_u8(bb, 0xBC); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "-") { bb_write_u8(bb, 0x93); bb_write_u8(bb, 0xBC); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "*") { bb_write_u8(bb, 0x94); bb_write_u8(bb, 0xBC); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "/") { bb_write_u8(bb, 0x95); bb_write_u8(bb, 0xBC); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "==") { bb_write_u8(bb, 0x5B); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "!=") { bb_write_u8(bb, 0x5C); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "<") { bb_write_u8(bb, 0x5D); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, ">") { bb_write_u8(bb, 0x5E); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "<=") { bb_write_u8(bb, 0x5F); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, ">=") { bb_write_u8(bb, 0x60); bb_write_u8(bb, 0xAD); }
+            else { bb_write_u8(bb, 0x92); bb_write_u8(bb, 0xBC); bb_write_u8(bb, 0xAD); }
+        } else {
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src2));
+            if str_eq(op_s, "+") { bb_write_u8(bb, 0x7C); }
+            else if str_eq(op_s, "-") { bb_write_u8(bb, 0x7D); }
+            else if str_eq(op_s, "*") { bb_write_u8(bb, 0x7E); }
+            else if str_eq(op_s, "/") { bb_write_u8(bb, 0x7F); }
+            else if str_eq(op_s, "%") { bb_write_u8(bb, 0x81); }
+            else if str_eq(op_s, "&&") { bb_write_u8(bb, 0x83); }
+            else if str_eq(op_s, "||") { bb_write_u8(bb, 0x84); }
+            else if str_eq(op_s, "==") { bb_write_u8(bb, 0x51); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "!=") { bb_write_u8(bb, 0x52); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "<") { bb_write_u8(bb, 0x53); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, "<=") { bb_write_u8(bb, 0x57); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, ">") { bb_write_u8(bb, 0x55); bb_write_u8(bb, 0xAD); }
+            else if str_eq(op_s, ">=") { bb_write_u8(bb, 0x59); bb_write_u8(bb, 0xAD); }
+            else { bb_write_u8(bb, 0x7C); }
+        }
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 12 { // IR_OP_UN_OP
+        if inst.type_kind == 9 && str_eq(inst.str_val, "-") {
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+            bb_write_u8(bb, 0xBF); bb_write_u8(bb, 0x9A); bb_write_u8(bb, 0xBD);
+        } else if inst.type_kind == 10 && str_eq(inst.str_val, "-") {
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+            bb_write_u8(bb, 0xA7); bb_write_u8(bb, 0xBE);
+            bb_write_u8(bb, 0x8C);
+            bb_write_u8(bb, 0xBC); bb_write_u8(bb, 0xAD);
+        } else if str_eq(inst.str_val, "-") {
+            bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 0);
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+            bb_write_u8(bb, 0x7D); // i64.sub
+        } else if str_eq(inst.str_val, "!") {
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+            bb_write_u8(bb, 0x50); // i64.eqz
+            bb_write_u8(bb, 0xAD); // i64.extend_i32_u
+        } else {
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        }
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 1 { // IR_OP_ALLOC_HEAP
+        let alloc_sz = inst.offset + 24;
+        if alloc_sz < 24 { alloc_sz = 24; }
+        bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, alloc_sz);
+        bb_write_u8(bb, 0x10); wasm_write_u32_leb(bb, wctx.alloc_fn_idx);
+        if inst.dest > 0 {
+            let d_idx = wasm_local_idx(inst.dest);
+            bb_write_u8(bb, 0x21); wasm_write_u32_leb(bb, d_idx); // ptr
+
+            // [ptr + 0] = 1 (strong_count)
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, d_idx);
+            bb_write_u8(bb, 0xA7);
+            bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 1);
+            bb_write_u8(bb, 0x37); wasm_write_memarg(bb, 3, 0);
+
+            // [ptr + 8] = 0 (weak_count)
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, d_idx);
+            bb_write_u8(bb, 0xA7);
+            bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 0);
+            bb_write_u8(bb, 0x37); wasm_write_memarg(bb, 3, 8);
+
+            // [ptr + 16] = type_id (inst.int_val)
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, d_idx);
+            bb_write_u8(bb, 0xA7);
+            bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, inst.int_val);
+            bb_write_u8(bb, 0x37); wasm_write_memarg(bb, 3, 16);
+
+            // dest = ptr + 24
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, d_idx);
+            bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 24);
+            bb_write_u8(bb, 0x7C);
+            bb_write_u8(bb, 0x21); wasm_write_u32_leb(bb, d_idx);
+        } else {
+            bb_write_u8(bb, 0x1A);
+        }
+    } else if op == 2 { // IR_OP_ALLOC_STACK
+        let alloc_sz = inst.offset + 8;
+        if alloc_sz < 8 { alloc_sz = 8; }
+        bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, alloc_sz);
+        bb_write_u8(bb, 0x10); wasm_write_u32_leb(bb, wctx.alloc_fn_idx);
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 3 { // IR_OP_LOAD: dest = *(src1 + offset)
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        if inst.offset >= 0 {
+            bb_write_u8(bb, 0xA7); // i32.wrap_i64
+            let al: i64 = 0;
+            if (inst.offset % 8) == 0 { al = 3; }
+            bb_write_u8(bb, 0x29); wasm_write_memarg(bb, al, inst.offset); // i64.load
+        } else {
+            bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, inst.offset);
+            bb_write_u8(bb, 0x7C);
+            bb_write_u8(bb, 0xA7);
+            bb_write_u8(bb, 0x29); wasm_write_memarg(bb, 0, 0);
+        }
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 4 { // IR_OP_STORE: *(dest + offset) = src1
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.dest));
+        if inst.offset >= 0 {
+            bb_write_u8(bb, 0xA7);
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+            let al: i64 = 0;
+            if (inst.offset % 8) == 0 { al = 3; }
+            bb_write_u8(bb, 0x37); wasm_write_memarg(bb, al, inst.offset); // i64.store
+        } else {
+            bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, inst.offset);
+            bb_write_u8(bb, 0x7C);
+            bb_write_u8(bb, 0xA7);
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+            bb_write_u8(bb, 0x37); wasm_write_memarg(bb, 0, 0);
+        }
+    } else if op == 5 { // IR_OP_LOAD_INDEX: dest = *(src1 + src2 * int_val)
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src2));
+        let elem_sz = inst.int_val;
+        if elem_sz <= 0 { elem_sz = 8; }
+        if elem_sz != 1 {
+            bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, elem_sz);
+            bb_write_u8(bb, 0x7E); // i64.mul
+        }
+        bb_write_u8(bb, 0x7C); // i64.add
+        bb_write_u8(bb, 0xA7); // i32.wrap_i64
+        if elem_sz == 1 {
+            bb_write_u8(bb, 0x31); wasm_write_memarg(bb, 0, 0); // i64.load8_u
+        } else {
+            bb_write_u8(bb, 0x29); wasm_write_memarg(bb, 3, 0); // i64.load
+        }
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 6 { // IR_OP_STORE_INDEX: *(dest + src2 * int_val) = src1
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.dest));
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src2));
+        let elem_sz = inst.int_val;
+        if elem_sz <= 0 { elem_sz = 8; }
+        if elem_sz != 1 {
+            bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, elem_sz);
+            bb_write_u8(bb, 0x7E); // i64.mul
+        }
+        bb_write_u8(bb, 0x7C); // i64.add
+        bb_write_u8(bb, 0xA7); // i32.wrap_i64
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        if elem_sz == 1 {
+            bb_write_u8(bb, 0x3C); wasm_write_memarg(bb, 0, 0); // i64.store8
+        } else {
+            bb_write_u8(bb, 0x37); wasm_write_memarg(bb, 3, 0); // i64.store
+        }
+    } else if op == 13 { // IR_OP_CALL
+        let callee = inst.str_val;
+        if str_eq(callee, "alloc_mem") {
+            if inst.arg_count >= 1 {
+                bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+            } else {
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 16);
+            }
+            bb_write_u8(bb, 0x10); wasm_write_u32_leb(bb, wctx.alloc_fn_idx);
+            wasm_emit_set_dest(bb, inst.dest);
+        } else if str_eq(callee, "free_mem") {
+            if inst.dest > 0 {
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 0);
+                wasm_emit_set_dest(bb, inst.dest);
+            }
+        } else if str_eq(callee, "strong_count") || str_eq(callee, "weak_count") {
+            let hdr_off: i64 = 0 - 24;
+            if str_eq(callee, "weak_count") { hdr_off = 0 - 16; }
+            if inst.arg_count >= 1 {
+                bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+                bb_write_u8(bb, 0x50); // i64.eqz
+                bb_write_u8(bb, 0x04); bb_write_u8(bb, 0x7E); // if -> i64
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 0);
+                bb_write_u8(bb, 0x05); // else
+                bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, hdr_off);
+                bb_write_u8(bb, 0x7C); // i64.add
+                bb_write_u8(bb, 0xA7); // i32.wrap_i64
+                bb_write_u8(bb, 0x29); wasm_write_memarg(bb, 3, 0); // i64.load
+                bb_write_u8(bb, 0x0B); // end
+            } else {
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 0);
+            }
+            wasm_emit_set_dest(bb, inst.dest);
+        } else if str_eq(callee, "strong_retain") || str_eq(callee, "strong_release") ||
+                  str_eq(callee, "weak_retain") || str_eq(callee, "weak_release") {
+            let hdr_off: i64 = 0 - 24;
+            if str_eq(callee, "weak_retain") || str_eq(callee, "weak_release") { hdr_off = 0 - 16; }
+            let delta: i64 = 1;
+            if str_eq(callee, "strong_release") || str_eq(callee, "weak_release") { delta = 0 - 1; }
+            if inst.arg_count >= 1 {
+                bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 0);
+                bb_write_u8(bb, 0x52); // i64.ne
+                bb_write_u8(bb, 0x04); bb_write_u8(bb, 0x40); // if
+                bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, hdr_off);
+                bb_write_u8(bb, 0x7C);
+                bb_write_u8(bb, 0xA7); // addr
+                bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, hdr_off);
+                bb_write_u8(bb, 0x7C);
+                bb_write_u8(bb, 0xA7);
+                bb_write_u8(bb, 0x29); wasm_write_memarg(bb, 3, 0);
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, delta);
+                bb_write_u8(bb, 0x7C);
+                bb_write_u8(bb, 0x37); wasm_write_memarg(bb, 3, 0);
+                bb_write_u8(bb, 0x0B);
+            }
+            if inst.dest > 0 {
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 0);
+                wasm_emit_set_dest(bb, inst.dest);
+            }
+        } else {
+            let callee_idx = wasm_find_func_index(wctx.ir_ctx, callee);
+            if callee_idx >= 0 {
+                if inst.arg_count >= 1 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1)); }
+                if inst.arg_count >= 2 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src2)); }
+                if inst.arg_count >= 3 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.offset)); }
+                if inst.arg_count >= 4 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.int_val)); }
+                if inst.arg_count >= 5 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.extra)); }
+                bb_write_u8(bb, 0x10); // call
+                wasm_write_u32_leb(bb, callee_idx + wctx.num_imports);
+                wasm_emit_set_dest(bb, inst.dest);
+            } else if inst.dest > 0 {
+                bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 0);
+                wasm_emit_set_dest(bb, inst.dest);
+            }
+        }
+    } else if op == 22 { // IR_OP_CALL_INDIRECT
+        if inst.arg_count >= 1 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src2)); }
+        if inst.arg_count >= 2 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.offset)); }
+        if inst.arg_count >= 3 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.int_val)); }
+        if inst.arg_count >= 4 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.extra)); }
+        let t_idx = inst.arg_count;
+        if t_idx < 0 { t_idx = 0; }
+        if t_idx > 4 { t_idx = 4; }
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1)); // fn index
+        bb_write_u8(bb, 0xA7); // i32.wrap_i64
+        bb_write_u8(bb, 0x11); // call_indirect
+        wasm_write_u32_leb(bb, t_idx);
+        wasm_write_u32_leb(bb, 0); // table 0
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 14 { // IR_OP_PRINT
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        if inst.type_kind == TYPE_STRING {
+            bb_write_u8(bb, 0x10); wasm_write_u32_leb(bb, wctx.print_str_idx);
+        } else if inst.type_kind == TYPE_BOOL {
+            bb_write_u8(bb, 0x10); wasm_write_u32_leb(bb, wctx.print_bool_idx);
+        } else if inst.type_kind == 9 { // TYPE_F64 -> trunc to i64
+            bb_write_u8(bb, 0xBF); bb_write_u8(bb, 0xB0);
+            bb_write_u8(bb, 0x10); wasm_write_u32_leb(bb, wctx.print_i64_idx);
+        } else if inst.type_kind == 10 { // TYPE_F32 -> trunc to i64
+            bb_write_u8(bb, 0xA7); bb_write_u8(bb, 0xBE); bb_write_u8(bb, 0xAE);
+            bb_write_u8(bb, 0x10); wasm_write_u32_leb(bb, wctx.print_i64_idx);
+        } else {
+            bb_write_u8(bb, 0x10); wasm_write_u32_leb(bb, wctx.print_i64_idx);
+        }
+    } else if op == 17 { // IR_OP_RETURN
+        if inst.src1 > 0 {
+            bb_write_u8(bb, 0x20); // local.get
+            wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        } else {
+            bb_write_u8(bb, 0x42); // i64.const 0
+            wasm_write_i64_leb(bb, 0);
+        }
+        bb_write_u8(bb, 0x0F); // return
+    }
+    // IR_OP_RETAIN (15), IR_OP_RELEASE (16), IR_OP_WEAK_RETAIN (23), IR_OP_WEAK_RELEASE (24):
+    // Bump allocator in WASM does not reclaim memory, so ARC retain/release are safe no-ops.
+}
+
+// ----------------------------------------------------------------------------
+// Control-Flow Graph Helpers & Structured / Dispatcher Lowering
+// ----------------------------------------------------------------------------
+
+fn wasm_find_label(map: WasmLabelMap, name: string) -> WasmLabelMap {
+    let cur = map;
+    while cur != nil {
+        if str_eq(cur.name, name) {
+            return cur;
+        }
+        cur = cur.next;
+    }
+    return nil;
+}
+
+fn wasm_check_region_closed(
+    wctx: WasmCtx,
+    start_slot: WasmInstSlot,
+    end_slot: WasmInstSlot,
+    r_start_idx: i64,
+    r_end_idx: i64
+) -> bool {
+    let lm = wctx.label_map;
+    while lm != nil {
+        if lm.inst_idx >= r_start_idx && lm.inst_idx < r_end_idx {
+            if lm.min_caller_idx < r_start_idx || lm.max_caller_idx >= r_end_idx {
+                return false;
+            }
+        }
+        lm = lm.next;
+    }
+
+    let cur = start_slot;
+    while cur != end_slot && cur != nil {
+        let op = cur.inst.op;
+        if op == 18 || op == 19 {
+            let tgt = wasm_find_label(wctx.label_map, cur.inst.label);
+            if tgt == nil { return false; }
+            if tgt.inst_idx < r_start_idx || tgt.inst_idx >= r_end_idx {
+                return false;
+            }
+        }
+        cur = cur.next;
+    }
+    return true;
+}
+
+fn wasm_try_structured(
+    wctx: WasmCtx,
+    bb: ByteBuffer,
+    start_slot: WasmInstSlot,
+    end_slot: WasmInstSlot,
+    end_idx: i64
+) -> bool {
+    let cur = start_slot;
+    while cur != end_slot && cur != nil {
+        let op = cur.inst.op;
+        if op != 18 && op != 19 && op != 20 {
+            wasm_emit_single_inst(wctx, bb, cur.inst);
+            cur = cur.next;
+        } else if op == 19 {
+            return false;
+        } else if op == 20 {
+            // Try matching a while loop starting at LABEL cur
+            let hdr_lbl = wasm_find_label(wctx.label_map, cur.inst.label);
+            if hdr_lbl == nil { return false; }
+
+            let scan = cur.next;
+            let br_slot: WasmInstSlot = nil;
+            let searching = true;
+            while searching && scan != end_slot && scan != nil {
+                let sop = scan.inst.op;
+                if sop == 18 {
+                    br_slot = scan;
+                    searching = false;
+                } else if sop == 19 || sop == 20 {
+                    searching = false;
+                } else {
+                    scan = scan.next;
+                }
+            }
+            if br_slot == nil { return false; }
+
+            let exit_lbl = wasm_find_label(wctx.label_map, br_slot.inst.label);
+            if exit_lbl == nil { return false; }
+            if exit_lbl.inst_idx <= br_slot.idx || exit_lbl.inst_idx >= end_idx {
+                return false;
+            }
+            if exit_lbl.min_caller_idx != br_slot.idx || exit_lbl.max_caller_idx != br_slot.idx {
+                return false;
+            }
+            if hdr_lbl.min_caller_idx < cur.idx || hdr_lbl.max_caller_idx >= exit_lbl.inst_idx {
+                return false;
+            }
+
+            let last_in_loop = exit_lbl.slot.prev;
+            if last_in_loop == nil { return false; }
+            let body_end_slot: WasmInstSlot = nil;
+            let body_end_idx: i64 = 0;
+            if last_in_loop.inst.op == 19 && str_eq(last_in_loop.inst.label, cur.inst.label) {
+                body_end_slot = last_in_loop;
+                body_end_idx = last_in_loop.idx;
+            } else if last_in_loop.inst.op == 17 {
+                body_end_slot = exit_lbl.slot;
+                body_end_idx = exit_lbl.inst_idx;
+            } else {
+                return false;
+            }
+
+            if wasm_check_region_closed(wctx, br_slot.next, body_end_slot, br_slot.idx + 1, body_end_idx) == false {
+                return false;
+            }
+
+            // Emit WASM block { loop { cond; i64.eqz; br_if 1; body; br 0 } }
+            bb_write_u8(bb, 0x02); bb_write_u8(bb, 0x40); // block
+            bb_write_u8(bb, 0x03); bb_write_u8(bb, 0x40); // loop
+
+            let cond_cur = cur.next;
+            while cond_cur != br_slot && cond_cur != nil {
+                wasm_emit_single_inst(wctx, bb, cond_cur.inst);
+                cond_cur = cond_cur.next;
+            }
+
+            bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(br_slot.inst.src1));
+            bb_write_u8(bb, 0x50); // i64.eqz
+            bb_write_u8(bb, 0x0D); wasm_write_u32_leb(bb, 1); // br_if 1 (exit block)
+
+            let body_ok = wasm_try_structured(wctx, bb, br_slot.next, body_end_slot, body_end_idx);
+            if body_ok == false { return false; }
+
+            bb_write_u8(bb, 0x0C); wasm_write_u32_leb(bb, 0); // br 0 (loop)
+            bb_write_u8(bb, 0x0B); // end loop
+            bb_write_u8(bb, 0x0B); // end block
+
+            cur = exit_lbl.slot.next;
+        } else {
+            // op == 18: IR_OP_BRANCH cond -> else_lbl
+            let br_slot = cur;
+            let else_lbl = wasm_find_label(wctx.label_map, br_slot.inst.label);
+            if else_lbl == nil { return false; }
+            if else_lbl.inst_idx <= br_slot.idx || else_lbl.inst_idx >= end_idx {
+                return false;
+            }
+            if else_lbl.min_caller_idx != br_slot.idx || else_lbl.max_caller_idx != br_slot.idx {
+                return false;
+            }
+
+            let prev_else = else_lbl.slot.prev;
+            let then_end_slot: WasmInstSlot = else_lbl.slot;
+            let then_end_idx: i64 = else_lbl.inst_idx;
+            let else_start_slot: WasmInstSlot = nil;
+            let else_end_slot: WasmInstSlot = nil;
+            let else_end_idx: i64 = 0;
+            let next_cur: WasmInstSlot = else_lbl.slot.next;
+
+            if prev_else != nil {
+                if prev_else.inst.op == 19 {
+                    let end_lbl = wasm_find_label(wctx.label_map, prev_else.inst.label);
+                    if end_lbl != nil {
+                        if end_lbl.inst_idx >= else_lbl.inst_idx && end_lbl.inst_idx < end_idx {
+                            if end_lbl.min_caller_idx == prev_else.idx && end_lbl.max_caller_idx == prev_else.idx {
+                                then_end_slot = prev_else;
+                                then_end_idx = prev_else.idx;
+                                else_start_slot = else_lbl.slot.next;
+                                else_end_slot = end_lbl.slot;
+                                else_end_idx = end_lbl.inst_idx;
+                                next_cur = end_lbl.slot.next;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if wasm_check_region_closed(wctx, br_slot.next, then_end_slot, br_slot.idx + 1, then_end_idx) == false {
+                return false;
+            }
+            if else_start_slot != nil {
+                if wasm_check_region_closed(wctx, else_start_slot, else_end_slot, else_lbl.inst_idx + 1, else_end_idx) == false {
+                    return false;
+                }
+            }
+
+            if else_start_slot != nil && else_start_slot != else_end_slot {
+                bb_write_u8(bb, 0x02); bb_write_u8(bb, 0x40); // block $end
+                bb_write_u8(bb, 0x02); bb_write_u8(bb, 0x40); // block $else
+                bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(br_slot.inst.src1));
+                bb_write_u8(bb, 0x50); // i64.eqz
+                bb_write_u8(bb, 0x0D); wasm_write_u32_leb(bb, 0); // br_if 0 ($else)
+
+                let then_ok = wasm_try_structured(wctx, bb, br_slot.next, then_end_slot, then_end_idx);
+                if then_ok == false { return false; }
+
+                bb_write_u8(bb, 0x0C); wasm_write_u32_leb(bb, 1); // br 1 ($end)
+                bb_write_u8(bb, 0x0B); // end $else
+
+                let else_ok = wasm_try_structured(wctx, bb, else_start_slot, else_end_slot, else_end_idx);
+                if else_ok == false { return false; }
+
+                bb_write_u8(bb, 0x0B); // end $end
+            } else {
+                bb_write_u8(bb, 0x02); bb_write_u8(bb, 0x40); // block $end
+                bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(br_slot.inst.src1));
+                bb_write_u8(bb, 0x50); // i64.eqz
+                bb_write_u8(bb, 0x0D); wasm_write_u32_leb(bb, 0); // br_if 0 ($end)
+
+                let then_ok = wasm_try_structured(wctx, bb, br_slot.next, then_end_slot, then_end_idx);
+                if then_ok == false { return false; }
+
+                bb_write_u8(bb, 0x0B); // end $end
+            }
+
+            cur = next_cur;
+        }
+    }
+    return true;
+}
+
+fn wasm_emit_cfg_dispatch(wctx: WasmCtx, bb: ByteBuffer, fn_obj: IRFunc, pc_local: i64) {
+    let blocks_head: WasmBlock = nil;
+    let blocks_tail: WasmBlock = nil;
+    let cur_block = new WasmBlock {
+        id: 0,
+        first_slot: nil,
+        last_slot: nil,
+        next: nil
+    };
+    blocks_head = cur_block;
+    blocks_tail = cur_block;
+    let num_blocks: i64 = 1;
+
+    let blk_labels: WasmLabelMap = nil;
+
+    let inst = fn_obj.inst_head;
+    while inst != nil {
+        if inst.op != 0 {
+            if inst.op == 20 { // IR_OP_LABEL
+                if cur_block.first_slot != nil {
+                    let nb = new WasmBlock {
+                        id: num_blocks,
+                        first_slot: nil,
+                        last_slot: nil,
+                        next: nil
+                    };
+                    blocks_tail.next = nb;
+                    blocks_tail = nb;
+                    cur_block = nb;
+                    num_blocks = num_blocks + 1;
+                }
+                blk_labels = new WasmLabelMap {
+                    name: inst.label,
+                    block_id: cur_block.id,
+                    inst_idx: 0,
+                    slot: nil,
+                    caller_count: 0,
+                    min_caller_idx: 0,
+                    max_caller_idx: 0,
+                    next: blk_labels
+                };
+            } else {
+                let s = new WasmInstSlot {
+                    inst: inst,
+                    idx: 0,
+                    prev: nil,
+                    next: nil
+                };
+                if cur_block.first_slot == nil {
+                    cur_block.first_slot = s;
+                    cur_block.last_slot = s;
+                } else {
+                    cur_block.last_slot.next = s;
+                    cur_block.last_slot = s;
+                }
+                if inst.op == 17 || inst.op == 18 || inst.op == 19 {
+                    let nxt = inst.next;
+                    let skip_nop = true;
+                    while skip_nop {
+                        if nxt == nil {
+                            skip_nop = false;
+                        } else if nxt.op == 0 {
+                            nxt = nxt.next;
+                        } else {
+                            skip_nop = false;
+                        }
+                    }
+                    if nxt != nil {
+                        if nxt.op != 20 {
+                            let nb = new WasmBlock {
+                                id: num_blocks,
+                                first_slot: nil,
+                                last_slot: nil,
+                                next: nil
+                            };
+                            blocks_tail.next = nb;
+                            blocks_tail = nb;
+                            cur_block = nb;
+                            num_blocks = num_blocks + 1;
+                        }
+                    }
+                }
+            }
+        }
+        inst = inst.next;
+    }
+
+    if num_blocks <= 1 {
+        let s = blocks_head.first_slot;
+        while s != nil {
+            if s.inst.op != 18 && s.inst.op != 19 {
+                wasm_emit_single_inst(wctx, bb, s.inst);
+            }
+            s = s.next;
+        }
+        return;
+    }
+
+    bb_write_u8(bb, 0x03); bb_write_u8(bb, 0x40); // loop $dispatch
+    let b_i: i64 = 0;
+    while b_i < num_blocks {
+        bb_write_u8(bb, 0x02); bb_write_u8(bb, 0x40); // block
+        b_i = b_i + 1;
+    }
+
+    bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, pc_local);
+    bb_write_u8(bb, 0x0E); // br_table
+    wasm_write_u32_leb(bb, num_blocks);
+    b_i = 0;
+    while b_i < num_blocks {
+        wasm_write_u32_leb(bb, b_i);
+        b_i = b_i + 1;
+    }
+    wasm_write_u32_leb(bb, 0); // default label
+
+    let blk = blocks_head;
+    while blk != nil {
+        bb_write_u8(bb, 0x0B); // end block
+        let loop_depth = (num_blocks - 1) - blk.id;
+        let s = blk.first_slot;
+        while s != nil {
+            let si = s.inst;
+            if si.op == 18 { // IR_OP_BRANCH (jump-if-zero)
+                let tgt = wasm_find_label(blk_labels, si.label);
+                if tgt != nil {
+                    bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(si.src1));
+                    bb_write_u8(bb, 0x50); // i64.eqz
+                    bb_write_u8(bb, 0x04); bb_write_u8(bb, 0x40); // if
+                    bb_write_u8(bb, 0x41); wasm_write_i64_leb(bb, tgt.block_id);
+                    bb_write_u8(bb, 0x21); wasm_write_u32_leb(bb, pc_local);
+                    bb_write_u8(bb, 0x0C); wasm_write_u32_leb(bb, loop_depth + 1);
+                    bb_write_u8(bb, 0x0B); // end if
+                }
+            } else if si.op == 19 { // IR_OP_JUMP
+                let tgt = wasm_find_label(blk_labels, si.label);
+                if tgt != nil {
+                    bb_write_u8(bb, 0x41); wasm_write_i64_leb(bb, tgt.block_id);
+                    bb_write_u8(bb, 0x21); wasm_write_u32_leb(bb, pc_local);
+                    bb_write_u8(bb, 0x0C); wasm_write_u32_leb(bb, loop_depth);
+                }
+            } else {
+                wasm_emit_single_inst(wctx, bb, si);
+            }
+            s = s.next;
+        }
+        blk = blk.next;
+    }
+
+    bb_write_u8(bb, 0x0B); // end loop $dispatch
+}
+
+fn wasm_emit_function_body(wctx: WasmCtx, sec_code: ByteBuffer, fn_cur: IRFunc) {
+    // 1. Count label callers across active instructions
+    let raw_labels: WasmLabelMap = nil;
+    let inst = fn_cur.inst_head;
+    while inst != nil {
+        if inst.op == 20 {
+            if wasm_find_label(raw_labels, inst.label) == nil {
+                raw_labels = new WasmLabelMap {
+                    name: inst.label,
+                    block_id: 0,
+                    inst_idx: 0,
+                    slot: nil,
+                    caller_count: 0,
+                    min_caller_idx: 999999999,
+                    max_caller_idx: 0 - 1,
+                    next: raw_labels
+                };
+            }
+        }
+        inst = inst.next;
+    }
+    inst = fn_cur.inst_head;
+    while inst != nil {
+        if inst.op == 18 || inst.op == 19 {
+            let lm = wasm_find_label(raw_labels, inst.label);
+            if lm != nil {
+                lm.caller_count = lm.caller_count + 1;
+            }
+        }
+        inst = inst.next;
+    }
+
+    // 2. Build filtered slot list (skip NOPs and 0-caller labels)
+    let slots_head: WasmInstSlot = nil;
+    let slots_tail: WasmInstSlot = nil;
+    let label_map: WasmLabelMap = nil;
+    let slot_count: i64 = 0;
+
+    inst = fn_cur.inst_head;
+    while inst != nil {
+        let keep = false;
+        if inst.op != 0 {
+            if inst.op == 20 {
+                let lm = wasm_find_label(raw_labels, inst.label);
+                if lm != nil {
+                    if lm.caller_count > 0 {
+                        keep = true;
+                    }
+                }
+            } else {
+                keep = true;
+            }
+        }
+        if keep {
+            let s = new WasmInstSlot {
+                inst: inst,
+                idx: slot_count,
+                prev: slots_tail,
+                next: nil
+            };
+            if slots_head == nil {
+                slots_head = s;
+                slots_tail = s;
+            } else {
+                slots_tail.next = s;
+                slots_tail = s;
+            }
+            if inst.op == 20 {
+                label_map = new WasmLabelMap {
+                    name: inst.label,
+                    block_id: 0,
+                    inst_idx: slot_count,
+                    slot: s,
+                    caller_count: 0,
+                    min_caller_idx: 999999999,
+                    max_caller_idx: 0 - 1,
+                    next: label_map
+                };
+            }
+            slot_count = slot_count + 1;
+        }
+        inst = inst.next;
+    }
+
+    // Compute min/max caller idx per label
+    let cs = slots_head;
+    while cs != nil {
+        if cs.inst.op == 18 || cs.inst.op == 19 {
+            let lm = wasm_find_label(label_map, cs.inst.label);
+            if lm != nil {
+                lm.caller_count = lm.caller_count + 1;
+                if cs.idx < lm.min_caller_idx { lm.min_caller_idx = cs.idx; }
+                if cs.idx > lm.max_caller_idx { lm.max_caller_idx = cs.idx; }
+            }
+        }
+        cs = cs.next;
+    }
+
+    wctx.label_map = label_map;
+
+    // 3. Try structured emission; fallback to br_table $pc dispatcher
+    let code_buf = bb_new(512);
+    let structured_ok = wasm_try_structured(wctx, code_buf, slots_head, nil, slot_count);
+
+    let needs_pc = false;
+    if structured_ok == false {
+        free_mem(code_buf.data);
+        code_buf = bb_new(512);
+        let total_i64 = fn_cur.max_local;
+        if total_i64 < fn_cur.param_count { total_i64 = fn_cur.param_count; }
+        needs_pc = true;
+        wasm_emit_cfg_dispatch(wctx, code_buf, fn_cur, total_i64);
+    }
+
+    // 4. Assemble complete function body (locals vector + code_buf + implicit return)
+    let fn_body = bb_new(512);
+    let extra_locals = fn_cur.max_local - fn_cur.param_count;
+    if extra_locals < 0 { extra_locals = 0; }
+
+    let local_entries: i64 = 0;
+    if extra_locals > 0 { local_entries = local_entries + 1; }
+    if needs_pc { local_entries = local_entries + 1; }
+    wasm_write_u32_leb(fn_body, local_entries);
+    if extra_locals > 0 {
+        wasm_write_u32_leb(fn_body, extra_locals);
+        bb_write_u8(fn_body, 0x7E); // i64
+    }
+    if needs_pc {
+        wasm_write_u32_leb(fn_body, 1);
+        bb_write_u8(fn_body, 0x7F); // i32 $pc
+    }
+
+    bb_write_bytes(fn_body, code_buf.data, code_buf.size);
+    free_mem(code_buf.data);
+
+    // Implicit return + end
+    bb_write_u8(fn_body, 0x42); // i64.const 0
+    wasm_write_i64_leb(fn_body, 0);
+    bb_write_u8(fn_body, 0x0B); // end
+
+    wasm_write_u32_leb(sec_code, fn_body.size);
+    bb_write_bytes(sec_code, fn_body.data, fn_body.size);
+    free_mem(fn_body.data);
+}
+
+// ----------------------------------------------------------------------------
+// Main WASM Module Builder
+// ----------------------------------------------------------------------------
+
 fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
     let out = bb_new(4096);
 
-    // 1. WASM Header: Magic (\0asm) and Version (1)
+    // 0. Precompute StringConst linear memory offsets starting at 1024 (0x400)
+    let total_str_bytes: i64 = 0;
+    let sc = ir_ctx.strings_head;
+    while sc != nil {
+        sc.rdata_offset = total_str_bytes;
+        total_str_bytes = total_str_bytes + str_len(sc.val) + 1;
+        sc = sc.next;
+    }
+
+    // 1. Scan IR functions and detect required runtime features
+    let num_funcs: i64 = 0;
+    let has_print = false;
+    let has_alloc = false;
+    let has_indirect = false;
+
+    let fn_cur = ir_ctx.funcs_head;
+    while fn_cur != nil {
+        num_funcs = num_funcs + 1;
+        let inst = fn_cur.inst_head;
+        while inst != nil {
+            if inst.op == 14 { // IR_OP_PRINT
+                has_print = true;
+            } else if inst.op == 1 || inst.op == 2 { // IR_OP_ALLOC_HEAP / IR_OP_ALLOC_STACK
+                has_alloc = true;
+            } else if inst.op == 13 && str_eq(inst.str_val, "alloc_mem") {
+                has_alloc = true;
+            } else if inst.op == 21 || inst.op == 22 { // IR_OP_CONST_FN / IR_OP_CALL_INDIRECT
+                has_indirect = true;
+            }
+            inst = inst.next;
+        }
+        fn_cur = fn_cur.next;
+    }
+
+    let main_idx = wasm_find_func_index(ir_ctx, "main");
+    let has_main = main_idx >= 0;
+    let main_param_count: i64 = 0;
+    if has_main {
+        let main_fn = wasm_find_func_obj(ir_ctx, "main");
+        if main_fn != nil {
+            main_param_count = main_fn.param_count;
+        }
+    }
+
+    let num_imports: i64 = 0;
+    if has_print { num_imports = 1; }
+
+    let next_fn_idx = num_imports + num_funcs;
+    let alloc_fn_idx: i64 = 0 - 1;
+    if has_alloc {
+        alloc_fn_idx = next_fn_idx;
+        next_fn_idx = next_fn_idx + 1;
+    }
+    let print_str_idx: i64 = 0 - 1;
+    let print_i64_idx: i64 = 0 - 1;
+    let print_bool_idx: i64 = 0 - 1;
+    if has_print {
+        print_str_idx = next_fn_idx;
+        print_i64_idx = next_fn_idx + 1;
+        print_bool_idx = next_fn_idx + 2;
+        next_fn_idx = next_fn_idx + 3;
+    }
+    let start_fn_idx: i64 = 0 - 1;
+    if has_main {
+        start_fn_idx = next_fn_idx;
+        next_fn_idx = next_fn_idx + 1;
+    }
+    let num_defined_funcs = next_fn_idx - num_imports;
+
+    let wctx = new WasmCtx {
+        ir_ctx: ir_ctx,
+        num_imports: num_imports,
+        alloc_fn_idx: alloc_fn_idx,
+        print_str_idx: print_str_idx,
+        print_i64_idx: print_i64_idx,
+        print_bool_idx: print_bool_idx,
+        label_map: nil
+    };
+
+    // WASM Header: Magic (\0asm) and Version (1)
     bb_write_u8(out, 0x00);
     bb_write_u8(out, 0x61);
     bb_write_u8(out, 0x73);
     bb_write_u8(out, 0x6D);
     bb_write_u32(out, 0x00000001);
 
-    // Count IR functions
-    let num_funcs: i64 = 0;
-    let fn_cur = ir_ctx.funcs_head;
-    while fn_cur != nil {
-        num_funcs = num_funcs + 1;
-        fn_cur = fn_cur.next;
-    }
-
     // 2. Section 1: Type Section
-    // Type k (k = 0..5): (k x i64) -> (i64)
+    // 0..5: (k x i64) -> (i64)
+    // 6 (if has_print || has_main): () -> ()
+    // 7 (if has_print): (i32, i32, i32, i32) -> (i32) for fd_write
+    // 8 (if has_print): (i64) -> () for __wasi_print_*
+    let num_types: i64 = 6;
+    if has_print {
+        num_types = 9;
+    } else if has_main {
+        num_types = 7;
+    }
     let sec_type = bb_new(256);
-    wasm_write_u32_leb(sec_type, 6); // 6 types
+    wasm_write_u32_leb(sec_type, num_types);
 
     let t_arity: i64 = 0;
     while t_arity <= 5 {
-        bb_write_u8(sec_type, 0x60); // func
+        bb_write_u8(sec_type, 0x60);
         wasm_write_u32_leb(sec_type, t_arity);
         let p_k: i64 = 0;
         while p_k < t_arity {
             bb_write_u8(sec_type, 0x7E); // i64
             p_k = p_k + 1;
         }
-        wasm_write_u32_leb(sec_type, 1); // 1 result
+        wasm_write_u32_leb(sec_type, 1);
         bb_write_u8(sec_type, 0x7E); // i64
         t_arity = t_arity + 1;
     }
+    if num_types >= 7 {
+        // Type 6: () -> ()
+        bb_write_u8(sec_type, 0x60);
+        wasm_write_u32_leb(sec_type, 0);
+        wasm_write_u32_leb(sec_type, 0);
+    }
+    if num_types >= 9 {
+        // Type 7: (i32, i32, i32, i32) -> (i32)
+        bb_write_u8(sec_type, 0x60);
+        wasm_write_u32_leb(sec_type, 4);
+        bb_write_u8(sec_type, 0x7F);
+        bb_write_u8(sec_type, 0x7F);
+        bb_write_u8(sec_type, 0x7F);
+        bb_write_u8(sec_type, 0x7F);
+        wasm_write_u32_leb(sec_type, 1);
+        bb_write_u8(sec_type, 0x7F);
 
+        // Type 8: (i64) -> ()
+        bb_write_u8(sec_type, 0x60);
+        wasm_write_u32_leb(sec_type, 1);
+        bb_write_u8(sec_type, 0x7E);
+        wasm_write_u32_leb(sec_type, 0);
+    }
     wasm_write_section(out, 1, sec_type);
 
-    // 3. Section 3: Function Section (type indices for each function)
+    // 3. Section 2: Import Section (conditional WASI fd_write)
+    if has_print {
+        let sec_imp = bb_new(128);
+        wasm_write_u32_leb(sec_imp, 1);
+        let mod_name = "wasi_snapshot_preview1";
+        let field_name = "fd_write";
+        wasm_write_u32_leb(sec_imp, str_len(mod_name));
+        bb_write_str(sec_imp, mod_name);
+        wasm_write_u32_leb(sec_imp, str_len(field_name));
+        bb_write_str(sec_imp, field_name);
+        bb_write_u8(sec_imp, 0x00); // kind: func
+        wasm_write_u32_leb(sec_imp, 7); // type 7
+        wasm_write_section(out, 2, sec_imp);
+    }
+
+    // 4. Section 3: Function Section
     let sec_func = bb_new(256);
-    wasm_write_u32_leb(sec_func, num_funcs);
+    wasm_write_u32_leb(sec_func, num_defined_funcs);
     fn_cur = ir_ctx.funcs_head;
     while fn_cur != nil {
         let pcount = fn_cur.param_count;
@@ -113,30 +1487,68 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
         wasm_write_u32_leb(sec_func, pcount);
         fn_cur = fn_cur.next;
     }
+    if has_alloc {
+        wasm_write_u32_leb(sec_func, 1); // (i64) -> (i64)
+    }
+    if has_print {
+        wasm_write_u32_leb(sec_func, 8); // __wasi_print_str
+        wasm_write_u32_leb(sec_func, 8); // __wasi_print_i64
+        wasm_write_u32_leb(sec_func, 8); // __wasi_print_bool
+    }
+    if has_main {
+        wasm_write_u32_leb(sec_func, 6); // _start: () -> ()
+    }
     wasm_write_section(out, 3, sec_func);
 
-    // 4. Section 5: Memory Section (1 memory, min 1 page, max 16 pages)
+    // 5. Section 4: Table Section (if indirect calls exist)
+    if has_indirect {
+        let sec_tab = bb_new(32);
+        wasm_write_u32_leb(sec_tab, 1);
+        bb_write_u8(sec_tab, 0x70); // funcref
+        bb_write_u8(sec_tab, 0x01); // has max
+        wasm_write_u32_leb(sec_tab, num_imports + num_funcs);
+        wasm_write_u32_leb(sec_tab, num_imports + num_funcs);
+        wasm_write_section(out, 4, sec_tab);
+    }
+
+    // 6. Section 5: Memory Section
+    let heap_init = align_val(1024 + total_str_bytes, 16);
+    let min_pages = (heap_init + 65535) / 65536;
+    if min_pages < 1 { min_pages = 1; }
+    let max_pages: i64 = 1024;
+    if min_pages > max_pages { max_pages = min_pages; }
+
     let sec_mem = bb_new(64);
-    wasm_write_u32_leb(sec_mem, 1); // 1 memory
-    bb_write_u8(sec_mem, 0x01);     // flags: has max
-    wasm_write_u32_leb(sec_mem, 1); // initial 1 page (64KB)
-    wasm_write_u32_leb(sec_mem, 16); // max 16 pages (1MB)
+    wasm_write_u32_leb(sec_mem, 1);
+    bb_write_u8(sec_mem, 0x01); // has max
+    wasm_write_u32_leb(sec_mem, min_pages);
+    wasm_write_u32_leb(sec_mem, max_pages);
     wasm_write_section(out, 5, sec_mem);
 
-    // 5. Section 7: Export Section
-    // Export "memory" (kind 2, index 0)
-    // Export each function (kind 0, index i)
+    // 7. Section 6: Global Section (mutable i32 global 0 = __heap_ptr)
+    let sec_global = bb_new(64);
+    wasm_write_u32_leb(sec_global, 1);
+    bb_write_u8(sec_global, 0x7F); // i32
+    bb_write_u8(sec_global, 0x01); // mutable
+    bb_write_u8(sec_global, 0x41); // i32.const
+    wasm_write_i64_leb(sec_global, heap_init);
+    bb_write_u8(sec_global, 0x0B); // end
+    wasm_write_section(out, 6, sec_global);
+
+    // 8. Section 7: Export Section
+    let export_count = 1 + num_funcs;
+    if has_main { export_count = export_count + 1; }
     let sec_export = bb_new(512);
-    wasm_write_u32_leb(sec_export, num_funcs + 1);
+    wasm_write_u32_leb(sec_export, export_count);
 
     // Export memory
     let mem_name = "memory";
     wasm_write_u32_leb(sec_export, str_len(mem_name));
     bb_write_str(sec_export, mem_name);
-    bb_write_u8(sec_export, 0x02); // kind: memory
-    wasm_write_u32_leb(sec_export, 0); // index: 0
+    bb_write_u8(sec_export, 0x02);
+    wasm_write_u32_leb(sec_export, 0);
 
-    // Export functions
+    // Export user functions (shifted by num_imports)
     let fn_idx: i64 = 0;
     fn_cur = ir_ctx.funcs_head;
     while fn_cur != nil {
@@ -146,191 +1558,80 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
         }
         wasm_write_u32_leb(sec_export, str_len(export_name));
         bb_write_str(sec_export, export_name);
-        bb_write_u8(sec_export, 0x00); // kind: func
-        wasm_write_u32_leb(sec_export, fn_idx);
-
+        bb_write_u8(sec_export, 0x00);
+        wasm_write_u32_leb(sec_export, fn_idx + num_imports);
         fn_idx = fn_idx + 1;
         fn_cur = fn_cur.next;
     }
+
+    // Export _start if main exists
+    if has_main {
+        let start_name = "_start";
+        wasm_write_u32_leb(sec_export, str_len(start_name));
+        bb_write_str(sec_export, start_name);
+        bb_write_u8(sec_export, 0x00);
+        wasm_write_u32_leb(sec_export, start_fn_idx);
+    }
     wasm_write_section(out, 7, sec_export);
 
-    // 6. Section 10: Code Section
+    // 9. Section 9: Element Section (if indirect calls exist)
+    if has_indirect {
+        let sec_elem = bb_new(256);
+        wasm_write_u32_leb(sec_elem, 1); // 1 segment
+        wasm_write_u32_leb(sec_elem, 0); // table 0
+        bb_write_u8(sec_elem, 0x41);     // i32.const
+        wasm_write_i64_leb(sec_elem, num_imports);
+        bb_write_u8(sec_elem, 0x0B);     // end
+        wasm_write_u32_leb(sec_elem, num_funcs);
+        let ei: i64 = 0;
+        while ei < num_funcs {
+            wasm_write_u32_leb(sec_elem, num_imports + ei);
+            ei = ei + 1;
+        }
+        wasm_write_section(out, 9, sec_elem);
+    }
+
+    // 10. Section 10: Code Section
     let sec_code = bb_new(4096);
-    wasm_write_u32_leb(sec_code, num_funcs);
+    wasm_write_u32_leb(sec_code, num_defined_funcs);
 
     fn_cur = ir_ctx.funcs_head;
     while fn_cur != nil {
-        let fn_body = bb_new(512);
-
-        // Locals vector: allocate locals for registers beyond parameters
-        let extra_locals = fn_cur.max_local - fn_cur.param_count;
-        if extra_locals < 0 { extra_locals = 0; }
-        if extra_locals > 0 {
-            wasm_write_u32_leb(fn_body, 1); // 1 local entry
-            wasm_write_u32_leb(fn_body, extra_locals); // count
-            bb_write_u8(fn_body, 0x7E); // i64 type
-        } else {
-            wasm_write_u32_leb(fn_body, 0);
-        }
-
-        // Emit instructions
-        let inst = fn_cur.inst_head;
-        while inst != nil {
-            if inst.op == 8 || inst.op == 10 { // IR_OP_CONST_INT / IR_OP_CONST_BOOL
-                bb_write_u8(fn_body, 0x42); // i64.const
-                wasm_write_i64_leb(fn_body, inst.int_val);
-                bb_write_u8(fn_body, 0x21); // local.set
-                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
-            } else if inst.op == 7 { // IR_OP_COPY
-                bb_write_u8(fn_body, 0x20); // local.get
-                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
-                bb_write_u8(fn_body, 0x21); // local.set
-                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
-            } else if inst.op == 11 { // IR_OP_BIN_OP
-                bb_write_u8(fn_body, 0x20); // local.get src1
-                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
-                bb_write_u8(fn_body, 0x20); // local.get src2
-                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src2));
-
-                let op_s = inst.str_val;
-                if str_eq(op_s, "+") {
-                    bb_write_u8(fn_body, 0x7C); // i64.add
-                } else if str_eq(op_s, "-") {
-                    bb_write_u8(fn_body, 0x7D); // i64.sub
-                } else if str_eq(op_s, "*") {
-                    bb_write_u8(fn_body, 0x7E); // i64.mul
-                } else if str_eq(op_s, "/") {
-                    bb_write_u8(fn_body, 0x7F); // i64.div_s
-                } else if str_eq(op_s, "%") {
-                    bb_write_u8(fn_body, 0x81); // i64.rem_s
-                } else if str_eq(op_s, "&&") {
-                    bb_write_u8(fn_body, 0x83); // i64.and
-                } else if str_eq(op_s, "||") {
-                    bb_write_u8(fn_body, 0x84); // i64.or
-                } else if str_eq(op_s, "==") {
-                    bb_write_u8(fn_body, 0x51); // i64.eq
-                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
-                } else if str_eq(op_s, "!=") {
-                    bb_write_u8(fn_body, 0x52); // i64.ne
-                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
-                } else if str_eq(op_s, "<") {
-                    bb_write_u8(fn_body, 0x53); // i64.lt_s
-                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
-                } else if str_eq(op_s, "<=") {
-                    bb_write_u8(fn_body, 0x57); // i64.le_s
-                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
-                } else if str_eq(op_s, ">") {
-                    bb_write_u8(fn_body, 0x55); // i64.gt_s
-                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
-                } else if str_eq(op_s, ">=") {
-                    bb_write_u8(fn_body, 0x59); // i64.ge_s
-                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
-                } else {
-                    bb_write_u8(fn_body, 0x7C); // fallback i64.add
-                }
-
-                bb_write_u8(fn_body, 0x21); // local.set dest
-                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
-            } else if inst.op == 12 { // IR_OP_UN_OP
-                if str_eq(inst.str_val, "-") {
-                    bb_write_u8(fn_body, 0x42); // i64.const 0
-                    wasm_write_i64_leb(fn_body, 0);
-                    bb_write_u8(fn_body, 0x20); // local.get src1
-                    wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
-                    bb_write_u8(fn_body, 0x7D); // i64.sub
-                } else if str_eq(inst.str_val, "!") {
-                    bb_write_u8(fn_body, 0x20); // local.get src1
-                    wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
-                    bb_write_u8(fn_body, 0x50); // i64.eqz
-                    bb_write_u8(fn_body, 0xAD); // i64.extend_i32_u
-                } else {
-                    bb_write_u8(fn_body, 0x20); // local.get src1
-                    wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
-                }
-                bb_write_u8(fn_body, 0x21); // local.set dest
-                wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
-            } else if inst.op == 13 { // IR_OP_CALL
-                let callee_idx = wasm_find_func_index(ir_ctx, inst.str_val);
-                if callee_idx >= 0 {
-                    if inst.arg_count >= 1 {
-                        bb_write_u8(fn_body, 0x20);
-                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
-                    }
-                    if inst.arg_count >= 2 {
-                        bb_write_u8(fn_body, 0x20);
-                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src2));
-                    }
-                    if inst.arg_count >= 3 {
-                        bb_write_u8(fn_body, 0x20);
-                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.offset));
-                    }
-                    if inst.arg_count >= 4 {
-                        bb_write_u8(fn_body, 0x20);
-                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.int_val));
-                    }
-                    if inst.arg_count >= 5 {
-                        bb_write_u8(fn_body, 0x20);
-                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.extra));
-                    }
-                    bb_write_u8(fn_body, 0x10); // call
-                    wasm_write_u32_leb(fn_body, callee_idx);
-                    if inst.dest > 0 {
-                        bb_write_u8(fn_body, 0x21); // local.set
-                        wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
-                    } else {
-                        bb_write_u8(fn_body, 0x1A); // drop
-                    }
-                } else if inst.dest > 0 {
-                    bb_write_u8(fn_body, 0x42); // i64.const 0
-                    wasm_write_i64_leb(fn_body, 0);
-                    bb_write_u8(fn_body, 0x21); // local.set
-                    wasm_write_u32_leb(fn_body, wasm_local_idx(inst.dest));
-                }
-            } else if inst.op == 17 { // IR_OP_RETURN
-                if inst.src1 > 0 {
-                    bb_write_u8(fn_body, 0x20); // local.get
-                    wasm_write_u32_leb(fn_body, wasm_local_idx(inst.src1));
-                } else {
-                    bb_write_u8(fn_body, 0x42); // i64.const 0
-                    wasm_write_i64_leb(fn_body, 0);
-                }
-                bb_write_u8(fn_body, 0x0F); // return
-            }
-
-            inst = inst.next;
-        }
-
-        // Implicit return if needed
-        bb_write_u8(fn_body, 0x42); // i64.const 0
-        wasm_write_i64_leb(fn_body, 0);
-        bb_write_u8(fn_body, 0x0B); // end opcode
-
-        // Write function body size and bytes to sec_code
-        wasm_write_u32_leb(sec_code, fn_body.size);
-        bb_write_bytes(sec_code, fn_body.data, fn_body.size);
-
+        wasm_emit_function_body(wctx, sec_code, fn_cur);
         fn_cur = fn_cur.next;
+    }
+
+    if has_alloc {
+        wasm_emit_alloc_helper(sec_code);
+    }
+    if has_print {
+        wasm_emit_wasi_print_str(sec_code);
+        wasm_emit_wasi_print_i64(sec_code);
+        wasm_emit_wasi_print_bool(sec_code);
+    }
+    if has_main {
+        wasm_emit_start_fn(sec_code, main_idx + num_imports, main_param_count);
     }
     wasm_write_section(out, 10, sec_code);
 
-    // 7. Section 11: Data Section (embed string literals)
+    // 11. Section 11: Data Section (embed string literals at base offset 1024)
     if ir_ctx.strings_head != nil {
         let sec_data = bb_new(1024);
         wasm_write_u32_leb(sec_data, 1); // 1 segment
         bb_write_u8(sec_data, 0x00);     // active segment in memory 0
         bb_write_u8(sec_data, 0x41);     // i32.const offset
-        wasm_write_u32_leb(sec_data, 1024); // base offset 1024
+        wasm_write_i64_leb(sec_data, 1024);
         bb_write_u8(sec_data, 0x0B);     // end
 
-        let total_str_bytes = bb_new(512);
-        let sc = ir_ctx.strings_head;
+        let str_data = bb_new(512);
+        sc = ir_ctx.strings_head;
         while sc != nil {
-            bb_write_str(total_str_bytes, sc.val);
-            bb_write_u8(total_str_bytes, 0);
+            bb_write_str(str_data, sc.val);
+            bb_write_u8(str_data, 0);
             sc = sc.next;
         }
-        wasm_write_u32_leb(sec_data, total_str_bytes.size);
-        bb_write_bytes(sec_data, total_str_bytes.data, total_str_bytes.size);
+        wasm_write_u32_leb(sec_data, str_data.size);
+        bb_write_bytes(sec_data, str_data.data, str_data.size);
 
         wasm_write_section(out, 11, sec_data);
     }

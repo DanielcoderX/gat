@@ -1,0 +1,169 @@
+// Black-box acceptance test: Multi-thread atomic ARC (strong_retain/release, weak_retain/release,
+// strong_retain_if_nonzero / weak_upgrade), exact refcounts, deinit, zero premature free.
+
+import "std/thread.gat";
+import "std/weak.gat";
+
+class ArcTarget {
+    magic: i64;
+    deinit_flag_ptr: raw i64;
+
+    deinit {
+        if self.deinit_flag_ptr != nil {
+            self.deinit_flag_ptr[0] = self.deinit_flag_ptr[0] + 1;
+        }
+    }
+}
+
+struct ArcWorkerArg {
+    obj_ptr: raw i8;
+    iters: i64;
+    upgrade_ok_count: raw i64;
+}
+
+fn arc_stress_worker(arg: raw ArcWorkerArg) {
+    let i: i64 = 0;
+    while i < arg.iters {
+        strong_retain(arg.obj_ptr);
+        weak_retain(arg.obj_ptr);
+        let ok = strong_retain_if_nonzero(arg.obj_ptr);
+        if ok {
+            arg.upgrade_ok_count[0] = arg.upgrade_ok_count[0] + 1;
+            strong_release(arg.obj_ptr);
+        }
+        weak_release(arg.obj_ptr);
+        strong_release(arg.obj_ptr);
+        i = i + 1;
+    }
+}
+
+struct RaceWorkerArg {
+    obj_ptr: raw i8;
+    iters: i64;
+    resurrect_err: raw i64;
+}
+
+fn weak_race_worker(arg: raw RaceWorkerArg) {
+    let i: i64 = 0;
+    while i < arg.iters {
+        if strong_retain_if_nonzero(arg.obj_ptr) {
+            // If retained while alive, strong_count MUST be >= 1; release cleanly
+            if strong_count(arg.obj_ptr) <= 0 {
+                arg.resurrect_err[0] = arg.resurrect_err[0] + 1;
+            }
+            strong_release(arg.obj_ptr);
+        }
+        i = i + 1;
+    }
+}
+
+fn main() -> i64 {
+    let deinit_mem: raw i8 = alloc_mem(8);
+    let deinit_flag: raw i64 = deinit_mem;
+    deinit_flag[0] = 0;
+
+    // Keep one explicit strong_retain on raw pointer while dropping/controlling lifetime explicitly
+    let obj = new ArcTarget { magic: 12345, deinit_flag_ptr: deinit_flag };
+    let raw_obj: raw i8 = obj;
+    strong_retain(raw_obj);
+
+    let iters: i64 = 20000;
+    let cnt0: raw i8 = alloc_mem(8);
+    let cnt1: raw i8 = alloc_mem(8);
+    let cnt2: raw i8 = alloc_mem(8);
+    let cnt3: raw i8 = alloc_mem(8);
+    let c0: raw i64 = cnt0; c0[0] = 0;
+    let c1: raw i64 = cnt1; c1[0] = 0;
+    let c2: raw i64 = cnt2; c2[0] = 0;
+    let c3: raw i64 = cnt3; c3[0] = 0;
+
+    let a0_mem: raw i8 = alloc_mem(32); let a0: raw ArcWorkerArg = a0_mem;
+    a0.obj_ptr = raw_obj; a0.iters = iters; a0.upgrade_ok_count = c0;
+    let a1_mem: raw i8 = alloc_mem(32); let a1: raw ArcWorkerArg = a1_mem;
+    a1.obj_ptr = raw_obj; a1.iters = iters; a1.upgrade_ok_count = c1;
+    let a2_mem: raw i8 = alloc_mem(32); let a2: raw ArcWorkerArg = a2_mem;
+    a2.obj_ptr = raw_obj; a2.iters = iters; a2.upgrade_ok_count = c2;
+    let a3_mem: raw i8 = alloc_mem(32); let a3: raw ArcWorkerArg = a3_mem;
+    a3.obj_ptr = raw_obj; a3.iters = iters; a3.upgrade_ok_count = c3;
+
+    let t0 = thread_spawn(arc_stress_worker, a0);
+    let t1 = thread_spawn(arc_stress_worker, a1);
+    let t2 = thread_spawn(arc_stress_worker, a2);
+    let t3 = thread_spawn(arc_stress_worker, a3);
+
+    thread_join(t0);
+    thread_join(t1);
+    thread_join(t2);
+    thread_join(t3);
+
+    // Must not have freed prematurely; all 4 * iters upgrades succeeded; exact counts restored
+    if deinit_flag[0] != 0 {
+        print("FAIL premature deinit: ", deinit_flag[0], "\n");
+        return 1;
+    }
+    if c0[0] != iters || c1[0] != iters || c2[0] != iters || c3[0] != iters {
+        print("FAIL upgrade counts: ", c0[0], " ", c1[0], " ", c2[0], " ", c3[0], "\n");
+        return 1;
+    }
+    let sc = strong_count(raw_obj);
+    let wc = weak_count(raw_obj);
+    if sc < 1 || wc != 0 {
+        print("FAIL refcounts post-stress: strong=", sc, " weak=", wc, "\n");
+        return 1;
+    }
+
+    // Test concurrent strong_retain_if_nonzero vs final strong_release (two-tier weak_count keeps header valid)
+    let err_mem: raw i8 = alloc_mem(8);
+    let err_ptr: raw i64 = err_mem;
+    err_ptr[0] = 0;
+
+    weak_retain(raw_obj); // keep allocation header alive while strong_count drops to 0
+    let rarg_mem: raw i8 = alloc_mem(32);
+    let rarg: raw RaceWorkerArg = rarg_mem;
+    rarg.obj_ptr = raw_obj;
+    rarg.iters = 5000;
+    rarg.resurrect_err = err_ptr;
+
+    let rt0 = thread_spawn(weak_race_worker, rarg);
+    let rt1 = thread_spawn(weak_race_worker, rarg);
+
+    // Drop main's strong references while workers are probing strong_retain_if_nonzero
+    obj = nil;
+    strong_release(raw_obj);
+    // Wait until strong_count reaches 1 (only our manual strong_retain)
+    while strong_count(raw_obj) > 1 {
+        // spin briefly until any in-flight worker releases
+    }
+    strong_release(raw_obj);
+
+    thread_join(rt0);
+    thread_join(rt1);
+
+    if err_ptr[0] != 0 {
+        print("FAIL resurrection error\n");
+        return 1;
+    }
+    if deinit_flag[0] != 1 {
+        print("FAIL expected deinit_flag == 1, got ", deinit_flag[0], "\n");
+        return 1;
+    }
+    if strong_retain_if_nonzero(raw_obj) {
+        print("FAIL strong_retain_if_nonzero succeeded on dead object\n");
+        return 1;
+    }
+    if strong_count(raw_obj) != 0 {
+        print("FAIL expected strong_count == 0 after deinit\n");
+        return 1;
+    }
+
+    // Final weak_release triggers second-tier free
+    weak_release(raw_obj);
+
+    free_mem(deinit_mem);
+    free_mem(cnt0); free_mem(cnt1); free_mem(cnt2); free_mem(cnt3);
+    free_mem(a0_mem); free_mem(a1_mem); free_mem(a2_mem); free_mem(a3_mem);
+    free_mem(err_mem); free_mem(rarg_mem);
+
+    print("[PASS] test_arc_threads\n");
+    return 0;
+}

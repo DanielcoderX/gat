@@ -69,10 +69,86 @@ fn cg_a64_local_offset(val_id: i64) -> i64 {
     return val_id * 8 + 16;
 }
 
-fn cg_a64_load_local(cg: CodeGen, rd: i64, val_id: i64) {
+fn cg_a64_patch_u32(code: ByteBuffer, off: i64, inst: i64) {
+    let u = inst;
+    if u < 0 {
+        u = u + 65536 * 65536;
+    }
+    let p: raw i8 = code.data;
+    p[off + 0] = u % 256;
+    p[off + 1] = (u / 256) % 256;
+    p[off + 2] = (u / 65536) % 256;
+    p[off + 3] = (u / 16777216) % 256;
+}
+
+fn cg_a64_patch_b_cond(code: ByteBuffer, inst_off: i64, cond: i64) {
+    let diff = (code.size - inst_off) / 4;
+    let off = diff;
+    if off < 0 { off = off + 524288; }
+    off = off % 524288;
+    cg_a64_patch_u32(code, inst_off, 1409286144 + (off * 32) + cond);
+}
+
+fn cg_a64_patch_b(code: ByteBuffer, inst_off: i64) {
+    let diff = (code.size - inst_off) / 4;
+    let off = diff;
+    if off < 0 { off = off + 67108864; }
+    off = off % 67108864;
+    cg_a64_patch_u32(code, inst_off, 335544320 + off);
+}
+
+fn cg_a64_patch_cbz(code: ByteBuffer, inst_off: i64, rt: i64) {
+    let diff = (code.size - inst_off) / 4;
+    let off = diff;
+    if off < 0 { off = off + 524288; }
+    off = off % 524288;
+    cg_a64_patch_u32(code, inst_off, 3019898880 + (off * 32) + rt);
+}
+
+fn cg_a64_patch_cbnz(code: ByteBuffer, inst_off: i64, rt: i64) {
+    let diff = (code.size - inst_off) / 4;
+    let off = diff;
+    if off < 0 { off = off + 524288; }
+    off = off % 524288;
+    cg_a64_patch_u32(code, inst_off, 3036676096 + (off * 32) + rt);
+}
+
+fn cg_a64_is_reg_used(mask: i64, r: i64) -> bool {
+    let p = ra_pow2(r);
+    return ((mask / p) % 2) == 1;
+}
+
+fn cg_a64_str_fp_off(cg: CodeGen, reg: i64, off: i64) {
+    if off < 32768 {
+        a64_str_imm(cg.code, reg, A64_FP, off);
+    } else {
+        a64_mov_imm(cg.code, A64_X15, off);
+        a64_add_reg(cg.code, A64_X15, A64_FP, A64_X15);
+        a64_str_imm(cg.code, reg, A64_X15, 0);
+    }
+}
+
+fn cg_a64_ldr_fp_off(cg: CodeGen, reg: i64, off: i64) {
+    if off < 32768 {
+        a64_ldr_imm(cg.code, reg, A64_FP, off);
+    } else {
+        a64_mov_imm(cg.code, A64_X15, off);
+        a64_add_reg(cg.code, A64_X15, A64_FP, A64_X15);
+        a64_ldr_imm(cg.code, reg, A64_X15, 0);
+    }
+}
+
+fn cg_a64_load_local_ra(cg: CodeGen, rd: i64, val_id: i64, ra: RegAllocResult) {
     if val_id == 0 {
         a64_mov_imm(cg.code, rd, 0);
         return;
+    }
+    if ra != nil {
+        let phys = ra.reg_map[val_id];
+        if phys >= 19 {
+            a64_mov_reg(cg.code, rd, phys);
+            return;
+        }
     }
     let off = cg_a64_local_offset(val_id);
     if off < 32768 {
@@ -84,20 +160,265 @@ fn cg_a64_load_local(cg: CodeGen, rd: i64, val_id: i64) {
     }
 }
 
-fn cg_a64_store_local(cg: CodeGen, rd: i64, val_id: i64) {
+fn cg_a64_store_local_ra(cg: CodeGen, rs: i64, val_id: i64, ra: RegAllocResult) {
     if val_id == 0 { return; }
+    if ra != nil {
+        let phys = ra.reg_map[val_id];
+        if phys >= 19 {
+            a64_mov_reg(cg.code, phys, rs);
+            return;
+        }
+    }
     let off = cg_a64_local_offset(val_id);
     if off < 32768 {
-        a64_str_imm(cg.code, rd, A64_FP, off);
+        a64_str_imm(cg.code, rs, A64_FP, off);
     } else {
         a64_mov_imm(cg.code, A64_X15, off);
         a64_add_reg(cg.code, A64_X15, A64_FP, A64_X15);
-        a64_str_imm(cg.code, rd, A64_X15, 0);
+        a64_str_imm(cg.code, rs, A64_X15, 0);
     }
 }
 
-// ----------------------------------------------------------------------------
-// AArch64 Runtime Helpers (Linux Syscalls)
+fn cg_a64_load_local(cg: CodeGen, rd: i64, val_id: i64) {
+    cg_a64_load_local_ra(cg, rd, val_id, nil);
+}
+
+fn cg_a64_store_local(cg: CodeGen, rs: i64, val_id: i64) {
+    cg_a64_store_local_ra(cg, rs, val_id, nil);
+}
+
+fn cg_a64_load_fp_local(cg: CodeGen, fd: i64, val_id: i64, ra: RegAllocResult, is_f32: bool) {
+    if val_id == 0 {
+        a64_mov_imm(cg.code, A64_X15, 0);
+        if is_f32 {
+            a64_fmov_s_w(cg.code, fd, A64_X15);
+        } else {
+            a64_fmov_d_x(cg.code, fd, A64_X15);
+        }
+        return;
+    }
+    if ra != nil {
+        let phys = ra.reg_map[val_id];
+        if phys >= 19 {
+            if is_f32 {
+                a64_fmov_s_w(cg.code, fd, phys);
+            } else {
+                a64_fmov_d_x(cg.code, fd, phys);
+            }
+            return;
+        }
+    }
+    let off = cg_a64_local_offset(val_id);
+    if is_f32 {
+        if off < 16384 {
+            a64_ldr_s_imm(cg.code, fd, A64_FP, off);
+        } else {
+            a64_mov_imm(cg.code, A64_X15, off);
+            a64_add_reg(cg.code, A64_X15, A64_FP, A64_X15);
+            a64_ldr_s_imm(cg.code, fd, A64_X15, 0);
+        }
+    } else {
+        if off < 32768 {
+            a64_ldr_d_imm(cg.code, fd, A64_FP, off);
+        } else {
+            a64_mov_imm(cg.code, A64_X15, off);
+            a64_add_reg(cg.code, A64_X15, A64_FP, A64_X15);
+            a64_ldr_d_imm(cg.code, fd, A64_X15, 0);
+        }
+    }
+}
+
+fn cg_a64_store_fp_local(cg: CodeGen, fs: i64, val_id: i64, ra: RegAllocResult, is_f32: bool) {
+    if val_id == 0 { return; }
+    if ra != nil {
+        let phys = ra.reg_map[val_id];
+        if phys >= 19 {
+            if is_f32 {
+                a64_fmov_w_s(cg.code, phys, fs);
+            } else {
+                a64_fmov_x_d(cg.code, phys, fs);
+            }
+            return;
+        }
+    }
+    let off = cg_a64_local_offset(val_id);
+    if is_f32 {
+        if off < 16384 {
+            a64_str_s_imm(cg.code, fs, A64_FP, off);
+        } else {
+            a64_mov_imm(cg.code, A64_X15, off);
+            a64_add_reg(cg.code, A64_X15, A64_FP, A64_X15);
+            a64_str_s_imm(cg.code, fs, A64_X15, 0);
+        }
+    } else {
+        if off < 32768 {
+            a64_str_d_imm(cg.code, fs, A64_FP, off);
+        } else {
+            a64_mov_imm(cg.code, A64_X15, off);
+            a64_add_reg(cg.code, A64_X15, A64_FP, A64_X15);
+            a64_str_d_imm(cg.code, fs, A64_X15, 0);
+        }
+    }
+}
+
+fn cg_a64_inst_fc(inst: IRInst, idx: i64) -> i64 {
+    if idx < 0 { return 0; }
+    if idx < 8 {
+        return (inst.float_mask / ir_pow4(idx)) % 4;
+    }
+    let sub_idx = idx - 8;
+    if sub_idx >= 30 { return 0; }
+    return (inst.extra_float_mask / ir_pow4(sub_idx)) % 4;
+}
+
+fn cg_a64_param_fc(fn_obj: IRFunc, idx: i64) -> i64 {
+    if idx < 0 { return 0; }
+    if idx < 8 {
+        return (fn_obj.param_float_mask / ir_pow4(idx)) % 4;
+    }
+    let sub_idx = idx - 8;
+    if sub_idx >= 30 { return 0; }
+    return (fn_obj.param_extra_float_mask / ir_pow4(sub_idx)) % 4;
+}
+
+fn cg_a64_call_arg_val(inst: IRInst, idx: i64, is_indirect: bool) -> i64 {
+    if is_indirect {
+        if idx == 0 { return inst.src2; }
+        if idx == 1 { return inst.offset; }
+        if idx == 2 { return inst.int_val; }
+        if idx == 3 { return inst.extra; }
+    } else {
+        if idx == 0 { return inst.src1; }
+        if idx == 1 { return inst.src2; }
+        if idx == 2 { return inst.offset; }
+        if idx == 3 { return inst.int_val; }
+        if idx == 4 { return inst.extra; }
+    }
+    if inst.extra_args != nil {
+        return inst.extra_args[idx];
+    }
+    return 0;
+}
+
+fn cg_a64_emit_call_args(cg: CodeGen, inst: IRInst, is_indirect: bool, ra: RegAllocResult) -> i64 {
+    let gp_idx: i64 = 0;
+    let fp_idx: i64 = 0;
+    let stk_cnt: i64 = 0;
+    let i: i64 = 0;
+    while i < inst.arg_count {
+        let fc = cg_a64_inst_fc(inst, i);
+        if fc == 1 || fc == 2 {
+            if fp_idx < 8 {
+                fp_idx = fp_idx + 1;
+            } else {
+                stk_cnt = stk_cnt + 1;
+            }
+        } else {
+            if gp_idx < 8 {
+                gp_idx = gp_idx + 1;
+            } else {
+                stk_cnt = stk_cnt + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    let stk_bytes: i64 = 0;
+    if stk_cnt > 0 {
+        stk_bytes = align_val(stk_cnt * 8, 16);
+        if stk_bytes <= 4095 {
+            a64_sub_imm(cg.code, A64_SP, A64_SP, stk_bytes);
+        } else {
+            a64_mov_imm(cg.code, A64_X15, stk_bytes);
+            a64_sub_sp_reg(cg.code, A64_SP, A64_SP, A64_X15);
+        }
+
+        gp_idx = 0;
+        fp_idx = 0;
+        let slot: i64 = 0;
+        i = 0;
+        while i < inst.arg_count {
+            let fc = cg_a64_inst_fc(inst, i);
+            if fc == 1 {
+                if fp_idx < 8 {
+                    fp_idx = fp_idx + 1;
+                } else {
+                    let arg_v = cg_a64_call_arg_val(inst, i, is_indirect);
+                    cg_a64_load_fp_local(cg, 0, arg_v, ra, false);
+                    let s_off = slot * 8;
+                    if s_off < 32768 {
+                        a64_str_d_imm(cg.code, 0, A64_SP, s_off);
+                    } else {
+                        a64_mov_imm(cg.code, A64_X15, s_off);
+                        a64_add_sp_reg(cg.code, A64_X15, A64_SP, A64_X15);
+                        a64_str_d_imm(cg.code, 0, A64_X15, 0);
+                    }
+                    slot = slot + 1;
+                }
+            } else if fc == 2 {
+                if fp_idx < 8 {
+                    fp_idx = fp_idx + 1;
+                } else {
+                    let arg_v = cg_a64_call_arg_val(inst, i, is_indirect);
+                    cg_a64_load_fp_local(cg, 0, arg_v, ra, true);
+                    let s_off = slot * 8;
+                    if s_off < 16384 {
+                        a64_str_s_imm(cg.code, 0, A64_SP, s_off);
+                    } else {
+                        a64_mov_imm(cg.code, A64_X15, s_off);
+                        a64_add_sp_reg(cg.code, A64_X15, A64_SP, A64_X15);
+                        a64_str_s_imm(cg.code, 0, A64_X15, 0);
+                    }
+                    slot = slot + 1;
+                }
+            } else {
+                if gp_idx < 8 {
+                    gp_idx = gp_idx + 1;
+                } else {
+                    let arg_v = cg_a64_call_arg_val(inst, i, is_indirect);
+                    cg_a64_load_local_ra(cg, A64_X9, arg_v, ra);
+                    let s_off = slot * 8;
+                    if s_off < 32768 {
+                        a64_str_imm(cg.code, A64_X9, A64_SP, s_off);
+                    } else {
+                        a64_mov_imm(cg.code, A64_X15, s_off);
+                        a64_add_sp_reg(cg.code, A64_X15, A64_SP, A64_X15);
+                        a64_str_imm(cg.code, A64_X9, A64_X15, 0);
+                    }
+                    slot = slot + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    gp_idx = 0;
+    fp_idx = 0;
+    i = 0;
+    while i < inst.arg_count {
+        let fc = cg_a64_inst_fc(inst, i);
+        let arg_v = cg_a64_call_arg_val(inst, i, is_indirect);
+        if fc == 1 {
+            if fp_idx < 8 {
+                cg_a64_load_fp_local(cg, fp_idx, arg_v, ra, false);
+                fp_idx = fp_idx + 1;
+            }
+        } else if fc == 2 {
+            if fp_idx < 8 {
+                cg_a64_load_fp_local(cg, fp_idx, arg_v, ra, true);
+                fp_idx = fp_idx + 1;
+            }
+        } else {
+            if gp_idx < 8 {
+                cg_a64_load_local_ra(cg, gp_idx, arg_v, ra);
+                gp_idx = gp_idx + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    return stk_bytes;
+}
 // ----------------------------------------------------------------------------
 
 fn cg_arm64_emit_runtime(cg: CodeGen) {
@@ -546,75 +867,108 @@ fn cg_arm64_emit_runtime(cg: CodeGen) {
 
     // 15. __gat_retain(x0: ptr)
     cg_define_sym(cg, "__gat_retain");
-    a64_cmp_imm(cg.code, A64_X0, 0);
-    a64_b_cond(cg.code, A64_COND_EQ, 6);
+    let p_ret_null = cg.code.size;
+    a64_cbz(cg.code, A64_X0, 0);
     a64_sub_imm(cg.code, A64_X1, A64_X0, 24);       // header at ptr - 24
-    a64_ldr_imm(cg.code, A64_X2, A64_X1, 0);        // strong_count
+    let loop_ret = cg.code.size;
+    a64_ldaxr(cg.code, A64_X2, A64_X1);             // 0xC85FFC22
     a64_add_imm(cg.code, A64_X2, A64_X2, 1);
-    a64_str_imm(cg.code, A64_X2, A64_X1, 0);
+    a64_stlxr(cg.code, A64_X3, A64_X2, A64_X1);     // 0xC803FC22
+    a64_cbnz_w(cg.code, A64_X3, (loop_ret - cg.code.size) / 4);
+    cg_a64_patch_cbz(cg.code, p_ret_null, A64_X0);
+    a64_ret(cg.code, A64_LR);
+
+    // 15b. __gat_strong_retain_if_nonzero(x0: ptr) -> bool
+    cg_define_sym(cg, "__gat_strong_retain_if_nonzero");
+    let p_sr_null = cg.code.size;
+    a64_cbz(cg.code, A64_X0, 0);
+    a64_sub_imm(cg.code, A64_X1, A64_X0, 24);
+    let loop_sr = cg.code.size;
+    a64_ldaxr(cg.code, A64_X2, A64_X1);             // 0xC85FFC22
+    a64_cmp_imm(cg.code, A64_X2, 0);
+    let p_sr_zero = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_LE, 0);
+    a64_add_imm(cg.code, A64_X4, A64_X2, 1);
+    a64_stlxr(cg.code, A64_X3, A64_X4, A64_X1);     // 0xC803FC24
+    a64_cbnz_w(cg.code, A64_X3, (loop_sr - cg.code.size) / 4);
+    a64_mov_imm(cg.code, A64_X0, 1);
+    a64_ret(cg.code, A64_LR);
+    cg_a64_patch_b_cond(cg.code, p_sr_zero, A64_COND_LE);
+    a64_clrex(cg.code);
+    cg_a64_patch_cbz(cg.code, p_sr_null, A64_X0);
+    a64_mov_imm(cg.code, A64_X0, 0);
     a64_ret(cg.code, A64_LR);
 
     // 16. __gat_release(x0: ptr)
     cg_define_sym(cg, "__gat_release");
-    a64_cmp_imm(cg.code, A64_X0, 0);
-    a64_b_cond(cg.code, A64_COND_EQ, 18);
+    let p_rel_null = cg.code.size;
+    a64_cbz(cg.code, A64_X0, 0);
+    a64_sub_imm(cg.code, A64_X1, A64_X0, 24);
+    let loop_rel = cg.code.size;
+    a64_ldaxp(cg.code, A64_X2, A64_X5, A64_X1);     // X2 = strong, X5 = weak
+    a64_sub_imm(cg.code, A64_X2, A64_X2, 1);
+    a64_cmp_imm(cg.code, A64_X2, 0);
+    a64_b_cond(cg.code, A64_COND_NE, 2);
+    a64_add_imm(cg.code, A64_X5, A64_X5, 1);        // temporary weak pin during deinit
+    a64_stlxp(cg.code, A64_X3, A64_X2, A64_X5, A64_X1);
+    a64_cbnz_w(cg.code, A64_X3, (loop_rel - cg.code.size) / 4);
+    let p_rel_s_nz = cg.code.size;
+    a64_cbnz(cg.code, A64_X2, 0);
+    // strong_count == 0: save FP, LR, X0; run __gat_deinit_dispatch(user_ptr); drop weak pin via __gat_weak_release
     a64_sub_imm(cg.code, A64_SP, A64_SP, 32);
     a64_str_imm(cg.code, A64_FP, A64_SP, 0);
     a64_str_imm(cg.code, A64_LR, A64_SP, 8);
-    a64_str_imm(cg.code, A64_X0, A64_SP, 16);
     a64_add_imm(cg.code, A64_FP, A64_SP, 0);
-
-    a64_sub_imm(cg.code, A64_X1, A64_X0, 24);
-    a64_ldr_imm(cg.code, A64_X2, A64_X1, 0);        // strong_count
-    a64_sub_imm(cg.code, A64_X2, A64_X2, 1);
-    a64_str_imm(cg.code, A64_X2, A64_X1, 0);
-    a64_cmp_imm(cg.code, A64_X2, 0);
-    a64_b_cond(cg.code, A64_COND_NE, 6);            // if > 0 done
-
-    // Free memory: ptr - 24
+    a64_str_imm(cg.code, A64_X0, A64_FP, 16);
+    cg_arm64_call_sym(cg, "__gat_deinit_dispatch");
     a64_ldr_imm(cg.code, A64_X0, A64_FP, 16);
-    a64_sub_imm(cg.code, A64_X0, A64_X0, 24);
-    cg_arm64_call_sym(cg, "__gat_free_mem");
-
+    cg_arm64_call_sym(cg, "__gat_weak_release");
     a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
     a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
     a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+    cg_a64_patch_cbz(cg.code, p_rel_null, A64_X0);
+    cg_a64_patch_cbnz(cg.code, p_rel_s_nz, A64_X2);
     a64_ret(cg.code, A64_LR);
 
     // 17. __gat_weak_retain(x0: ptr)
     cg_define_sym(cg, "__gat_weak_retain");
-    a64_cmp_imm(cg.code, A64_X0, 0);
-    a64_b_cond(cg.code, A64_COND_EQ, 6);
+    let p_wr_null = cg.code.size;
+    a64_cbz(cg.code, A64_X0, 0);
     a64_sub_imm(cg.code, A64_X1, A64_X0, 16);       // weak_count at ptr - 16
-    a64_ldr_imm(cg.code, A64_X2, A64_X1, 0);
+    let loop_wr = cg.code.size;
+    a64_ldaxr(cg.code, A64_X2, A64_X1);
     a64_add_imm(cg.code, A64_X2, A64_X2, 1);
-    a64_str_imm(cg.code, A64_X2, A64_X1, 0);
+    a64_stlxr(cg.code, A64_X3, A64_X2, A64_X1);
+    a64_cbnz_w(cg.code, A64_X3, (loop_wr - cg.code.size) / 4);
+    cg_a64_patch_cbz(cg.code, p_wr_null, A64_X0);
     a64_ret(cg.code, A64_LR);
 
     // 18. __gat_weak_release(x0: ptr)
     cg_define_sym(cg, "__gat_weak_release");
-    a64_cmp_imm(cg.code, A64_X0, 0);
-    a64_b_cond(cg.code, A64_COND_EQ, 18);
-    a64_sub_imm(cg.code, A64_SP, A64_SP, 32);
+    let p_wrel_null = cg.code.size;
+    a64_cbz(cg.code, A64_X0, 0);
+    a64_sub_imm(cg.code, A64_X1, A64_X0, 24);
+    let loop_wrel = cg.code.size;
+    a64_ldaxp(cg.code, A64_X2, A64_X5, A64_X1);     // X2 = strong, X5 = weak
+    a64_sub_imm(cg.code, A64_X5, A64_X5, 1);
+    a64_stlxp(cg.code, A64_X3, A64_X2, A64_X5, A64_X1);
+    a64_cbnz_w(cg.code, A64_X3, (loop_wrel - cg.code.size) / 4);
+    let p_wrel_w_nz = cg.code.size;
+    a64_cbnz(cg.code, A64_X5, 0);
+    let p_wrel_s_nz = cg.code.size;
+    a64_cbnz(cg.code, A64_X2, 0);
+    // Free memory: ptr - 24 (X1)
+    a64_sub_imm(cg.code, A64_SP, A64_SP, 16);
     a64_str_imm(cg.code, A64_FP, A64_SP, 0);
     a64_str_imm(cg.code, A64_LR, A64_SP, 8);
-    a64_str_imm(cg.code, A64_X0, A64_SP, 16);
-    a64_add_imm(cg.code, A64_FP, A64_SP, 0);
-
-    a64_sub_imm(cg.code, A64_X1, A64_X0, 16);
-    a64_ldr_imm(cg.code, A64_X2, A64_X1, 0);        // weak_count
-    a64_sub_imm(cg.code, A64_X2, A64_X2, 1);
-    a64_str_imm(cg.code, A64_X2, A64_X1, 0);
-    a64_cmp_imm(cg.code, A64_X2, 0);
-    a64_b_cond(cg.code, A64_COND_NE, 6);
-
-    a64_ldr_imm(cg.code, A64_X0, A64_FP, 16);
-    a64_sub_imm(cg.code, A64_X0, A64_X0, 24);
+    a64_mov_reg(cg.code, A64_X0, A64_X1);
     cg_arm64_call_sym(cg, "__gat_free_mem");
-
     a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
     a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
-    a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+    a64_add_imm(cg.code, A64_SP, A64_SP, 16);
+    cg_a64_patch_cbz(cg.code, p_wrel_null, A64_X0);
+    cg_a64_patch_cbnz(cg.code, p_wrel_w_nz, A64_X5);
+    cg_a64_patch_cbnz(cg.code, p_wrel_s_nz, A64_X2);
     a64_ret(cg.code, A64_LR);
 
     // 19. __gat_strong_count(x0: ptr) -> i64
@@ -624,7 +978,7 @@ fn cg_arm64_emit_runtime(cg: CodeGen) {
     a64_mov_imm(cg.code, A64_X0, 0);
     a64_ret(cg.code, A64_LR);
     a64_sub_imm(cg.code, A64_X1, A64_X0, 24);
-    a64_ldr_imm(cg.code, A64_X0, A64_X1, 0);
+    a64_ldar(cg.code, A64_X0, A64_X1);
     a64_ret(cg.code, A64_LR);
 
     // 20. __gat_weak_count(x0: ptr) -> i64
@@ -634,7 +988,7 @@ fn cg_arm64_emit_runtime(cg: CodeGen) {
     a64_mov_imm(cg.code, A64_X0, 0);
     a64_ret(cg.code, A64_LR);
     a64_sub_imm(cg.code, A64_X1, A64_X0, 16);
-    a64_ldr_imm(cg.code, A64_X0, A64_X1, 0);
+    a64_ldar(cg.code, A64_X0, A64_X1);
     a64_ret(cg.code, A64_LR);
 
     // 21. __gat_get_temp_dir() -> string
@@ -680,6 +1034,25 @@ fn cg_arm64_emit_runtime(cg: CodeGen) {
     a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
     a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
     a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+    a64_ret(cg.code, A64_LR);
+
+    // 22b. __gat_time_now() -> i64 (Unix epoch seconds)
+    cg_define_sym(cg, "__gat_time_now");
+    a64_sub_imm(cg.code, A64_SP, A64_SP, 16);
+    if target_is_macos(cg.target) {
+        a64_add_imm(cg.code, A64_X0, A64_SP, 0);    // tp = sp
+        a64_mov_imm(cg.code, A64_X1, 0);            // tzp = NULL
+        a64_mov_imm(cg.code, A64_X2, 0);
+        a64_mov_imm(cg.code, A64_X16, 116);         // sys_gettimeofday = 116 (Darwin)
+        a64_svc_darwin(cg.code);
+    } else {
+        a64_mov_imm(cg.code, A64_X0, 0);            // CLOCK_REALTIME = 0
+        a64_add_imm(cg.code, A64_X1, A64_SP, 0);    // tp = sp
+        a64_mov_imm(cg.code, A64_X8, 113);          // sys_clock_gettime = 113 (Linux)
+        a64_svc(cg.code);
+    }
+    a64_ldr_imm(cg.code, A64_X0, A64_SP, 0);        // tv_sec
+    a64_add_imm(cg.code, A64_SP, A64_SP, 16);
     a64_ret(cg.code, A64_LR);
 
     // 23. __gat_delete_file(x0: path) -> bool
@@ -732,7 +1105,7 @@ fn cg_arm64_emit_runtime(cg: CodeGen) {
         a64_mov_imm(cg.code, A64_X8, 62);
         a64_svc(cg.code);
     }
-    a64_mov_reg(cg.code, A64_X20, A64_X0); // size
+    a64_mov_reg(cg.code, A64_X10, A64_X0); // size (caller-saved X10)
     a64_mov_reg(cg.code, A64_X0, A64_X19);
     if target_is_macos(cg.target) {
         a64_mov_imm(cg.code, A64_X16, 6);
@@ -741,7 +1114,7 @@ fn cg_arm64_emit_runtime(cg: CodeGen) {
         a64_mov_imm(cg.code, A64_X8, 57);
         a64_svc(cg.code);
     }
-    a64_mov_reg(cg.code, A64_X0, A64_X20);
+    a64_mov_reg(cg.code, A64_X0, A64_X10);
     a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
     a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
     a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
@@ -987,9 +1360,39 @@ fn cg_arm64_emit_runtime(cg: CodeGen) {
         a64_svc(cg.code);
     }
 
-    // Networking Runtime (Linux ARM64 raw syscalls & macOS Apple Silicon Darwin syscalls)
+    // Networking, Thread, Float, and OS Sys Runtime Helpers
     cg_arm64_emit_net_runtime(cg);
     cg_arm64_emit_thread_runtime(cg);
+    cg_arm64_emit_float_runtime(cg);
+    cg_arm64_emit_sys_runtime(cg);
+}
+
+fn cg_arm64_emit_deinit_dispatch(cg: CodeGen, ir_ctx: IRContext) {
+    cg_define_sym(cg, "__gat_deinit_dispatch");
+    a64_sub_imm(cg.code, A64_X1, A64_X0, 8);
+    a64_ldr_imm(cg.code, A64_X9, A64_X1, 0);
+    if ir_ctx != nil && ir_ctx.tc != nil {
+        let ti = ir_ctx.tc.types_head;
+        while ti != nil {
+            if str_len(ti.deinit_fn) > 0 {
+                a64_mov_imm(cg.code, A64_X10, ti.type_id);
+                a64_cmp_reg(cg.code, A64_X9, A64_X10);
+                let p_skip = cg.code.size;
+                a64_b_cond(cg.code, A64_COND_NE, 0);
+                a64_sub_imm(cg.code, A64_SP, A64_SP, 16);
+                a64_str_imm(cg.code, A64_FP, A64_SP, 0);
+                a64_str_imm(cg.code, A64_LR, A64_SP, 8);
+                cg_arm64_call_sym(cg, ti.deinit_fn);
+                a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+                a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+                a64_add_imm(cg.code, A64_SP, A64_SP, 16);
+                a64_ret(cg.code, A64_LR);
+                cg_a64_patch_b_cond(cg.code, p_skip, A64_COND_NE);
+            }
+            ti = ti.next;
+        }
+    }
+    a64_ret(cg.code, A64_LR);
 }
 
 // ----------------------------------------------------------------------------
@@ -1207,51 +1610,81 @@ fn cg_arm64_emit_thread_runtime(cg: CodeGen) {
     if target_is_macos(cg.target) {
         a64_mov_imm(cg.code, A64_X16, 2); // sys_fork = 2 (Darwin)
         a64_svc_darwin(cg.code);
-        a64_b_cond(cg.code, A64_COND_CS, 14); // if error (Carry Set), jump to fail (+14 instructions)
+        let p_mac_fail = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_CS, 0);
         a64_cmp_imm(cg.code, A64_X1, 1);
-        a64_b_cond(cg.code, A64_COND_EQ, 7);  // if child (x1 == 1), jump to child (+7 instructions)
+        let p_mac_child = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_EQ, 0);
+        // Parent path:
+        a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+        a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+        a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
+        a64_ldr_imm(cg.code, A64_X20, A64_SP, 24);
+        a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+        a64_ret(cg.code, A64_LR);
+        // Child path:
+        cg_a64_patch_b_cond(cg.code, p_mac_child, A64_COND_EQ);
+        a64_mov_reg(cg.code, A64_X0, A64_X20);
+        a64_blr(cg.code, A64_X19);
+        a64_mov_imm(cg.code, A64_X0, 0);
+        a64_mov_imm(cg.code, A64_X16, 1);
+        a64_svc_darwin(cg.code);
+        // Fail path:
+        cg_a64_patch_b_cond(cg.code, p_mac_fail, A64_COND_CS);
+        a64_mov_imm(cg.code, A64_X0, 0 - 1);
+        a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+        a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+        a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
+        a64_ldr_imm(cg.code, A64_X20, A64_SP, 24);
+        a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+        a64_ret(cg.code, A64_LR);
     } else {
-        a64_mov_imm(cg.code, A64_X0, 17); // SIGCHLD = 17
-        a64_mov_imm(cg.code, A64_X1, 0);
+        // Linux AArch64: 64KB stack + CLONE_VM (0x40711 = 263953)
+        a64_mov_imm(cg.code, A64_X0, 65536);
+        cg_arm64_call_sym(cg, "__gat_alloc_mem");
+        let p_lin_alloc_fail = cg.code.size;
+        a64_cbz(cg.code, A64_X0, 0);
+        a64_mov_imm(cg.code, A64_X9, 65472);
+        a64_add_reg(cg.code, A64_X1, A64_X0, A64_X9);
+        a64_str_imm(cg.code, A64_X19, A64_X1, 16);
+        a64_str_imm(cg.code, A64_X20, A64_X1, 24);
+        a64_mov_imm(cg.code, A64_X0, 263953);
         a64_mov_imm(cg.code, A64_X2, 0);
         a64_mov_imm(cg.code, A64_X3, 0);
         a64_mov_imm(cg.code, A64_X4, 0);
-        a64_mov_imm(cg.code, A64_X8, 220); // sys_clone = 220 (Linux AArch64)
+        a64_mov_imm(cg.code, A64_X8, 220); // sys_clone = 220
         a64_svc(cg.code);
         a64_cmp_imm(cg.code, A64_X0, 0);
-        a64_b_cond(cg.code, A64_COND_LT, 13); // if error (x0 < 0), jump to fail (+13 instructions)
-        a64_b_cond(cg.code, A64_COND_EQ, 7);  // if child (x0 == 0), jump to child (+7 instructions)
-    }
-
-    // Parent path: x0 holds child pid (6 instructions)
-    a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
-    a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
-    a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
-    a64_ldr_imm(cg.code, A64_X20, A64_SP, 24);
-    a64_add_imm(cg.code, A64_SP, A64_SP, 32);
-    a64_ret(cg.code, A64_LR);
-
-    // Child path: (.Lchild) (5 instructions)
-    a64_mov_reg(cg.code, A64_X0, A64_X20); // x0 = arg
-    a64_blr(cg.code, A64_X19);             // call fn_ptr(arg)
-    a64_mov_imm(cg.code, A64_X0, 0);       // exit status 0
-    if target_is_macos(cg.target) {
-        a64_mov_imm(cg.code, A64_X16, 1);  // sys_exit = 1 (Darwin)
-        a64_svc_darwin(cg.code);
-    } else {
-        a64_mov_imm(cg.code, A64_X8, 94);  // sys_exit_group = 94 (Linux)
+        let p_lin_fail = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_LT, 0);
+        let p_lin_child = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_EQ, 0);
+        // Parent path:
+        a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+        a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+        a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
+        a64_ldr_imm(cg.code, A64_X20, A64_SP, 24);
+        a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+        a64_ret(cg.code, A64_LR);
+        // Child path (SP == child_stack):
+        cg_a64_patch_b_cond(cg.code, p_lin_child, A64_COND_EQ);
+        a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
+        a64_ldr_imm(cg.code, A64_X0, A64_SP, 24);
+        a64_blr(cg.code, A64_X19);
+        a64_mov_imm(cg.code, A64_X0, 0);
+        a64_mov_imm(cg.code, A64_X8, 93);  // sys_exit = 93
         a64_svc(cg.code);
+        // Fail path:
+        cg_a64_patch_cbz(cg.code, p_lin_alloc_fail, A64_X0);
+        cg_a64_patch_b_cond(cg.code, p_lin_fail, A64_COND_LT);
+        a64_mov_imm(cg.code, A64_X0, 0 - 1);
+        a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+        a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+        a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
+        a64_ldr_imm(cg.code, A64_X20, A64_SP, 24);
+        a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+        a64_ret(cg.code, A64_LR);
     }
-
-    // Fail path: return -1 (7 instructions)
-    a64_mov_imm(cg.code, A64_X0, 0 - 1);
-    a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
-    a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
-    a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
-    a64_ldr_imm(cg.code, A64_X20, A64_SP, 24);
-    a64_add_imm(cg.code, A64_SP, A64_SP, 32);
-    a64_ret(cg.code, A64_LR);
-
 
     // 2. __gat_thread_join(x0: handle)
     cg_define_sym(cg, "__gat_thread_join");
@@ -1260,15 +1693,15 @@ fn cg_arm64_emit_thread_runtime(cg: CodeGen) {
     a64_str_imm(cg.code, A64_LR, A64_SP, 8);
     a64_add_imm(cg.code, A64_FP, A64_SP, 0);
 
-    // wait4(child_pid, &status, 0, NULL)
     a64_add_imm(cg.code, A64_X1, A64_SP, 16); // &status
-    a64_mov_imm(cg.code, A64_X2, 0);          // options = 0
     a64_mov_imm(cg.code, A64_X3, 0);          // rusage = NULL
     if target_is_macos(cg.target) {
+        a64_mov_imm(cg.code, A64_X2, 0);      // options = 0
         a64_mov_imm(cg.code, A64_X16, 7);     // sys_wait4 = 7 (Darwin)
         a64_svc_darwin(cg.code);
     } else {
-        a64_mov_imm(cg.code, A64_X8, 61);     // sys_wait4 = 61 (Linux)
+        a64_mov_imm(cg.code, A64_X2, 1073741824); // __WALL = 0x40000000
+        a64_mov_imm(cg.code, A64_X8, 260);    // sys_wait4 = 260 (Linux AArch64)
         a64_svc(cg.code);
     }
     a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
@@ -1283,23 +1716,25 @@ fn cg_arm64_emit_thread_runtime(cg: CodeGen) {
 
     // 4. __gat_mutex_lock(x0: ptr)
     cg_define_sym(cg, "__gat_mutex_lock");
-    // .Lspin:
-    a64_emit(cg.code, 2287959041); // 0x885f7c01 (ldxr w1, [x0])
-    a64_emit(cg.code, 1895825471); // 0x7100003f (cmp w1, #0)
-    a64_emit(cg.code, 1409286305); // 0x540000a1 (b.ne +5 to yield)
-    a64_emit(cg.code, 1384120354); // 0x52800022 (mov w2, #1)
-    a64_emit(cg.code, 2281929730); // 0x88037c02 (stxr w3, w2, [x0])
-    a64_emit(cg.code, 1895825535); // 0x7100007f (cmp w3, #0)
-    a64_emit(cg.code, 1409286240); // 0x54000060 (b.eq +3 to ret)
-    // .Lwait:
-    a64_emit(cg.code, 3573751871); // 0xd503203f (yield)
-    a64_emit(cg.code, 402653176);  // 0x17fffff8 (b -8 to .Lspin)
-    // .Ldone:
+    let loop_ml = cg.code.size;
+    a64_ldaxr_w(cg.code, A64_X1, A64_X0);           // 0x885FFC01
+    a64_cmp_w_imm(cg.code, A64_X1, 0);              // 0x7100003F
+    let p_ml_busy = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_NE, 0);
+    a64_movz_w(cg.code, A64_X2, 1);                 // 0x52800022
+    a64_stlxr_w(cg.code, A64_X3, A64_X2, A64_X0);   // 0x8803FC02
+    a64_cmp_w_imm(cg.code, A64_X3, 0);              // 0x7100007F
+    let p_ml_done = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_EQ, 0);
+    cg_a64_patch_b_cond(cg.code, p_ml_busy, A64_COND_NE);
+    a64_emit(cg.code, 3573751871);                  // yield (0xd503203f)
+    a64_b(cg.code, (loop_ml - cg.code.size) / 4);
+    cg_a64_patch_b_cond(cg.code, p_ml_done, A64_COND_EQ);
     a64_ret(cg.code, A64_LR);
 
     // 5. __gat_mutex_unlock(x0: ptr)
     cg_define_sym(cg, "__gat_mutex_unlock");
-    a64_str_w_imm(cg.code, A64_XZR, A64_X0, 0); // [x0] = 0
+    a64_stlr_w(cg.code, A64_XZR, A64_X0);           // 0x889FFC1F
     a64_ret(cg.code, A64_LR);
 
     // 6. __gat_mutex_destroy(x0: ptr)
@@ -1372,15 +1807,1007 @@ fn cg_arm64_emit_thread_runtime(cg: CodeGen) {
 }
 
 // ----------------------------------------------------------------------------
+// AArch64 Scalar Float Runtime Helpers
+// ----------------------------------------------------------------------------
+
+fn cg_arm64_emit_float_runtime(cg: CodeGen) {
+    // 1. __gat_str_from_f64(d0: f64) -> x0 (string)
+    cg_define_sym(cg, "__gat_str_from_f64");
+    a64_sub_imm(cg.code, A64_SP, A64_SP, 208);
+    a64_str_imm(cg.code, A64_FP, A64_SP, 0);
+    a64_str_imm(cg.code, A64_LR, A64_SP, 8);
+    a64_str_imm(cg.code, A64_X19, A64_SP, 16);
+    a64_str_imm(cg.code, A64_X20, A64_SP, 24);
+    a64_str_imm(cg.code, A64_X21, A64_SP, 32);
+    a64_str_imm(cg.code, A64_X22, A64_SP, 40);
+    a64_add_imm(cg.code, A64_FP, A64_SP, 0);
+
+    a64_fmov_x_d(cg.code, A64_X9, 0);
+    a64_mov_imm(cg.code, A64_X19, 0);               // is_neg = 0
+    a64_cmp_imm(cg.code, A64_X9, 0);
+    let p_pos_sign = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_GE, 0);
+    a64_mov_imm(cg.code, A64_X19, 1);
+    cg_a64_patch_b_cond(cg.code, p_pos_sign, A64_COND_GE);
+
+    // Clear sign bit -> x11 = abs_bits
+    a64_mov_imm(cg.code, A64_X12, 1);
+    a64_lsl_reg(cg.code, A64_X11, A64_X9, A64_X12);
+    a64_lsr_reg(cg.code, A64_X11, A64_X11, A64_X12);
+
+    // Extract exp -> x13
+    a64_mov_imm(cg.code, A64_X12, 52);
+    a64_lsr_reg(cg.code, A64_X13, A64_X11, A64_X12);
+    a64_mov_imm(cg.code, A64_X12, 2047);
+    a64_cmp_reg(cg.code, A64_X13, A64_X12);
+    let p_not_inf_nan = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_NE, 0);
+
+    // exp == 2047: NaN or Inf
+    a64_mov_imm(cg.code, A64_X12, 12);
+    a64_lsl_reg(cg.code, A64_X14, A64_X11, A64_X12);
+    let p_is_inf = cg.code.size;
+    a64_cbz(cg.code, A64_X14, 0);
+    // "NaN"
+    a64_mov_imm(cg.code, A64_X0, 4);
+    cg_arm64_call_sym(cg, "__gat_alloc_mem");
+    a64_mov_imm(cg.code, A64_X9, 78);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 0);
+    a64_mov_imm(cg.code, A64_X9, 97);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 1);
+    a64_mov_imm(cg.code, A64_X9, 78);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 2);
+    a64_strb_imm(cg.code, A64_XZR, A64_X0, 3);
+    let p_ret_nan = cg.code.size;
+    a64_b(cg.code, 0);
+
+    cg_a64_patch_cbz(cg.code, p_is_inf, A64_X14);
+    let p_pos_inf = cg.code.size;
+    a64_cbz(cg.code, A64_X19, 0);
+    // "-Inf"
+    a64_mov_imm(cg.code, A64_X0, 5);
+    cg_arm64_call_sym(cg, "__gat_alloc_mem");
+    a64_mov_imm(cg.code, A64_X9, 45);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 0);
+    a64_mov_imm(cg.code, A64_X9, 73);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 1);
+    a64_mov_imm(cg.code, A64_X9, 110);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 2);
+    a64_mov_imm(cg.code, A64_X9, 102);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 3);
+    a64_strb_imm(cg.code, A64_XZR, A64_X0, 4);
+    let p_ret_ninf = cg.code.size;
+    a64_b(cg.code, 0);
+
+    cg_a64_patch_cbz(cg.code, p_pos_inf, A64_X19);
+    // "Inf"
+    a64_mov_imm(cg.code, A64_X0, 4);
+    cg_arm64_call_sym(cg, "__gat_alloc_mem");
+    a64_mov_imm(cg.code, A64_X9, 73);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 0);
+    a64_mov_imm(cg.code, A64_X9, 110);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 1);
+    a64_mov_imm(cg.code, A64_X9, 102);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 2);
+    a64_strb_imm(cg.code, A64_XZR, A64_X0, 3);
+    let p_ret_pinf = cg.code.size;
+    a64_b(cg.code, 0);
+
+    // Check +-0.0
+    cg_a64_patch_b_cond(cg.code, p_not_inf_nan, A64_COND_NE);
+    let p_nonzero = cg.code.size;
+    a64_cbnz(cg.code, A64_X11, 0);
+    let p_pos_zero = cg.code.size;
+    a64_cbz(cg.code, A64_X19, 0);
+    // "-0.0"
+    a64_mov_imm(cg.code, A64_X0, 5);
+    cg_arm64_call_sym(cg, "__gat_alloc_mem");
+    a64_mov_imm(cg.code, A64_X9, 45);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 0);
+    a64_mov_imm(cg.code, A64_X9, 48);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 1);
+    a64_mov_imm(cg.code, A64_X9, 46);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 2);
+    a64_mov_imm(cg.code, A64_X9, 48);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 3);
+    a64_strb_imm(cg.code, A64_XZR, A64_X0, 4);
+    let p_ret_nz = cg.code.size;
+    a64_b(cg.code, 0);
+
+    cg_a64_patch_cbz(cg.code, p_pos_zero, A64_X19);
+    // "0.0"
+    a64_mov_imm(cg.code, A64_X0, 4);
+    cg_arm64_call_sym(cg, "__gat_alloc_mem");
+    a64_mov_imm(cg.code, A64_X9, 48);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 0);
+    a64_mov_imm(cg.code, A64_X9, 46);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 1);
+    a64_mov_imm(cg.code, A64_X9, 48);
+    a64_strb_imm(cg.code, A64_X9, A64_X0, 2);
+    a64_strb_imm(cg.code, A64_XZR, A64_X0, 3);
+    let p_ret_pz = cg.code.size;
+    a64_b(cg.code, 0);
+
+    // Finite non-zero: d0 = abs(val)
+    cg_a64_patch_cbnz(cg.code, p_nonzero, A64_X11);
+    a64_fmov_d_x(cg.code, 0, A64_X11);
+    a64_mov_imm(cg.code, A64_X22, 0);               // exp10 = 0
+    // Check if d0 >= 1e15 (0x430C6BF526340000 = 4831352676172234752)
+    a64_mov_imm(cg.code, A64_X9, 4831352676172234752);
+    a64_fmov_d_x(cg.code, 1, A64_X9);
+    a64_fcmp_d(cg.code, 0, 1);
+    let p_normal_range = cg.code.size;
+    a64_b_cond(cg.code, 4, 0);                      // A64_COND_MI = 4
+    // Scale down >= 1e15 by 10.0 until < 10.0
+    a64_mov_imm(cg.code, A64_X9, 10);
+    a64_scvtf_d_x(cg.code, 1, A64_X9);
+    let loop_scale = cg.code.size;
+    a64_fcmp_d(cg.code, 0, 1);
+    let p_scale_done = cg.code.size;
+    a64_b_cond(cg.code, 4, 0);                      // A64_COND_MI = 4
+    a64_fdiv_d(cg.code, 0, 0, 1);
+    a64_add_imm(cg.code, A64_X22, A64_X22, 1);
+    a64_b(cg.code, (loop_scale - cg.code.size) / 4);
+
+    cg_a64_patch_b_cond(cg.code, p_normal_range, 4);
+    cg_a64_patch_b_cond(cg.code, p_scale_done, 4);
+
+    // int_part = X20, frac_int = X21 (6 digits)
+    a64_fcvtzs_x_d(cg.code, A64_X20, 0);
+    a64_scvtf_d_x(cg.code, 1, A64_X20);
+    a64_fsub_d(cg.code, 2, 0, 1);
+    a64_mov_imm(cg.code, A64_X9, 1000000);
+    a64_scvtf_d_x(cg.code, 3, A64_X9);
+    a64_fmul_d(cg.code, 2, 2, 3);
+    a64_mov_imm(cg.code, A64_X9, 4602678819172646912); // 0.5
+    a64_fmov_d_x(cg.code, 3, A64_X9);
+    a64_fadd_d(cg.code, 2, 2, 3);
+    a64_fcvtzs_x_d(cg.code, A64_X21, 2);
+    a64_cmp_imm(cg.code, A64_X21, 0);
+    let p_f_nonneg = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_GE, 0);
+    a64_mov_imm(cg.code, A64_X21, 0);
+    cg_a64_patch_b_cond(cg.code, p_f_nonneg, A64_COND_GE);
+
+    a64_mov_imm(cg.code, A64_X9, 1000000);
+    a64_cmp_reg(cg.code, A64_X21, A64_X9);
+    let p_no_carry = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_LT, 0);
+    a64_sub_reg(cg.code, A64_X21, A64_X21, A64_X9);
+    a64_add_imm(cg.code, A64_X20, A64_X20, 1);
+    cg_a64_patch_b_cond(cg.code, p_no_carry, A64_COND_LT);
+
+    // If scientific (X22 > 0) and int_part >= 10, normalize 10.0 -> 1.0 e+1
+    let p_no_sci_norm = cg.code.size;
+    a64_cbz(cg.code, A64_X22, 0);
+    a64_cmp_imm(cg.code, A64_X20, 10);
+    let p_no_sci_norm2 = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_LT, 0);
+    a64_mov_imm(cg.code, A64_X20, 1);
+    a64_mov_imm(cg.code, A64_X21, 0);
+    a64_add_imm(cg.code, A64_X22, A64_X22, 1);
+    cg_a64_patch_cbz(cg.code, p_no_sci_norm, A64_X22);
+    cg_a64_patch_b_cond(cg.code, p_no_sci_norm2, A64_COND_LT);
+
+    // Format into [FP + 64]
+    a64_add_imm(cg.code, A64_X10, A64_FP, 64);
+    a64_mov_reg(cg.code, A64_X11, A64_X10);
+    let p_skip_minus = cg.code.size;
+    a64_cbz(cg.code, A64_X19, 0);
+    a64_mov_imm(cg.code, A64_X9, 45);
+    a64_strb_imm(cg.code, A64_X9, A64_X11, 0);
+    a64_add_imm(cg.code, A64_X11, A64_X11, 1);
+    cg_a64_patch_cbz(cg.code, p_skip_minus, A64_X19);
+
+    // Format int_part (X20)
+    let p_int_nz = cg.code.size;
+    a64_cbnz(cg.code, A64_X20, 0);
+    a64_mov_imm(cg.code, A64_X9, 48);
+    a64_strb_imm(cg.code, A64_X9, A64_X11, 0);
+    a64_add_imm(cg.code, A64_X11, A64_X11, 1);
+    let p_int_done = cg.code.size;
+    a64_b(cg.code, 0);
+
+    cg_a64_patch_cbnz(cg.code, p_int_nz, A64_X20);
+    a64_add_imm(cg.code, A64_X12, A64_FP, 190);
+    a64_mov_imm(cg.code, A64_X13, 0);
+    a64_mov_imm(cg.code, A64_X14, 10);
+    let loop_int_dig = cg.code.size;
+    a64_udiv_reg(cg.code, A64_X15, A64_X20, A64_X14);
+    a64_mul_reg(cg.code, A64_X9, A64_X15, A64_X14);
+    a64_sub_reg(cg.code, A64_X9, A64_X20, A64_X9);
+    a64_add_imm(cg.code, A64_X9, A64_X9, 48);
+    a64_sub_imm(cg.code, A64_X12, A64_X12, 1);
+    a64_strb_imm(cg.code, A64_X9, A64_X12, 0);
+    a64_add_imm(cg.code, A64_X13, A64_X13, 1);
+    a64_mov_reg(cg.code, A64_X20, A64_X15);
+    a64_cbnz(cg.code, A64_X20, (loop_int_dig - cg.code.size) / 4);
+    a64_mov_imm(cg.code, A64_X9, 0);
+    let loop_cpy_int = cg.code.size;
+    a64_ldrb_idx(cg.code, A64_X15, A64_X12, A64_X9);
+    a64_strb_idx(cg.code, A64_X15, A64_X11, A64_X9);
+    a64_add_imm(cg.code, A64_X9, A64_X9, 1);
+    a64_cmp_reg(cg.code, A64_X9, A64_X13);
+    a64_b_cond(cg.code, A64_COND_LT, (loop_cpy_int - cg.code.size) / 4);
+    a64_add_reg(cg.code, A64_X11, A64_X11, A64_X13);
+
+    cg_a64_patch_b(cg.code, p_int_done);
+    // Write '.'
+    a64_mov_imm(cg.code, A64_X9, 46);
+    a64_strb_imm(cg.code, A64_X9, A64_X11, 0);
+    a64_add_imm(cg.code, A64_X11, A64_X11, 1);
+
+    // Format 6 frac digits of X21 into [FP+140..FP+145]
+    a64_add_imm(cg.code, A64_X12, A64_FP, 146);
+    a64_mov_imm(cg.code, A64_X13, 6);
+    a64_mov_imm(cg.code, A64_X14, 10);
+    let loop_frac_dig = cg.code.size;
+    a64_udiv_reg(cg.code, A64_X15, A64_X21, A64_X14);
+    a64_mul_reg(cg.code, A64_X9, A64_X15, A64_X14);
+    a64_sub_reg(cg.code, A64_X9, A64_X21, A64_X9);
+    a64_add_imm(cg.code, A64_X9, A64_X9, 48);
+    a64_sub_imm(cg.code, A64_X12, A64_X12, 1);
+    a64_strb_imm(cg.code, A64_X9, A64_X12, 0);
+    a64_mov_reg(cg.code, A64_X21, A64_X15);
+    a64_sub_imm(cg.code, A64_X13, A64_X13, 1);
+    a64_cbnz(cg.code, A64_X13, (loop_frac_dig - cg.code.size) / 4);
+
+    // Trim trailing '0' (keep at least 1 digit)
+    a64_add_imm(cg.code, A64_X12, A64_FP, 140);
+    a64_mov_imm(cg.code, A64_X13, 6);
+    let loop_trim = cg.code.size;
+    a64_cmp_imm(cg.code, A64_X13, 1);
+    let p_trim_done1 = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_LE, 0);
+    a64_sub_imm(cg.code, A64_X9, A64_X13, 1);
+    a64_ldrb_idx(cg.code, A64_X15, A64_X12, A64_X9);
+    a64_cmp_imm(cg.code, A64_X15, 48);
+    let p_trim_done2 = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_NE, 0);
+    a64_sub_imm(cg.code, A64_X13, A64_X13, 1);
+    a64_b(cg.code, (loop_trim - cg.code.size) / 4);
+
+    cg_a64_patch_b_cond(cg.code, p_trim_done1, A64_COND_LE);
+    cg_a64_patch_b_cond(cg.code, p_trim_done2, A64_COND_NE);
+    a64_mov_imm(cg.code, A64_X9, 0);
+    let loop_cpy_frac = cg.code.size;
+    a64_ldrb_idx(cg.code, A64_X15, A64_X12, A64_X9);
+    a64_strb_idx(cg.code, A64_X15, A64_X11, A64_X9);
+    a64_add_imm(cg.code, A64_X9, A64_X9, 1);
+    a64_cmp_reg(cg.code, A64_X9, A64_X13);
+    a64_b_cond(cg.code, A64_COND_LT, (loop_cpy_frac - cg.code.size) / 4);
+    a64_add_reg(cg.code, A64_X11, A64_X11, A64_X13);
+
+    // Optional scientific exponent e+N
+    let p_no_sci_exp = cg.code.size;
+    a64_cbz(cg.code, A64_X22, 0);
+    a64_mov_imm(cg.code, A64_X9, 101); // 'e'
+    a64_strb_imm(cg.code, A64_X9, A64_X11, 0);
+    a64_mov_imm(cg.code, A64_X9, 43);  // '+'
+    a64_strb_imm(cg.code, A64_X9, A64_X11, 1);
+    a64_add_imm(cg.code, A64_X11, A64_X11, 2);
+    a64_add_imm(cg.code, A64_X12, A64_FP, 190);
+    a64_mov_imm(cg.code, A64_X13, 0);
+    a64_mov_imm(cg.code, A64_X14, 10);
+    let loop_exp_dig = cg.code.size;
+    a64_udiv_reg(cg.code, A64_X15, A64_X22, A64_X14);
+    a64_mul_reg(cg.code, A64_X9, A64_X15, A64_X14);
+    a64_sub_reg(cg.code, A64_X9, A64_X22, A64_X9);
+    a64_add_imm(cg.code, A64_X9, A64_X9, 48);
+    a64_sub_imm(cg.code, A64_X12, A64_X12, 1);
+    a64_strb_imm(cg.code, A64_X9, A64_X12, 0);
+    a64_add_imm(cg.code, A64_X13, A64_X13, 1);
+    a64_mov_reg(cg.code, A64_X22, A64_X15);
+    a64_cbnz(cg.code, A64_X22, (loop_exp_dig - cg.code.size) / 4);
+    a64_mov_imm(cg.code, A64_X9, 0);
+    let loop_cpy_exp = cg.code.size;
+    a64_ldrb_idx(cg.code, A64_X15, A64_X12, A64_X9);
+    a64_strb_idx(cg.code, A64_X15, A64_X11, A64_X9);
+    a64_add_imm(cg.code, A64_X9, A64_X9, 1);
+    a64_cmp_reg(cg.code, A64_X9, A64_X13);
+    a64_b_cond(cg.code, A64_COND_LT, (loop_cpy_exp - cg.code.size) / 4);
+    a64_add_reg(cg.code, A64_X11, A64_X11, A64_X13);
+
+    cg_a64_patch_cbz(cg.code, p_no_sci_exp, A64_X22);
+    a64_strb_imm(cg.code, A64_XZR, A64_X11, 0);
+    a64_sub_reg(cg.code, A64_X20, A64_X11, A64_X10); // len
+    a64_add_imm(cg.code, A64_X0, A64_X20, 1);
+    cg_arm64_call_sym(cg, "__gat_alloc_mem");
+    a64_add_imm(cg.code, A64_X1, A64_FP, 64);
+    a64_mov_imm(cg.code, A64_X9, 0);
+    let loop_out_cpy = cg.code.size;
+    a64_ldrb_idx(cg.code, A64_X10, A64_X1, A64_X9);
+    a64_strb_idx(cg.code, A64_X10, A64_X0, A64_X9);
+    a64_add_imm(cg.code, A64_X9, A64_X9, 1);
+    a64_cmp_reg(cg.code, A64_X9, A64_X20);
+    a64_b_cond(cg.code, A64_COND_LE, (loop_out_cpy - cg.code.size) / 4);
+
+    cg_a64_patch_b(cg.code, p_ret_nan);
+    cg_a64_patch_b(cg.code, p_ret_ninf);
+    cg_a64_patch_b(cg.code, p_ret_pinf);
+    cg_a64_patch_b(cg.code, p_ret_nz);
+    cg_a64_patch_b(cg.code, p_ret_pz);
+    a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+    a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+    a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
+    a64_ldr_imm(cg.code, A64_X20, A64_SP, 24);
+    a64_ldr_imm(cg.code, A64_X21, A64_SP, 32);
+    a64_ldr_imm(cg.code, A64_X22, A64_SP, 40);
+    a64_add_imm(cg.code, A64_SP, A64_SP, 208);
+    a64_ret(cg.code, A64_LR);
+
+    // 2. __gat_str_from_f32(s0: f32) -> x0 (string)
+    cg_define_sym(cg, "__gat_str_from_f32");
+    a64_fcvt_d_s(cg.code, 0, 0);
+    cg_arm64_reloc(cg, "__gat_str_from_f64", 1, 335544320); // B __gat_str_from_f64
+
+    // 3. __gat_print_f64(d0: f64)
+    cg_define_sym(cg, "__gat_print_f64");
+    a64_sub_imm(cg.code, A64_SP, A64_SP, 32);
+    a64_str_imm(cg.code, A64_FP, A64_SP, 0);
+    a64_str_imm(cg.code, A64_LR, A64_SP, 8);
+    a64_str_imm(cg.code, A64_X19, A64_SP, 16);
+    a64_add_imm(cg.code, A64_FP, A64_SP, 0);
+    cg_arm64_call_sym(cg, "__gat_str_from_f64");
+    a64_mov_reg(cg.code, A64_X19, A64_X0);
+    cg_arm64_call_sym(cg, "__gat_print_str");
+    a64_mov_reg(cg.code, A64_X0, A64_X19);
+    cg_arm64_call_sym(cg, "__gat_free_mem");
+    a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+    a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+    a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
+    a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+    a64_ret(cg.code, A64_LR);
+
+    // 4. __gat_print_f32(s0: f32)
+    cg_define_sym(cg, "__gat_print_f32");
+    a64_fcvt_d_s(cg.code, 0, 0);
+    cg_arm64_reloc(cg, "__gat_print_f64", 1, 335544320); // B __gat_print_f64
+}
+
+// ----------------------------------------------------------------------------
+// AArch64 OS Poll, CSPRNG & FD I/O Runtime Helpers
+// ----------------------------------------------------------------------------
+
+fn cg_arm64_emit_sys_runtime(cg: CodeGen) {
+    // 1. __gat_event_poll_create() -> i64
+    cg_define_sym(cg, "__gat_event_poll_create");
+    if target_is_macos(cg.target) {
+        a64_mov_imm(cg.code, A64_X16, 362);         // sys_kqueue = 362 (Darwin)
+        a64_svc_darwin(cg.code);
+        a64_b_cond(cg.code, A64_COND_CC, 2);
+        a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
+    } else {
+        a64_mov_imm(cg.code, A64_X0, 0);
+        a64_mov_imm(cg.code, A64_X8, 20);           // sys_epoll_create1 = 20 (Linux AArch64)
+        a64_svc(cg.code);
+    }
+    a64_ret(cg.code, A64_LR);
+
+    // 2. __gat_event_poll_close(x0: poll_fd) -> i64
+    cg_define_sym(cg, "__gat_event_poll_close");
+    if target_is_macos(cg.target) {
+        a64_mov_imm(cg.code, A64_X16, 6);           // sys_close = 6 (Darwin)
+        a64_svc_darwin(cg.code);
+        a64_b_cond(cg.code, A64_COND_CC, 2);
+        a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
+    } else {
+        a64_mov_imm(cg.code, A64_X8, 57);           // sys_close = 57 (Linux AArch64)
+        a64_svc(cg.code);
+    }
+    a64_ret(cg.code, A64_LR);
+
+    // 3. __gat_fd_read(x0: fd, x1: buf, x2: len) -> i64
+    cg_define_sym(cg, "__gat_fd_read");
+    if target_is_macos(cg.target) {
+        a64_mov_imm(cg.code, A64_X16, 3);           // sys_read = 3 (Darwin)
+        a64_svc_darwin(cg.code);
+        a64_b_cond(cg.code, A64_COND_CC, 2);
+        a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
+    } else {
+        a64_mov_imm(cg.code, A64_X8, 63);           // sys_read = 63 (Linux AArch64)
+        a64_svc(cg.code);
+    }
+    a64_ret(cg.code, A64_LR);
+
+    // 4. __gat_fd_write(x0: fd, x1: buf, x2: len) -> i64
+    cg_define_sym(cg, "__gat_fd_write");
+    if target_is_macos(cg.target) {
+        a64_mov_imm(cg.code, A64_X16, 4);           // sys_write = 4 (Darwin)
+        a64_svc_darwin(cg.code);
+        a64_b_cond(cg.code, A64_COND_CC, 2);
+        a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
+    } else {
+        a64_mov_imm(cg.code, A64_X8, 64);           // sys_write = 64 (Linux AArch64)
+        a64_svc(cg.code);
+    }
+    a64_ret(cg.code, A64_LR);
+
+    // 5. __gat_crypto_random_bytes(x0: buf, x1: len) -> i64 (0 = ok, <0 = err)
+    cg_define_sym(cg, "__gat_crypto_random_bytes");
+    a64_sub_imm(cg.code, A64_SP, A64_SP, 48);
+    a64_str_imm(cg.code, A64_FP, A64_SP, 0);
+    a64_str_imm(cg.code, A64_LR, A64_SP, 8);
+    a64_str_imm(cg.code, A64_X19, A64_SP, 16);
+    a64_str_imm(cg.code, A64_X20, A64_SP, 24);
+    a64_str_imm(cg.code, A64_X21, A64_SP, 32);
+    a64_add_imm(cg.code, A64_FP, A64_SP, 0);
+    a64_mov_reg(cg.code, A64_X19, A64_X0);          // cur_buf
+    a64_mov_reg(cg.code, A64_X20, A64_X1);          // remaining
+
+    a64_cmp_imm(cg.code, A64_X20, 0);
+    let p_rng_ok0 = cg.code.size;
+    a64_b_cond(cg.code, A64_COND_LE, 0);
+
+    if target_is_macos(cg.target) {
+        let loop_ent = cg.code.size;
+        a64_mov_reg(cg.code, A64_X21, A64_X20);
+        a64_cmp_imm(cg.code, A64_X21, 256);
+        let p_chunk_ok = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_LE, 0);
+        a64_mov_imm(cg.code, A64_X21, 256);
+        cg_a64_patch_b_cond(cg.code, p_chunk_ok, A64_COND_LE);
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+        a64_mov_reg(cg.code, A64_X1, A64_X21);
+        a64_mov_imm(cg.code, A64_X16, 500);         // sys_getentropy = 500 (Darwin)
+        a64_svc_darwin(cg.code);
+        let p_ent_err = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_CS, 0);
+        a64_add_reg(cg.code, A64_X19, A64_X19, A64_X21);
+        a64_sub_reg(cg.code, A64_X20, A64_X20, A64_X21);
+        a64_cmp_imm(cg.code, A64_X20, 0);
+        a64_b_cond(cg.code, A64_COND_GT, (loop_ent - cg.code.size) / 4);
+        a64_mov_imm(cg.code, A64_X0, 0);
+        let p_ent_done = cg.code.size;
+        a64_b(cg.code, 0);
+
+        cg_a64_patch_b_cond(cg.code, p_ent_err, A64_COND_CS);
+        a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
+        let p_err_nz = cg.code.size;
+        a64_cbnz(cg.code, A64_X0, 0);
+        a64_mov_imm(cg.code, A64_X0, 0 - 1);
+        cg_a64_patch_cbnz(cg.code, p_err_nz, A64_X0);
+        cg_a64_patch_b(cg.code, p_ent_done);
+    } else {
+        let loop_gr = cg.code.size;
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+        a64_mov_reg(cg.code, A64_X1, A64_X20);
+        a64_mov_imm(cg.code, A64_X2, 0);
+        a64_mov_imm(cg.code, A64_X8, 278);          // sys_getrandom = 278 (Linux AArch64)
+        a64_svc(cg.code);
+        a64_cmp_imm(cg.code, A64_X0, 0);
+        let p_gr_pos = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GT, 0);
+        // Check -EINTR (-4)
+        a64_mov_imm(cg.code, A64_X9, 0 - 4);
+        a64_cmp_reg(cg.code, A64_X0, A64_X9);
+        a64_b_cond(cg.code, A64_COND_EQ, (loop_gr - cg.code.size) / 4);
+        let p_gr_err_nz = cg.code.size;
+        a64_cbnz(cg.code, A64_X0, 0);
+        a64_mov_imm(cg.code, A64_X0, 0 - 1);
+        cg_a64_patch_cbnz(cg.code, p_gr_err_nz, A64_X0);
+        let p_gr_fail = cg.code.size;
+        a64_b(cg.code, 0);
+
+        cg_a64_patch_b_cond(cg.code, p_gr_pos, A64_COND_GT);
+        a64_add_reg(cg.code, A64_X19, A64_X19, A64_X0);
+        a64_sub_reg(cg.code, A64_X20, A64_X20, A64_X0);
+        a64_cmp_imm(cg.code, A64_X20, 0);
+        a64_b_cond(cg.code, A64_COND_GT, (loop_gr - cg.code.size) / 4);
+        a64_mov_imm(cg.code, A64_X0, 0);
+        cg_a64_patch_b(cg.code, p_gr_fail);
+    }
+
+    let p_rng_ret = cg.code.size;
+    a64_b(cg.code, 0);
+    cg_a64_patch_b_cond(cg.code, p_rng_ok0, A64_COND_LE);
+    a64_mov_imm(cg.code, A64_X0, 0);
+    cg_a64_patch_b(cg.code, p_rng_ret);
+    a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+    a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+    a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
+    a64_ldr_imm(cg.code, A64_X20, A64_SP, 24);
+    a64_ldr_imm(cg.code, A64_X21, A64_SP, 32);
+    a64_add_imm(cg.code, A64_SP, A64_SP, 48);
+    a64_ret(cg.code, A64_LR);
+
+    // 6. __gat_event_poll_wait(x0: poll_fd, x1: fds_ptr, x2: events_ptr, x3: count, x4: timeout_ms) -> i64
+    cg_define_sym(cg, "__gat_event_poll_wait");
+    a64_sub_imm(cg.code, A64_SP, A64_SP, 160);
+    a64_str_imm(cg.code, A64_FP, A64_SP, 0);
+    a64_str_imm(cg.code, A64_LR, A64_SP, 8);
+    a64_str_imm(cg.code, A64_X19, A64_SP, 16);
+    a64_str_imm(cg.code, A64_X20, A64_SP, 24);
+    a64_str_imm(cg.code, A64_X21, A64_SP, 32);
+    a64_str_imm(cg.code, A64_X22, A64_SP, 40);
+    a64_str_imm(cg.code, A64_X23, A64_SP, 48);
+    a64_str_imm(cg.code, A64_X24, A64_SP, 56);
+    a64_str_imm(cg.code, A64_X25, A64_SP, 64);
+    a64_str_imm(cg.code, A64_X26, A64_SP, 72);
+    a64_add_imm(cg.code, A64_FP, A64_SP, 0);
+
+    a64_mov_reg(cg.code, A64_X19, A64_X0);          // poll_fd
+    a64_mov_reg(cg.code, A64_X20, A64_X1);          // fds_ptr
+    a64_mov_reg(cg.code, A64_X21, A64_X2);          // events_ptr
+    a64_mov_reg(cg.code, A64_X22, A64_X3);          // count
+    a64_mov_reg(cg.code, A64_X23, A64_X4);          // timeout_ms
+
+    if target_is_macos(cg.target) {
+        a64_cmp_imm(cg.code, A64_X22, 0);
+        let p_mac_has_fds = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GT, 0);
+        // count <= 0: timer-only wait via kqueue EVFILT_TIMER (-7)
+        a64_cmp_imm(cg.code, A64_X23, 0);
+        let p_mac_t_pos = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GT, 0);
+        a64_mov_imm(cg.code, A64_X0, 0);
+        let p_mac_ret0_a = cg.code.size;
+        a64_b(cg.code, 0);
+
+        cg_a64_patch_b_cond(cg.code, p_mac_t_pos, A64_COND_GT);
+        // struct kevent (32 bytes) at [FP+80]
+        a64_mov_imm(cg.code, A64_X9, 1);
+        a64_str_imm(cg.code, A64_X9, A64_FP, 80);   // ident = 1
+        a64_mov_imm(cg.code, A64_X9, 65529);        // EVFILT_TIMER = -7 (0xFFF9)
+        a64_strh_imm(cg.code, A64_X9, A64_FP, 88);
+        a64_mov_imm(cg.code, A64_X9, 21);           // EV_ADD | EV_ENABLE | EV_ONESHOT
+        a64_strh_imm(cg.code, A64_X9, A64_FP, 90);
+        a64_str_w_imm(cg.code, A64_XZR, A64_FP, 92); // fflags = 0
+        a64_str_imm(cg.code, A64_X23, A64_FP, 96);  // data = timeout_ms
+        a64_str_imm(cg.code, A64_XZR, A64_FP, 104); // udata = 0
+
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+        a64_add_imm(cg.code, A64_X1, A64_FP, 80);
+        a64_mov_imm(cg.code, A64_X2, 1);
+        a64_add_imm(cg.code, A64_X3, A64_FP, 112);
+        a64_mov_imm(cg.code, A64_X4, 1);
+        a64_mov_imm(cg.code, A64_X5, 0);
+        a64_mov_imm(cg.code, A64_X16, 363);         // sys_kevent = 363
+        a64_svc_darwin(cg.code);
+        let p_mac_t_err = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_CS, 0);
+        a64_mov_imm(cg.code, A64_X0, 0);
+        let p_mac_ret0_b = cg.code.size;
+        a64_b(cg.code, 0);
+        cg_a64_patch_b_cond(cg.code, p_mac_t_err, A64_COND_CS);
+        a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
+        let p_mac_ret_terr = cg.code.size;
+        a64_b(cg.code, 0);
+
+        // count > 0: allocate count * 128 bytes (changelist + eventlist)
+        cg_a64_patch_b_cond(cg.code, p_mac_has_fds, A64_COND_GT);
+        a64_mov_imm(cg.code, A64_X9, 7);
+        a64_lsl_reg(cg.code, A64_X0, A64_X22, A64_X9); // count * 128
+        cg_arm64_call_sym(cg, "__gat_alloc_mem");
+        a64_mov_reg(cg.code, A64_X24, A64_X0);      // changelist base
+        a64_mov_imm(cg.code, A64_X25, 0);           // nchanges = 0
+        a64_mov_imm(cg.code, A64_X9, 0);            // i = 0
+        let loop_mac_build = cg.code.size;
+        a64_cmp_reg(cg.code, A64_X9, A64_X22);
+        let p_mac_build_done = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GE, 0);
+        a64_ldr_idx(cg.code, A64_X10, A64_X20, A64_X9); // fd = fds_ptr[i]
+        a64_ldr_idx(cg.code, A64_X11, A64_X21, A64_X9); // req = events_ptr[i]
+        a64_str_idx(cg.code, A64_XZR, A64_X21, A64_X9); // events_ptr[i] = 0
+        a64_cmp_imm(cg.code, A64_X10, 0);
+        let p_mac_skip_fd = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_LT, 0);
+        // Check bit 0 (READ)
+        a64_mov_imm(cg.code, A64_X12, 1);
+        a64_and_reg(cg.code, A64_X13, A64_X11, A64_X12);
+        let p_mac_no_rd = cg.code.size;
+        a64_cbz(cg.code, A64_X13, 0);
+        a64_mov_imm(cg.code, A64_X14, 5);
+        a64_lsl_reg(cg.code, A64_X12, A64_X25, A64_X14);
+        a64_add_reg(cg.code, A64_X12, A64_X24, A64_X12);
+        a64_str_imm(cg.code, A64_X10, A64_X12, 0);
+        a64_mov_imm(cg.code, A64_X13, 65535);       // EVFILT_READ = -1
+        a64_strh_imm(cg.code, A64_X13, A64_X12, 8);
+        a64_mov_imm(cg.code, A64_X13, 21);          // EV_ADD|EV_ENABLE|EV_ONESHOT
+        a64_strh_imm(cg.code, A64_X13, A64_X12, 10);
+        a64_str_w_imm(cg.code, A64_XZR, A64_X12, 12);
+        a64_str_imm(cg.code, A64_XZR, A64_X12, 16);
+        a64_str_imm(cg.code, A64_X9, A64_X12, 24);  // udata = i
+        a64_add_imm(cg.code, A64_X25, A64_X25, 1);
+        cg_a64_patch_cbz(cg.code, p_mac_no_rd, A64_X13);
+        // Check bit 1 (WRITE)
+        a64_mov_imm(cg.code, A64_X12, 2);
+        a64_and_reg(cg.code, A64_X13, A64_X11, A64_X12);
+        let p_mac_no_wr = cg.code.size;
+        a64_cbz(cg.code, A64_X13, 0);
+        a64_mov_imm(cg.code, A64_X14, 5);
+        a64_lsl_reg(cg.code, A64_X12, A64_X25, A64_X14);
+        a64_add_reg(cg.code, A64_X12, A64_X24, A64_X12);
+        a64_str_imm(cg.code, A64_X10, A64_X12, 0);
+        a64_mov_imm(cg.code, A64_X13, 65534);       // EVFILT_WRITE = -2
+        a64_strh_imm(cg.code, A64_X13, A64_X12, 8);
+        a64_mov_imm(cg.code, A64_X13, 21);
+        a64_strh_imm(cg.code, A64_X13, A64_X12, 10);
+        a64_str_w_imm(cg.code, A64_XZR, A64_X12, 12);
+        a64_str_imm(cg.code, A64_XZR, A64_X12, 16);
+        a64_str_imm(cg.code, A64_X9, A64_X12, 24);
+        a64_add_imm(cg.code, A64_X25, A64_X25, 1);
+        cg_a64_patch_cbz(cg.code, p_mac_no_wr, A64_X13);
+        cg_a64_patch_b_cond(cg.code, p_mac_skip_fd, A64_COND_LT);
+        a64_add_imm(cg.code, A64_X9, A64_X9, 1);
+        a64_b(cg.code, (loop_mac_build - cg.code.size) / 4);
+
+        cg_a64_patch_b_cond(cg.code, p_mac_build_done, A64_COND_GE);
+        let p_mac_zero_chg = cg.code.size;
+        a64_cbz(cg.code, A64_X25, 0);
+
+        // eventlist = X24 + count * 64
+        a64_mov_imm(cg.code, A64_X9, 6);
+        a64_lsl_reg(cg.code, A64_X26, A64_X22, A64_X9);
+        a64_add_reg(cg.code, A64_X26, A64_X24, A64_X26);
+
+        // timeout timespec at [FP+80] if timeout_ms >= 0
+        a64_cmp_imm(cg.code, A64_X23, 0);
+        let p_mac_inf_to = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_LT, 0);
+        a64_mov_imm(cg.code, A64_X10, 1000);
+        a64_sdiv_reg(cg.code, A64_X11, A64_X23, A64_X10);
+        a64_mul_reg(cg.code, A64_X12, A64_X11, A64_X10);
+        a64_sub_reg(cg.code, A64_X12, A64_X23, A64_X12);
+        a64_mov_imm(cg.code, A64_X13, 1000000);
+        a64_mul_reg(cg.code, A64_X12, A64_X12, A64_X13);
+        a64_str_imm(cg.code, A64_X11, A64_FP, 80);
+        a64_str_imm(cg.code, A64_X12, A64_FP, 88);
+        a64_add_imm(cg.code, A64_X5, A64_FP, 80);
+        let p_mac_call_kev = cg.code.size;
+        a64_b(cg.code, 0);
+        cg_a64_patch_b_cond(cg.code, p_mac_inf_to, A64_COND_LT);
+        a64_mov_imm(cg.code, A64_X5, 0);
+        cg_a64_patch_b(cg.code, p_mac_call_kev);
+
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+        a64_mov_reg(cg.code, A64_X1, A64_X24);
+        a64_mov_reg(cg.code, A64_X2, A64_X25);
+        a64_mov_reg(cg.code, A64_X3, A64_X26);
+        a64_mov_reg(cg.code, A64_X4, A64_X25);
+        a64_mov_imm(cg.code, A64_X16, 363);
+        a64_svc_darwin(cg.code);
+        let p_mac_kev_err = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_CS, 0);
+
+        // Process returned events (x0 = nready_evs)
+        a64_mov_reg(cg.code, A64_X23, A64_X0);
+        a64_mov_imm(cg.code, A64_X9, 0);
+        let loop_mac_res = cg.code.size;
+        a64_cmp_reg(cg.code, A64_X9, A64_X23);
+        let p_mac_res_done = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GE, 0);
+        a64_mov_imm(cg.code, A64_X14, 5);
+        a64_lsl_reg(cg.code, A64_X12, A64_X9, A64_X14);
+        a64_add_reg(cg.code, A64_X12, A64_X26, A64_X12);
+        a64_ldr_imm(cg.code, A64_X10, A64_X12, 24); // idx = udata
+        a64_cmp_imm(cg.code, A64_X10, 0);
+        let p_mac_bad_idx1 = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_LT, 0);
+        a64_cmp_reg(cg.code, A64_X10, A64_X22);
+        let p_mac_bad_idx2 = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GE, 0);
+
+        a64_ldrh_imm(cg.code, A64_X11, A64_X12, 8);  // filter
+        a64_ldrh_imm(cg.code, A64_X12, A64_X12, 10); // flags
+        a64_mov_imm(cg.code, A64_X13, 0);
+        a64_mov_imm(cg.code, A64_X14, 65535);
+        a64_cmp_reg(cg.code, A64_X11, A64_X14);
+        let p_not_f_rd = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_NE, 0);
+        a64_mov_imm(cg.code, A64_X14, 1);
+        a64_orr_reg(cg.code, A64_X13, A64_X13, A64_X14);
+        cg_a64_patch_b_cond(cg.code, p_not_f_rd, A64_COND_NE);
+
+        a64_mov_imm(cg.code, A64_X14, 65534);
+        a64_cmp_reg(cg.code, A64_X11, A64_X14);
+        let p_not_f_wr = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_NE, 0);
+        a64_mov_imm(cg.code, A64_X14, 2);
+        a64_orr_reg(cg.code, A64_X13, A64_X13, A64_X14);
+        cg_a64_patch_b_cond(cg.code, p_not_f_wr, A64_COND_NE);
+
+        a64_mov_imm(cg.code, A64_X14, 49152);       // EV_ERROR | EV_EOF
+        a64_and_reg(cg.code, A64_X14, A64_X12, A64_X14);
+        let p_no_eof_err = cg.code.size;
+        a64_cbz(cg.code, A64_X14, 0);
+        a64_mov_imm(cg.code, A64_X14, 4);
+        a64_orr_reg(cg.code, A64_X13, A64_X13, A64_X14);
+        cg_a64_patch_cbz(cg.code, p_no_eof_err, A64_X14);
+
+        a64_ldr_idx(cg.code, A64_X14, A64_X21, A64_X10);
+        a64_orr_reg(cg.code, A64_X14, A64_X14, A64_X13);
+        a64_str_idx(cg.code, A64_X14, A64_X21, A64_X10);
+
+        cg_a64_patch_b_cond(cg.code, p_mac_bad_idx1, A64_COND_LT);
+        cg_a64_patch_b_cond(cg.code, p_mac_bad_idx2, A64_COND_GE);
+        a64_add_imm(cg.code, A64_X9, A64_X9, 1);
+        a64_b(cg.code, (loop_mac_res - cg.code.size) / 4);
+
+        cg_a64_patch_b_cond(cg.code, p_mac_res_done, A64_COND_GE);
+        // Clean up any unfired kqueue registrations via EV_DELETE (flags = 2)
+        a64_mov_imm(cg.code, A64_X9, 0);
+        a64_mov_imm(cg.code, A64_X13, 2);
+        let loop_mac_del = cg.code.size;
+        a64_cmp_reg(cg.code, A64_X9, A64_X25);
+        let p_mac_del_done = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GE, 0);
+        a64_mov_imm(cg.code, A64_X14, 5);
+        a64_lsl_reg(cg.code, A64_X12, A64_X9, A64_X14);
+        a64_add_reg(cg.code, A64_X12, A64_X24, A64_X12);
+        a64_strh_imm(cg.code, A64_X13, A64_X12, 10);
+        a64_add_imm(cg.code, A64_X9, A64_X9, 1);
+        a64_b(cg.code, (loop_mac_del - cg.code.size) / 4);
+        cg_a64_patch_b_cond(cg.code, p_mac_del_done, A64_COND_GE);
+        a64_str_imm(cg.code, A64_XZR, A64_FP, 80);
+        a64_str_imm(cg.code, A64_XZR, A64_FP, 88);
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+        a64_mov_reg(cg.code, A64_X1, A64_X24);
+        a64_mov_reg(cg.code, A64_X2, A64_X25);
+        a64_mov_reg(cg.code, A64_X3, A64_X26);
+        a64_mov_reg(cg.code, A64_X4, A64_X25);
+        a64_add_imm(cg.code, A64_X5, A64_FP, 80);
+        a64_mov_imm(cg.code, A64_X16, 363);
+        a64_svc_darwin(cg.code);
+
+        // Count ready fds in events_ptr[0..count-1]
+        a64_mov_imm(cg.code, A64_X19, 0);
+        a64_mov_imm(cg.code, A64_X9, 0);
+        let loop_mac_cnt = cg.code.size;
+        a64_cmp_reg(cg.code, A64_X9, A64_X22);
+        let p_mac_cnt_done = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GE, 0);
+        a64_ldr_idx(cg.code, A64_X10, A64_X21, A64_X9);
+        let p_mac_slot0 = cg.code.size;
+        a64_cbz(cg.code, A64_X10, 0);
+        a64_add_imm(cg.code, A64_X19, A64_X19, 1);
+        cg_a64_patch_cbz(cg.code, p_mac_slot0, A64_X10);
+        a64_add_imm(cg.code, A64_X9, A64_X9, 1);
+        a64_b(cg.code, (loop_mac_cnt - cg.code.size) / 4);
+        cg_a64_patch_b_cond(cg.code, p_mac_cnt_done, A64_COND_GE);
+        let p_mac_free_ok = cg.code.size;
+        a64_b(cg.code, 0);
+
+        cg_a64_patch_cbz(cg.code, p_mac_zero_chg, A64_X25);
+        a64_mov_imm(cg.code, A64_X19, 0);
+        let p_mac_free_zero = cg.code.size;
+        a64_b(cg.code, 0);
+
+        cg_a64_patch_b_cond(cg.code, p_mac_kev_err, A64_COND_CS);
+        a64_sub_reg(cg.code, A64_X19, A64_XZR, A64_X0);
+
+        cg_a64_patch_b(cg.code, p_mac_free_ok);
+        cg_a64_patch_b(cg.code, p_mac_free_zero);
+        a64_mov_reg(cg.code, A64_X0, A64_X24);
+        cg_arm64_call_sym(cg, "__gat_free_mem");
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+
+        cg_a64_patch_b(cg.code, p_mac_ret0_a);
+        cg_a64_patch_b(cg.code, p_mac_ret0_b);
+        cg_a64_patch_b(cg.code, p_mac_ret_terr);
+    } else {
+        // Linux ARM64 epoll (struct epoll_event = 16 bytes: u32 events at 0, u64 data at 8)
+        a64_cmp_imm(cg.code, A64_X22, 0);
+        let p_lin_has_fds = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GT, 0);
+        // count == 0: epoll_pwait(poll_fd, &dummy, 1, timeout_ms, 0, 0)
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+        a64_add_imm(cg.code, A64_X1, A64_FP, 80);
+        a64_mov_imm(cg.code, A64_X2, 1);
+        a64_mov_reg(cg.code, A64_X3, A64_X23);
+        a64_mov_imm(cg.code, A64_X4, 0);
+        a64_mov_imm(cg.code, A64_X5, 0);
+        a64_mov_imm(cg.code, A64_X8, 22);           // sys_epoll_pwait = 22
+        a64_svc(cg.code);
+        a64_cmp_imm(cg.code, A64_X0, 0);
+        let p_lin_t_err = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_LT, 0);
+        a64_mov_imm(cg.code, A64_X0, 0);
+        cg_a64_patch_b_cond(cg.code, p_lin_t_err, A64_COND_LT);
+        let p_lin_t_done = cg.code.size;
+        a64_b(cg.code, 0);
+
+        cg_a64_patch_b_cond(cg.code, p_lin_has_fds, A64_COND_GT);
+        a64_mov_imm(cg.code, A64_X9, 4);
+        a64_lsl_reg(cg.code, A64_X0, A64_X22, A64_X9); // count * 16
+        cg_arm64_call_sym(cg, "__gat_alloc_mem");
+        a64_mov_reg(cg.code, A64_X24, A64_X0);      // events buffer
+        a64_mov_imm(cg.code, A64_X25, 0);           // num_added = 0
+
+        a64_mov_imm(cg.code, A64_X26, 0);           // i = 0
+        let loop_lin_add = cg.code.size;
+        a64_cmp_reg(cg.code, A64_X26, A64_X22);
+        let p_lin_add_done = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GE, 0);
+        a64_ldr_idx(cg.code, A64_X10, A64_X20, A64_X26); // fd
+        a64_ldr_idx(cg.code, A64_X11, A64_X21, A64_X26); // req
+        a64_str_idx(cg.code, A64_XZR, A64_X21, A64_X26); // clear output
+        a64_cmp_imm(cg.code, A64_X10, 0);
+        let p_lin_skip_add = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_LT, 0);
+        let p_lin_skip_zero = cg.code.size;
+        a64_cbz(cg.code, A64_X11, 0);
+        a64_mov_imm(cg.code, A64_X12, 0);
+        a64_mov_imm(cg.code, A64_X13, 1);
+        a64_and_reg(cg.code, A64_X14, A64_X11, A64_X13);
+        let p_lin_no_in = cg.code.size;
+        a64_cbz(cg.code, A64_X14, 0);
+        a64_orr_reg(cg.code, A64_X12, A64_X12, A64_X13); // EPOLLIN = 1
+        cg_a64_patch_cbz(cg.code, p_lin_no_in, A64_X14);
+        a64_mov_imm(cg.code, A64_X13, 2);
+        a64_and_reg(cg.code, A64_X14, A64_X11, A64_X13);
+        let p_lin_no_out = cg.code.size;
+        a64_cbz(cg.code, A64_X14, 0);
+        a64_mov_imm(cg.code, A64_X13, 4);
+        a64_orr_reg(cg.code, A64_X12, A64_X12, A64_X13); // EPOLLOUT = 4
+        cg_a64_patch_cbz(cg.code, p_lin_no_out, A64_X14);
+
+        a64_str_w_imm(cg.code, A64_X12, A64_FP, 80);
+        a64_str_imm(cg.code, A64_X26, A64_FP, 88);
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+        a64_mov_imm(cg.code, A64_X1, 1);            // EPOLL_CTL_ADD = 1
+        a64_mov_reg(cg.code, A64_X2, A64_X10);
+        a64_add_imm(cg.code, A64_X3, A64_FP, 80);
+        a64_mov_imm(cg.code, A64_X8, 21);           // sys_epoll_ctl = 21
+        a64_svc(cg.code);
+        a64_mov_imm(cg.code, A64_X9, 0 - 17);       // -EEXIST
+        a64_cmp_reg(cg.code, A64_X0, A64_X9);
+        let p_lin_not_eexist = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_NE, 0);
+        a64_ldr_idx(cg.code, A64_X2, A64_X20, A64_X26);
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+        a64_mov_imm(cg.code, A64_X1, 3);            // EPOLL_CTL_MOD = 3
+        a64_add_imm(cg.code, A64_X3, A64_FP, 80);
+        a64_mov_imm(cg.code, A64_X8, 21);
+        a64_svc(cg.code);
+        cg_a64_patch_b_cond(cg.code, p_lin_not_eexist, A64_COND_NE);
+        a64_add_imm(cg.code, A64_X25, A64_X25, 1);
+
+        cg_a64_patch_b_cond(cg.code, p_lin_skip_add, A64_COND_LT);
+        cg_a64_patch_cbz(cg.code, p_lin_skip_zero, A64_X11);
+        a64_add_imm(cg.code, A64_X26, A64_X26, 1);
+        a64_b(cg.code, (loop_lin_add - cg.code.size) / 4);
+
+        cg_a64_patch_b_cond(cg.code, p_lin_add_done, A64_COND_GE);
+        let p_lin_zero_added = cg.code.size;
+        a64_cbz(cg.code, A64_X25, 0);
+
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+        a64_mov_reg(cg.code, A64_X1, A64_X24);
+        a64_mov_reg(cg.code, A64_X2, A64_X22);
+        a64_mov_reg(cg.code, A64_X3, A64_X23);
+        a64_mov_imm(cg.code, A64_X4, 0);
+        a64_mov_imm(cg.code, A64_X5, 0);
+        a64_mov_imm(cg.code, A64_X8, 22);           // sys_epoll_pwait = 22
+        a64_svc(cg.code);
+        a64_mov_reg(cg.code, A64_X23, A64_X0);      // nready
+
+        a64_cmp_imm(cg.code, A64_X23, 0);
+        let p_lin_no_ev = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_LE, 0);
+        a64_mov_imm(cg.code, A64_X9, 0);
+        let loop_lin_res = cg.code.size;
+        a64_cmp_reg(cg.code, A64_X9, A64_X23);
+        let p_lin_res_done = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GE, 0);
+        a64_mov_imm(cg.code, A64_X14, 4);
+        a64_lsl_reg(cg.code, A64_X12, A64_X9, A64_X14);
+        a64_add_reg(cg.code, A64_X12, A64_X24, A64_X12);
+        a64_ldr_w_imm(cg.code, A64_X11, A64_X12, 0); // events
+        a64_ldr_imm(cg.code, A64_X10, A64_X12, 8);   // data = idx
+        a64_cmp_imm(cg.code, A64_X10, 0);
+        let p_lin_bad1 = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_LT, 0);
+        a64_cmp_reg(cg.code, A64_X10, A64_X22);
+        let p_lin_bad2 = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GE, 0);
+        a64_mov_imm(cg.code, A64_X13, 0);
+        a64_mov_imm(cg.code, A64_X14, 1);
+        a64_and_reg(cg.code, A64_X15, A64_X11, A64_X14);
+        let p_lin_no_epin = cg.code.size;
+        a64_cbz(cg.code, A64_X15, 0);
+        a64_orr_reg(cg.code, A64_X13, A64_X13, A64_X14);
+        cg_a64_patch_cbz(cg.code, p_lin_no_epin, A64_X15);
+        a64_mov_imm(cg.code, A64_X14, 4);
+        a64_and_reg(cg.code, A64_X15, A64_X11, A64_X14);
+        let p_lin_no_epout = cg.code.size;
+        a64_cbz(cg.code, A64_X15, 0);
+        a64_mov_imm(cg.code, A64_X14, 2);
+        a64_orr_reg(cg.code, A64_X13, A64_X13, A64_X14);
+        cg_a64_patch_cbz(cg.code, p_lin_no_epout, A64_X15);
+        a64_mov_imm(cg.code, A64_X14, 24);          // EPOLLERR | EPOLLHUP
+        a64_and_reg(cg.code, A64_X15, A64_X11, A64_X14);
+        let p_lin_no_eperr = cg.code.size;
+        a64_cbz(cg.code, A64_X15, 0);
+        a64_mov_imm(cg.code, A64_X14, 4);
+        a64_orr_reg(cg.code, A64_X13, A64_X13, A64_X14);
+        cg_a64_patch_cbz(cg.code, p_lin_no_eperr, A64_X15);
+        a64_str_idx(cg.code, A64_X13, A64_X21, A64_X10);
+        cg_a64_patch_b_cond(cg.code, p_lin_bad1, A64_COND_LT);
+        cg_a64_patch_b_cond(cg.code, p_lin_bad2, A64_COND_GE);
+        a64_add_imm(cg.code, A64_X9, A64_X9, 1);
+        a64_b(cg.code, (loop_lin_res - cg.code.size) / 4);
+
+        cg_a64_patch_b_cond(cg.code, p_lin_no_ev, A64_COND_LE);
+        cg_a64_patch_b_cond(cg.code, p_lin_res_done, A64_COND_GE);
+        // EPOLL_CTL_DEL cleanup
+        a64_mov_imm(cg.code, A64_X26, 0);
+        let loop_lin_del = cg.code.size;
+        a64_cmp_reg(cg.code, A64_X26, A64_X22);
+        let p_lin_del_done = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_GE, 0);
+        a64_ldr_idx(cg.code, A64_X2, A64_X20, A64_X26);
+        a64_cmp_imm(cg.code, A64_X2, 0);
+        let p_lin_del_skip = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_LT, 0);
+        a64_mov_reg(cg.code, A64_X0, A64_X19);
+        a64_mov_imm(cg.code, A64_X1, 2);            // EPOLL_CTL_DEL = 2
+        a64_mov_imm(cg.code, A64_X3, 0);
+        a64_mov_imm(cg.code, A64_X8, 21);
+        a64_svc(cg.code);
+        cg_a64_patch_b_cond(cg.code, p_lin_del_skip, A64_COND_LT);
+        a64_add_imm(cg.code, A64_X26, A64_X26, 1);
+        a64_b(cg.code, (loop_lin_del - cg.code.size) / 4);
+
+        cg_a64_patch_b_cond(cg.code, p_lin_del_done, A64_COND_GE);
+        let p_lin_free_ret = cg.code.size;
+        a64_b(cg.code, 0);
+
+        cg_a64_patch_cbz(cg.code, p_lin_zero_added, A64_X25);
+        a64_mov_imm(cg.code, A64_X23, 0);
+        cg_a64_patch_b(cg.code, p_lin_free_ret);
+        a64_mov_reg(cg.code, A64_X0, A64_X24);
+        cg_arm64_call_sym(cg, "__gat_free_mem");
+        a64_mov_reg(cg.code, A64_X0, A64_X23);
+        cg_a64_patch_b(cg.code, p_lin_t_done);
+    }
+
+    a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+    a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+    a64_ldr_imm(cg.code, A64_X19, A64_SP, 16);
+    a64_ldr_imm(cg.code, A64_X20, A64_SP, 24);
+    a64_ldr_imm(cg.code, A64_X21, A64_SP, 32);
+    a64_ldr_imm(cg.code, A64_X22, A64_SP, 40);
+    a64_ldr_imm(cg.code, A64_X23, A64_SP, 48);
+    a64_ldr_imm(cg.code, A64_X24, A64_SP, 56);
+    a64_ldr_imm(cg.code, A64_X25, A64_SP, 64);
+    a64_ldr_imm(cg.code, A64_X26, A64_SP, 72);
+    a64_add_imm(cg.code, A64_SP, A64_SP, 160);
+    a64_ret(cg.code, A64_LR);
+}
+
+// ----------------------------------------------------------------------------
 // AArch64 Function Codegen (IR Lowering)
 // ----------------------------------------------------------------------------
+
+fn cg_a64_restore_callee_saved(cg: CodeGen, ra: RegAllocResult, save_base: i64) {
+    let slot: i64 = 0;
+    let r: i64 = 19;
+    while r <= 28 {
+        if cg_a64_is_reg_used(ra.used_mask, r) {
+            cg_a64_ldr_fp_off(cg, r, save_base + slot * 8);
+            slot = slot + 1;
+        }
+        r = r + 1;
+    }
+}
 
 fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
     cg_define_sym(cg, fn_obj.name);
 
+    let ra = ra_allocate_function_target(fn_obj, true);
+    let num_saved: i64 = 0;
+    let r_chk: i64 = 19;
+    while r_chk <= 28 {
+        if cg_a64_is_reg_used(ra.used_mask, r_chk) {
+            num_saved = num_saved + 1;
+        }
+        r_chk = r_chk + 1;
+    }
+
     // AAPCS64 Frame setup:
-    let frame_size = (fn_obj.max_local + 16) * 8 + 32;
-    frame_size = align_val(frame_size, 16);
+    let save_base = (fn_obj.max_local + 2) * 8 + 16;
+    let frame_size = align_val(save_base + num_saved * 8 + 16, 16);
 
     if frame_size <= 4095 {
         a64_sub_imm(cg.code, A64_SP, A64_SP, frame_size);
@@ -1392,81 +2819,242 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
     a64_str_imm(cg.code, A64_LR, A64_SP, 8);
     a64_add_imm(cg.code, A64_FP, A64_SP, 0);
 
-    // Incoming parameters (AAPCS64: X0 .. X7)
-    if fn_obj.param_count > 0 { cg_a64_store_local(cg, A64_X0, 1); }
-    if fn_obj.param_count > 1 { cg_a64_store_local(cg, A64_X1, 2); }
-    if fn_obj.param_count > 2 { cg_a64_store_local(cg, A64_X2, 3); }
-    if fn_obj.param_count > 3 { cg_a64_store_local(cg, A64_X3, 4); }
-    if fn_obj.param_count > 4 { cg_a64_store_local(cg, A64_X4, 5); }
-    if fn_obj.param_count > 5 { cg_a64_store_local(cg, A64_X5, 6); }
-    if fn_obj.param_count > 6 { cg_a64_store_local(cg, A64_X6, 7); }
-    if fn_obj.param_count > 7 { cg_a64_store_local(cg, A64_X7, 8); }
+    // Save callee-saved registers X19..X28 used by regalloc
+    let save_slot: i64 = 0;
+    let r_save: i64 = 19;
+    while r_save <= 28 {
+        if cg_a64_is_reg_used(ra.used_mask, r_save) {
+            cg_a64_str_fp_off(cg, r_save, save_base + save_slot * 8);
+            save_slot = save_slot + 1;
+        }
+        r_save = r_save + 1;
+    }
 
+    // Incoming parameters (AAPCS64: independent X0..X7 and D0..D7/S0..S7, then stack)
+    let p_gp_idx: i64 = 0;
+    let p_fp_idx: i64 = 0;
+    let p_stk_idx: i64 = 0;
+    let p_i: i64 = 0;
+    while p_i < fn_obj.param_count {
+        let fc = cg_a64_param_fc(fn_obj, p_i);
+        let p_val_id = p_i + 1;
+        if fc == 1 {
+            if p_fp_idx < 8 {
+                cg_a64_store_fp_local(cg, p_fp_idx, p_val_id, ra, false);
+                p_fp_idx = p_fp_idx + 1;
+            } else {
+                let stk_off = frame_size + p_stk_idx * 8;
+                if stk_off < 32768 {
+                    a64_ldr_d_imm(cg.code, 0, A64_FP, stk_off);
+                } else {
+                    a64_mov_imm(cg.code, A64_X15, stk_off);
+                    a64_add_reg(cg.code, A64_X15, A64_FP, A64_X15);
+                    a64_ldr_d_imm(cg.code, 0, A64_X15, 0);
+                }
+                cg_a64_store_fp_local(cg, 0, p_val_id, ra, false);
+                p_stk_idx = p_stk_idx + 1;
+                p_fp_idx = p_fp_idx + 1;
+            }
+        } else if fc == 2 {
+            if p_fp_idx < 8 {
+                cg_a64_store_fp_local(cg, p_fp_idx, p_val_id, ra, true);
+                p_fp_idx = p_fp_idx + 1;
+            } else {
+                let stk_off = frame_size + p_stk_idx * 8;
+                if stk_off < 16384 {
+                    a64_ldr_s_imm(cg.code, 0, A64_FP, stk_off);
+                } else {
+                    a64_mov_imm(cg.code, A64_X15, stk_off);
+                    a64_add_reg(cg.code, A64_X15, A64_FP, A64_X15);
+                    a64_ldr_s_imm(cg.code, 0, A64_X15, 0);
+                }
+                cg_a64_store_fp_local(cg, 0, p_val_id, ra, true);
+                p_stk_idx = p_stk_idx + 1;
+                p_fp_idx = p_fp_idx + 1;
+            }
+        } else {
+            if p_gp_idx < 8 {
+                cg_a64_store_local_ra(cg, p_gp_idx, p_val_id, ra);
+                p_gp_idx = p_gp_idx + 1;
+            } else {
+                let stk_off = frame_size + p_stk_idx * 8;
+                cg_a64_ldr_fp_off(cg, A64_X9, stk_off);
+                cg_a64_store_local_ra(cg, A64_X9, p_val_id, ra);
+                p_stk_idx = p_stk_idx + 1;
+                p_gp_idx = p_gp_idx + 1;
+            }
+        }
+        p_i = p_i + 1;
+    }
+
+    let last_line: i64 = 0;
     let inst = fn_obj.inst_head;
     while inst != nil {
+        if cg.debug_info != 0 && inst.line > 0 && inst.line != last_line {
+            let le = new LineEntry {
+                code_offset: cg.code.size,
+                line: inst.line,
+                next: nil
+            };
+            if cg.lines_head == nil {
+                cg.lines_head = le;
+                cg.lines_tail = le;
+            } else {
+                cg.lines_tail.next = le;
+                cg.lines_tail = le;
+            }
+            last_line = inst.line;
+        }
+
         if inst.op == IR_OP_CONST_INT {
             a64_mov_imm(cg.code, A64_X9, inst.int_val);
-            cg_a64_store_local(cg, A64_X9, inst.dest);
+            cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
         } else if inst.op == IR_OP_CONST_BOOL {
             a64_movz(cg.code, A64_X9, inst.int_val, 0);
-            cg_a64_store_local(cg, A64_X9, inst.dest);
+            cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
+        } else if inst.op == 25 { // IR_OP_CONST_FLOAT
+            a64_mov_imm(cg.code, A64_X9, inst.int_val);
+            cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
         } else if inst.op == IR_OP_CONST_STR {
             cg_arm64_load_data_addr(cg, A64_X9, inst.str_val);
-            cg_a64_store_local(cg, A64_X9, inst.dest);
+            cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
         } else if inst.op == IR_OP_COPY {
-            cg_a64_load_local(cg, A64_X9, inst.src1);
-            cg_a64_store_local(cg, A64_X9, inst.dest);
+            cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
+            cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
+        } else if inst.op == 26 { // IR_OP_CAST
+            let dst_k = inst.type_kind;
+            let src_k = inst.extra;
+            if dst_k == src_k {
+                cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
+                cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
+            } else if src_k == 9 && dst_k == 10 { // F64 -> F32
+                cg_a64_load_fp_local(cg, 0, inst.src1, ra, false);
+                a64_fcvt_s_d(cg.code, 0, 0);
+                cg_a64_store_fp_local(cg, 0, inst.dest, ra, true);
+            } else if src_k == 10 && dst_k == 9 { // F32 -> F64
+                cg_a64_load_fp_local(cg, 0, inst.src1, ra, true);
+                a64_fcvt_d_s(cg.code, 0, 0);
+                cg_a64_store_fp_local(cg, 0, inst.dest, ra, false);
+            } else if dst_k == 9 { // -> F64
+                cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
+                a64_scvtf_d_x(cg.code, 0, A64_X9);
+                cg_a64_store_fp_local(cg, 0, inst.dest, ra, false);
+            } else if dst_k == 10 { // -> F32
+                cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
+                a64_scvtf_s_x(cg.code, 0, A64_X9);
+                cg_a64_store_fp_local(cg, 0, inst.dest, ra, true);
+            } else if src_k == 9 { // F64 -> int/bool
+                cg_a64_load_fp_local(cg, 0, inst.src1, ra, false);
+                a64_fcvtzs_x_d(cg.code, A64_X9, 0);
+                if dst_k == TYPE_BOOL {
+                    a64_cmp_imm(cg.code, A64_X9, 0);
+                    a64_cset(cg.code, A64_X9, A64_COND_NE);
+                }
+                cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
+            } else if src_k == 10 { // F32 -> int/bool
+                cg_a64_load_fp_local(cg, 0, inst.src1, ra, true);
+                a64_fcvtzs_x_s(cg.code, A64_X9, 0);
+                if dst_k == TYPE_BOOL {
+                    a64_cmp_imm(cg.code, A64_X9, 0);
+                    a64_cset(cg.code, A64_X9, A64_COND_NE);
+                }
+                cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
+            } else {
+                cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
+                if dst_k == TYPE_BOOL {
+                    a64_cmp_imm(cg.code, A64_X9, 0);
+                    a64_cset(cg.code, A64_X9, A64_COND_NE);
+                }
+                cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
+            }
         } else if inst.op == IR_OP_BIN_OP {
-            cg_a64_load_local(cg, A64_X9, inst.src1);
-            cg_a64_load_local(cg, A64_X10, inst.src2);
+            if inst.type_kind == 9 || inst.type_kind == 10 { // TYPE_F64 / TYPE_F32
+                let is_f32: bool = false;
+                if inst.type_kind == 10 { is_f32 = true; }
+                cg_a64_load_fp_local(cg, 0, inst.src1, ra, is_f32);
+                cg_a64_load_fp_local(cg, 1, inst.src2, ra, is_f32);
+                if str_eq(inst.str_val, "+") {
+                    if is_f32 { a64_fadd_s(cg.code, 0, 0, 1); } else { a64_fadd_d(cg.code, 0, 0, 1); }
+                    cg_a64_store_fp_local(cg, 0, inst.dest, ra, is_f32);
+                } else if str_eq(inst.str_val, "-") {
+                    if is_f32 { a64_fsub_s(cg.code, 0, 0, 1); } else { a64_fsub_d(cg.code, 0, 0, 1); }
+                    cg_a64_store_fp_local(cg, 0, inst.dest, ra, is_f32);
+                } else if str_eq(inst.str_val, "*") {
+                    if is_f32 { a64_fmul_s(cg.code, 0, 0, 1); } else { a64_fmul_d(cg.code, 0, 0, 1); }
+                    cg_a64_store_fp_local(cg, 0, inst.dest, ra, is_f32);
+                } else if str_eq(inst.str_val, "/") {
+                    if is_f32 { a64_fdiv_s(cg.code, 0, 0, 1); } else { a64_fdiv_d(cg.code, 0, 0, 1); }
+                    cg_a64_store_fp_local(cg, 0, inst.dest, ra, is_f32);
+                } else {
+                    if is_f32 { a64_fcmp_s(cg.code, 0, 1); } else { a64_fcmp_d(cg.code, 0, 1); }
+                    if str_eq(inst.str_val, "==") { a64_cset(cg.code, A64_X9, A64_COND_EQ); }
+                    else if str_eq(inst.str_val, "!=") { a64_cset(cg.code, A64_X9, A64_COND_NE); }
+                    else if str_eq(inst.str_val, "<") { a64_cset(cg.code, A64_X9, 4); }  // A64_COND_MI
+                    else if str_eq(inst.str_val, "<=") { a64_cset(cg.code, A64_X9, 9); } // A64_COND_LS
+                    else if str_eq(inst.str_val, ">") { a64_cset(cg.code, A64_X9, A64_COND_GT); }
+                    else if str_eq(inst.str_val, ">=") { a64_cset(cg.code, A64_X9, A64_COND_GE); }
+                    cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
+                }
+            } else {
+                cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
+                cg_a64_load_local_ra(cg, A64_X10, inst.src2, ra);
 
-            if str_eq(inst.str_val, "+") {
-                a64_add_reg(cg.code, A64_X9, A64_X9, A64_X10);
-            } else if str_eq(inst.str_val, "-") {
-                a64_sub_reg(cg.code, A64_X9, A64_X9, A64_X10);
-            } else if str_eq(inst.str_val, "*") {
-                a64_mul_reg(cg.code, A64_X9, A64_X9, A64_X10);
-            } else if str_eq(inst.str_val, "/") {
-                a64_sdiv_reg(cg.code, A64_X9, A64_X9, A64_X10);
-            } else if str_eq(inst.str_val, "%") {
-                a64_sdiv_reg(cg.code, A64_X11, A64_X9, A64_X10);
-                a64_mul_reg(cg.code, A64_X11, A64_X11, A64_X10);
-                a64_sub_reg(cg.code, A64_X9, A64_X9, A64_X11);
-            } else if str_eq(inst.str_val, "&&") {
-                a64_and_reg(cg.code, A64_X9, A64_X9, A64_X10);
-            } else if str_eq(inst.str_val, "||") {
-                a64_orr_reg(cg.code, A64_X9, A64_X9, A64_X10);
-            } else if str_eq(inst.str_val, "==") {
-                a64_cmp_reg(cg.code, A64_X9, A64_X10);
-                a64_cset(cg.code, A64_X9, A64_COND_EQ);
-            } else if str_eq(inst.str_val, "!=") {
-                a64_cmp_reg(cg.code, A64_X9, A64_X10);
-                a64_cset(cg.code, A64_X9, A64_COND_NE);
-            } else if str_eq(inst.str_val, "<") {
-                a64_cmp_reg(cg.code, A64_X9, A64_X10);
-                a64_cset(cg.code, A64_X9, A64_COND_LT);
-            } else if str_eq(inst.str_val, "<=") {
-                a64_cmp_reg(cg.code, A64_X9, A64_X10);
-                a64_cset(cg.code, A64_X9, A64_COND_LE);
-            } else if str_eq(inst.str_val, ">") {
-                a64_cmp_reg(cg.code, A64_X9, A64_X10);
-                a64_cset(cg.code, A64_X9, A64_COND_GT);
-            } else if str_eq(inst.str_val, ">=") {
-                a64_cmp_reg(cg.code, A64_X9, A64_X10);
-                a64_cset(cg.code, A64_X9, A64_COND_GE);
+                if str_eq(inst.str_val, "+") {
+                    a64_add_reg(cg.code, A64_X9, A64_X9, A64_X10);
+                } else if str_eq(inst.str_val, "-") {
+                    a64_sub_reg(cg.code, A64_X9, A64_X9, A64_X10);
+                } else if str_eq(inst.str_val, "*") {
+                    a64_mul_reg(cg.code, A64_X9, A64_X9, A64_X10);
+                } else if str_eq(inst.str_val, "/") {
+                    a64_sdiv_reg(cg.code, A64_X9, A64_X9, A64_X10);
+                } else if str_eq(inst.str_val, "%") {
+                    a64_sdiv_reg(cg.code, A64_X11, A64_X9, A64_X10);
+                    a64_mul_reg(cg.code, A64_X11, A64_X11, A64_X10);
+                    a64_sub_reg(cg.code, A64_X9, A64_X9, A64_X11);
+                } else if str_eq(inst.str_val, "&&") {
+                    a64_and_reg(cg.code, A64_X9, A64_X9, A64_X10);
+                } else if str_eq(inst.str_val, "||") {
+                    a64_orr_reg(cg.code, A64_X9, A64_X9, A64_X10);
+                } else if str_eq(inst.str_val, "==") {
+                    a64_cmp_reg(cg.code, A64_X9, A64_X10);
+                    a64_cset(cg.code, A64_X9, A64_COND_EQ);
+                } else if str_eq(inst.str_val, "!=") {
+                    a64_cmp_reg(cg.code, A64_X9, A64_X10);
+                    a64_cset(cg.code, A64_X9, A64_COND_NE);
+                } else if str_eq(inst.str_val, "<") {
+                    a64_cmp_reg(cg.code, A64_X9, A64_X10);
+                    a64_cset(cg.code, A64_X9, A64_COND_LT);
+                } else if str_eq(inst.str_val, "<=") {
+                    a64_cmp_reg(cg.code, A64_X9, A64_X10);
+                    a64_cset(cg.code, A64_X9, A64_COND_LE);
+                } else if str_eq(inst.str_val, ">") {
+                    a64_cmp_reg(cg.code, A64_X9, A64_X10);
+                    a64_cset(cg.code, A64_X9, A64_COND_GT);
+                } else if str_eq(inst.str_val, ">=") {
+                    a64_cmp_reg(cg.code, A64_X9, A64_X10);
+                    a64_cset(cg.code, A64_X9, A64_COND_GE);
+                }
+                cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
             }
-            cg_a64_store_local(cg, A64_X9, inst.dest);
         } else if inst.op == IR_OP_UN_OP {
-            cg_a64_load_local(cg, A64_X9, inst.src1);
-            if str_eq(inst.str_val, "-") {
-                a64_sub_reg(cg.code, A64_X9, A64_XZR, A64_X9);
-            } else if str_eq(inst.str_val, "!") {
-                a64_cmp_imm(cg.code, A64_X9, 0);
-                a64_cset(cg.code, A64_X9, A64_COND_EQ);
+            if (inst.type_kind == 9 || inst.type_kind == 10) && str_eq(inst.str_val, "-") {
+                let is_f32: bool = false;
+                if inst.type_kind == 10 { is_f32 = true; }
+                cg_a64_load_fp_local(cg, 0, inst.src1, ra, is_f32);
+                if is_f32 { a64_fneg_s(cg.code, 0, 0); } else { a64_fneg_d(cg.code, 0, 0); }
+                cg_a64_store_fp_local(cg, 0, inst.dest, ra, is_f32);
+            } else {
+                cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
+                if str_eq(inst.str_val, "-") {
+                    a64_sub_reg(cg.code, A64_X9, A64_XZR, A64_X9);
+                } else if str_eq(inst.str_val, "!") {
+                    a64_cmp_imm(cg.code, A64_X9, 0);
+                    a64_cset(cg.code, A64_X9, A64_COND_EQ);
+                }
+                cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
             }
-            cg_a64_store_local(cg, A64_X9, inst.dest);
         } else if inst.op == IR_OP_LOAD {
-            cg_a64_load_local(cg, A64_X9, inst.src1);
+            cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
             let off = inst.offset;
             if off < 32768 {
                 a64_ldr_imm(cg.code, A64_X10, A64_X9, off);
@@ -1475,10 +3063,10 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
                 a64_add_reg(cg.code, A64_X15, A64_X9, A64_X15);
                 a64_ldr_imm(cg.code, A64_X10, A64_X15, 0);
             }
-            cg_a64_store_local(cg, A64_X10, inst.dest);
+            cg_a64_store_local_ra(cg, A64_X10, inst.dest, ra);
         } else if inst.op == IR_OP_STORE {
-            cg_a64_load_local(cg, A64_X9, inst.dest);
-            cg_a64_load_local(cg, A64_X10, inst.src1);
+            cg_a64_load_local_ra(cg, A64_X9, inst.dest, ra);
+            cg_a64_load_local_ra(cg, A64_X10, inst.src1, ra);
             let off = inst.offset;
             if off < 32768 {
                 a64_str_imm(cg.code, A64_X10, A64_X9, off);
@@ -1488,18 +3076,18 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
                 a64_str_imm(cg.code, A64_X10, A64_X15, 0);
             }
         } else if inst.op == IR_OP_LOAD_INDEX {
-            cg_a64_load_local(cg, A64_X9, inst.src1);
-            cg_a64_load_local(cg, A64_X10, inst.src2);
+            cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
+            cg_a64_load_local_ra(cg, A64_X10, inst.src2, ra);
             if inst.int_val == 1 {
                 a64_ldrb_idx(cg.code, A64_X11, A64_X9, A64_X10);
             } else {
                 a64_ldr_idx(cg.code, A64_X11, A64_X9, A64_X10);
             }
-            cg_a64_store_local(cg, A64_X11, inst.dest);
+            cg_a64_store_local_ra(cg, A64_X11, inst.dest, ra);
         } else if inst.op == IR_OP_STORE_INDEX {
-            cg_a64_load_local(cg, A64_X9, inst.dest);
-            cg_a64_load_local(cg, A64_X10, inst.src1);
-            cg_a64_load_local(cg, A64_X11, inst.src2);
+            cg_a64_load_local_ra(cg, A64_X9, inst.dest, ra);
+            cg_a64_load_local_ra(cg, A64_X10, inst.src1, ra);
+            cg_a64_load_local_ra(cg, A64_X11, inst.src2, ra);
             if inst.int_val == 1 {
                 a64_strb_idx(cg.code, A64_X10, A64_X9, A64_X11);
             } else {
@@ -1516,29 +3104,25 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
             a64_mov_imm(cg.code, A64_X9, inst.int_val);
             a64_str_imm(cg.code, A64_X9, A64_X0, 16);
             a64_add_imm(cg.code, A64_X0, A64_X0, 24);
-            cg_a64_store_local(cg, A64_X0, inst.dest);
+            cg_a64_store_local_ra(cg, A64_X0, inst.dest, ra);
         } else if inst.op == IR_OP_ALLOC_STACK {
             a64_mov_imm(cg.code, A64_X0, inst.offset + 8);
             cg_arm64_call_sym(cg, "__gat_alloc_mem");
-            cg_a64_store_local(cg, A64_X0, inst.dest);
+            cg_a64_store_local_ra(cg, A64_X0, inst.dest, ra);
         } else if inst.op == IR_OP_RETAIN {
-            cg_a64_load_local(cg, A64_X0, inst.src1);
+            cg_a64_load_local_ra(cg, A64_X0, inst.src1, ra);
             cg_arm64_call_sym(cg, "__gat_retain");
         } else if inst.op == IR_OP_RELEASE {
-            cg_a64_load_local(cg, A64_X0, inst.src1);
+            cg_a64_load_local_ra(cg, A64_X0, inst.src1, ra);
             cg_arm64_call_sym(cg, "__gat_release");
         } else if inst.op == IR_OP_WEAK_RETAIN {
-            cg_a64_load_local(cg, A64_X0, inst.src1);
+            cg_a64_load_local_ra(cg, A64_X0, inst.src1, ra);
             cg_arm64_call_sym(cg, "__gat_weak_retain");
         } else if inst.op == IR_OP_WEAK_RELEASE {
-            cg_a64_load_local(cg, A64_X0, inst.src1);
+            cg_a64_load_local_ra(cg, A64_X0, inst.src1, ra);
             cg_arm64_call_sym(cg, "__gat_weak_release");
         } else if inst.op == IR_OP_CALL {
-            if inst.arg_count >= 1 { cg_a64_load_local(cg, A64_X0, inst.src1); }
-            if inst.arg_count >= 2 { cg_a64_load_local(cg, A64_X1, inst.src2); }
-            if inst.arg_count >= 3 { cg_a64_load_local(cg, A64_X2, inst.offset); }
-            if inst.arg_count >= 4 { cg_a64_load_local(cg, A64_X3, inst.int_val); }
-            if inst.arg_count >= 5 { cg_a64_load_local(cg, A64_X4, inst.extra); }
+            let call_stk = cg_a64_emit_call_args(cg, inst, false, ra);
 
             let callee = inst.str_val;
             if str_eq(callee, "read_file") { callee = "__gat_read_file"; }
@@ -1557,10 +3141,14 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
             else if str_eq(callee, "str_sub") { callee = "__gat_str_sub"; }
             else if str_eq(callee, "str_concat") { callee = "__gat_str_concat"; }
             else if str_eq(callee, "str_from_int") { callee = "__gat_str_from_int"; }
+            else if str_eq(callee, "str_from_f64") { callee = "__gat_str_from_f64"; }
+            else if str_eq(callee, "str_from_f32") { callee = "__gat_str_from_f32"; }
             else if str_eq(callee, "get_cmd_arg") { callee = "__gat_get_cmd_arg"; }
             else if str_eq(callee, "sleep") { callee = "__gat_sleep"; }
+            else if str_eq(callee, "time_now") { callee = "__gat_time_now"; }
             else if str_eq(callee, "strong_retain") { callee = "__gat_retain"; }
             else if str_eq(callee, "strong_release") { callee = "__gat_release"; }
+            else if str_eq(callee, "strong_retain_if_nonzero") { callee = "__gat_strong_retain_if_nonzero"; }
             else if str_eq(callee, "weak_retain") { callee = "__gat_weak_retain"; }
             else if str_eq(callee, "weak_release") { callee = "__gat_weak_release"; }
             else if str_eq(callee, "strong_count") { callee = "__gat_strong_count"; }
@@ -1573,6 +3161,12 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
             else if str_eq(callee, "net_send") { callee = "__gat_net_send"; }
             else if str_eq(callee, "net_recv") { callee = "__gat_net_recv"; }
             else if str_eq(callee, "net_close") { callee = "__gat_net_close"; }
+            else if str_eq(callee, "event_poll_create") { callee = "__gat_event_poll_create"; }
+            else if str_eq(callee, "event_poll_wait") { callee = "__gat_event_poll_wait"; }
+            else if str_eq(callee, "event_poll_close") { callee = "__gat_event_poll_close"; }
+            else if str_eq(callee, "crypto_random_bytes") { callee = "__gat_crypto_random_bytes"; }
+            else if str_eq(callee, "fd_read") { callee = "__gat_fd_read"; }
+            else if str_eq(callee, "fd_write") { callee = "__gat_fd_write"; }
             else if str_eq(callee, "thread_spawn") { callee = "__gat_thread_spawn"; }
             else if str_eq(callee, "thread_join") { callee = "__gat_thread_join"; }
             else if str_eq(callee, "mutex_init") { callee = "__gat_mutex_init"; }
@@ -1589,35 +3183,75 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
             else if str_eq(callee, "simd_f64x2_add") { callee = "__gat_simd_f64x2_add"; }
 
             cg_arm64_call_sym(cg, callee);
+            if call_stk > 0 {
+                if call_stk <= 4095 {
+                    a64_add_imm(cg.code, A64_SP, A64_SP, call_stk);
+                } else {
+                    a64_mov_imm(cg.code, A64_X15, call_stk);
+                    a64_add_sp_reg(cg.code, A64_SP, A64_SP, A64_X15);
+                }
+            }
             if inst.dest != 0 {
-                cg_a64_store_local(cg, A64_X0, inst.dest);
+                if inst.type_kind == 9 {
+                    cg_a64_store_fp_local(cg, 0, inst.dest, ra, false);
+                } else if inst.type_kind == 10 {
+                    cg_a64_store_fp_local(cg, 0, inst.dest, ra, true);
+                } else {
+                    cg_a64_store_local_ra(cg, A64_X0, inst.dest, ra);
+                }
             }
         } else if inst.op == IR_OP_CONST_FN {
             cg_arm64_load_fn_addr(cg, A64_X9, inst.str_val);
             if inst.dest != 0 {
-                cg_a64_store_local(cg, A64_X9, inst.dest);
+                cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
             }
         } else if inst.op == IR_OP_CALL_INDIRECT {
-            cg_a64_load_local(cg, A64_X8, inst.src1);
-            if inst.arg_count >= 1 { cg_a64_load_local(cg, A64_X0, inst.src2); }
-            if inst.arg_count >= 2 { cg_a64_load_local(cg, A64_X1, inst.offset); }
-            if inst.arg_count >= 3 { cg_a64_load_local(cg, A64_X2, inst.int_val); }
-            if inst.arg_count >= 4 { cg_a64_load_local(cg, A64_X3, inst.extra); }
+            let ci_stk = cg_a64_emit_call_args(cg, inst, true, ra);
+            cg_a64_load_local_ra(cg, A64_X8, inst.src1, ra);
             a64_blr(cg.code, A64_X8);
+            if ci_stk > 0 {
+                if ci_stk <= 4095 {
+                    a64_add_imm(cg.code, A64_SP, A64_SP, ci_stk);
+                } else {
+                    a64_mov_imm(cg.code, A64_X15, ci_stk);
+                    a64_add_sp_reg(cg.code, A64_SP, A64_SP, A64_X15);
+                }
+            }
             if inst.dest != 0 {
-                cg_a64_store_local(cg, A64_X0, inst.dest);
+                if inst.type_kind == 9 {
+                    cg_a64_store_fp_local(cg, 0, inst.dest, ra, false);
+                } else if inst.type_kind == 10 {
+                    cg_a64_store_fp_local(cg, 0, inst.dest, ra, true);
+                } else {
+                    cg_a64_store_local_ra(cg, A64_X0, inst.dest, ra);
+                }
             }
         } else if inst.op == IR_OP_PRINT {
-            cg_a64_load_local(cg, A64_X0, inst.src1);
-            if inst.type_kind == TYPE_STRING {
-                cg_arm64_call_sym(cg, "__gat_print_str");
-            } else if inst.type_kind == TYPE_BOOL {
-                cg_arm64_call_sym(cg, "__gat_print_bool");
+            if inst.type_kind == 9 {
+                cg_a64_load_fp_local(cg, 0, inst.src1, ra, false);
+                cg_arm64_call_sym(cg, "__gat_print_f64");
+            } else if inst.type_kind == 10 {
+                cg_a64_load_fp_local(cg, 0, inst.src1, ra, true);
+                cg_arm64_call_sym(cg, "__gat_print_f32");
             } else {
-                cg_arm64_call_sym(cg, "__gat_print_i64");
+                cg_a64_load_local_ra(cg, A64_X0, inst.src1, ra);
+                if inst.type_kind == TYPE_STRING {
+                    cg_arm64_call_sym(cg, "__gat_print_str");
+                } else if inst.type_kind == TYPE_BOOL {
+                    cg_arm64_call_sym(cg, "__gat_print_bool");
+                } else {
+                    cg_arm64_call_sym(cg, "__gat_print_i64");
+                }
             }
         } else if inst.op == IR_OP_RETURN {
-            cg_a64_load_local(cg, A64_X0, inst.src1);
+            if fn_obj.ret_type_kind == 9 || inst.type_kind == 9 {
+                cg_a64_load_fp_local(cg, 0, inst.src1, ra, false);
+            } else if fn_obj.ret_type_kind == 10 || inst.type_kind == 10 {
+                cg_a64_load_fp_local(cg, 0, inst.src1, ra, true);
+            } else {
+                cg_a64_load_local_ra(cg, A64_X0, inst.src1, ra);
+            }
+            cg_a64_restore_callee_saved(cg, ra, save_base);
             a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
             a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
             if frame_size <= 4095 {
@@ -1632,7 +3266,7 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
         } else if inst.op == IR_OP_JUMP {
             cg_arm64_reloc(cg, inst.label, 1, 335544320); // 0x14000000 (B 0)
         } else if inst.op == IR_OP_BRANCH {
-            cg_a64_load_local(cg, A64_X9, inst.src1);
+            cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
             a64_cmp_imm(cg.code, A64_X9, 0);
             cg_arm64_reloc(cg, inst.label, 1, 1409286144); // 0x54000000 (B.EQ 0)
         }
@@ -1640,6 +3274,7 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
     }
 
     // Default epilogue
+    cg_a64_restore_callee_saved(cg, ra, save_base);
     a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
     a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
     if frame_size <= 4095 {
@@ -1649,4 +3284,5 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
         a64_add_sp_reg(cg.code, A64_SP, A64_SP, A64_X15);
     }
     a64_ret(cg.code, A64_LR);
+    ra_free_result(ra);
 }

@@ -17,6 +17,8 @@ class IRContext {
     strings_tail: StringConst;
     string_count: i64;
     locals: Symbol;
+    debug_info: i64;
+    cur_line: i64;
 }
 
 fn ir_new(tc: TypeChecker) -> IRContext {
@@ -30,7 +32,9 @@ fn ir_new(tc: TypeChecker) -> IRContext {
         strings_head: nil,
         strings_tail: nil,
         string_count: 0,
-        locals: nil
+        locals: nil,
+        debug_info: 0,
+        cur_line: 0
     };
 }
 
@@ -89,7 +93,11 @@ fn ir_emit(ctx: IRContext, op: i64, dest: i64, src1: i64) -> IRInst {
         type_kind: TYPE_INT,
         type_is_ref: 0,
         arg_count: 0,
-        next: nil
+        next: nil,
+        line: ctx.cur_line,
+        float_mask: 0,
+        extra_args: nil,
+        extra_float_mask: 0
     };
     if ctx.cur_fn.inst_head == nil {
         ctx.cur_fn.inst_head = inst;
@@ -101,10 +109,118 @@ fn ir_emit(ctx: IRContext, op: i64, dest: i64, src1: i64) -> IRInst {
     return inst;
 }
 
+fn ir_type_kind(ctx: IRContext, type_name: string) -> i64 {
+    if str_len(type_name) == 0 { return TYPE_INT; }
+    if str_eq(type_name, "void") { return TYPE_VOID; }
+    if str_eq(type_name, "i64") || str_eq(type_name, "i8") || str_eq(type_name, "array") { return TYPE_INT; }
+    if str_eq(type_name, "f64") { return TYPE_F64; }
+    if str_eq(type_name, "f32") { return TYPE_F32; }
+    if str_eq(type_name, "bool") { return TYPE_BOOL; }
+    if str_eq(type_name, "string") { return TYPE_STRING; }
+    if str_len(type_name) >= 4 {
+        if str_eq(str_sub(type_name, 0, 4), "raw ") { return TYPE_RAW; }
+    }
+    if str_len(type_name) >= 5 {
+        if str_eq(str_sub(type_name, 0, 5), "weak ") { return TYPE_WEAK; }
+    }
+    if tc_is_fn_type(type_name) { return TYPE_FN; }
+    if ctx != nil {
+        if ctx.tc != nil {
+            let ti = tc_find_type(ctx.tc, type_name);
+            if ti != nil { return ti.kind; }
+        }
+    }
+    return TYPE_INT;
+}
+
+fn ir_float_code(type_kind: i64) -> i64 {
+    if type_kind == TYPE_F64 { return 1; }
+    if type_kind == TYPE_F32 { return 2; }
+    return 0;
+}
+
+fn ir_pow4(idx: i64) -> i64 {
+    let p: i64 = 1;
+    let i: i64 = 0;
+    while i < idx {
+        p = p * 4;
+        i = i + 1;
+    }
+    return p;
+}
+
+fn ir_f64_bits_to_f32_bits(bits64: i64) -> i64 {
+    let sign: i64 = 0;
+    let mag: i64 = bits64;
+    if mag < 0 {
+        sign = 1;
+        mag = (mag + 4611686018427387904) + 4611686018427387904;
+    }
+    let pow2_52: i64 = 4503599627370496;
+    let exp64 = mag / pow2_52;
+    let mant64 = mag % pow2_52;
+    let sign32 = sign * 2147483648;
+    if exp64 == 0 && mant64 == 0 {
+        return sign32;
+    }
+    if exp64 == 2047 {
+        if mant64 == 0 {
+            return sign32 + 2139095040; // 0x7F800000
+        }
+        return sign32 + 2143289344; // 0x7FC00000
+    }
+    if exp64 == 0 {
+        return sign32;
+    }
+    let e = exp64 - 1023;
+    let exp32 = e + 127;
+    if exp32 >= 255 {
+        return sign32 + 2139095040;
+    }
+    if exp32 >= 1 {
+        let pow2_29: i64 = 536870912;
+        let pow2_28: i64 = 268435456;
+        let mant32 = mant64 / pow2_29;
+        let rem = mant64 % pow2_29;
+        if rem > pow2_28 || (rem == pow2_28 && (mant32 % 2) == 1) {
+            mant32 = mant32 + 1;
+            if mant32 == 8388608 {
+                mant32 = 0;
+                exp32 = exp32 + 1;
+                if exp32 >= 255 {
+                    return sign32 + 2139095040;
+                }
+            }
+        }
+        return sign32 + exp32 * 8388608 + mant32;
+    }
+    if exp32 < (0 - 24) {
+        return sign32;
+    }
+    let sig53 = pow2_52 + mant64;
+    let shift = 30 - exp32;
+    let pow_s: i64 = 1;
+    let k: i64 = 0;
+    while k < shift {
+        pow_s = pow_s * 2;
+        k = k + 1;
+    }
+    let mant32 = sig53 / pow_s;
+    let rem = sig53 % pow_s;
+    let half = pow_s / 2;
+    if rem > half || (rem == half && (mant32 % 2) == 1) {
+        mant32 = mant32 + 1;
+    }
+    if mant32 == 8388608 {
+        return sign32 + 8388608;
+    }
+    return sign32 + mant32;
+}
+
 fn ir_set_local(ctx: IRContext, name: string, val_id: i64, is_ref: i64, type_name: string) {
     let s = new Symbol {
         name: name,
-        type_kind: TYPE_INT,
+        type_kind: ir_type_kind(ctx, type_name),
         type_name: type_name,
         is_ref: is_ref,
         size: 8,
@@ -155,9 +271,12 @@ fn ir_get_expr_type(ctx: IRContext, expr: ASTNode) -> string {
         let callee = expr.str_val;
         if str_eq(callee, "str_concat") || str_eq(callee, "str_sub") ||
            str_eq(callee, "str_from_int") || str_eq(callee, "get_cmd_arg") ||
-           str_eq(callee, "read_file") || str_eq(callee, "get_temp_dir") {
+           str_eq(callee, "read_file") || str_eq(callee, "get_temp_dir") ||
+           str_eq(callee, "str_from_f64") || str_eq(callee, "__gat_str_from_f64") ||
+           str_eq(callee, "str_from_f32") || str_eq(callee, "__gat_str_from_f32") {
             return "string";
-        } else if str_eq(callee, "str_eq") || str_eq(callee, "delete_file") {
+        } else if str_eq(callee, "str_eq") || str_eq(callee, "delete_file") ||
+                  str_eq(callee, "strong_retain_if_nonzero") || str_eq(callee, "__gat_strong_retain_if_nonzero") {
             return "bool";
         } else if str_eq(callee, "str_len") || str_eq(callee, "str_char") ||
                   str_eq(callee, "alloc_mem") || str_eq(callee, "get_pid") ||
@@ -165,15 +284,43 @@ fn ir_get_expr_type(ctx: IRContext, expr: ASTNode) -> string {
                   str_eq(callee, "net_socket") || str_eq(callee, "net_connect") ||
                   str_eq(callee, "net_bind") || str_eq(callee, "net_listen") ||
                   str_eq(callee, "net_accept") || str_eq(callee, "net_send") ||
-                  str_eq(callee, "net_recv") || str_eq(callee, "net_close") {
+                  str_eq(callee, "net_recv") || str_eq(callee, "net_close") ||
+                  str_eq(callee, "event_poll_create") || str_eq(callee, "event_poll_wait") || str_eq(callee, "event_poll_close") ||
+                  str_eq(callee, "__gat_event_poll_create") || str_eq(callee, "__gat_event_poll_wait") || str_eq(callee, "__gat_event_poll_close") ||
+                  str_eq(callee, "crypto_random_bytes") || str_eq(callee, "__gat_crypto_random_bytes") ||
+                  str_eq(callee, "fd_read") || str_eq(callee, "fd_write") ||
+                  str_eq(callee, "__gat_fd_read") || str_eq(callee, "__gat_fd_write") ||
+                  str_eq(callee, "time_now") || str_eq(callee, "__gat_time_now") {
             return "i64";
         }
+    } else if expr.kind == AST_CAST {
+        return expr.type_name;
+    } else if expr.kind == AST_BIN_OP {
+        let op = expr.str_val;
+        if str_eq(op, "==") || str_eq(op, "!=") || str_eq(op, "<") ||
+           str_eq(op, "<=") || str_eq(op, ">") || str_eq(op, ">=") ||
+           str_eq(op, "&&") || str_eq(op, "||") {
+            return "bool";
+        }
+        let lt = ir_get_expr_type(ctx, expr.left);
+        let rt = ir_get_expr_type(ctx, expr.right);
+        if str_eq(lt, "f64") || str_eq(rt, "f64") { return "f64"; }
+        if str_eq(lt, "f32") || str_eq(rt, "f32") { return "f32"; }
+        return "i64";
+    } else if expr.kind == AST_UN_OP {
+        if str_eq(expr.str_val, "!") { return "bool"; }
+        if str_eq(expr.str_val, "-") { return ir_get_expr_type(ctx, expr.left); }
+        return "i64";
+    } else if expr.kind == AST_INTERP_EXPR {
+        return "string";
     } else if expr.kind == AST_ARRAY_LIT {
         return "array";
     } else if expr.kind == AST_STR_LIT {
         return "string";
     } else if expr.kind == AST_BOOL_LIT {
         return "bool";
+    } else if expr.kind == AST_FLOAT_LIT {
+        return "f64";
     } else if expr.kind == AST_INT_LIT {
         return "i64";
     }
@@ -186,6 +333,7 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "TOK_INT") { return 2; }
     if str_eq(name, "TOK_STRING") { return 3; }
     if str_eq(name, "TOK_BOOL") { return 4; }
+    if str_eq(name, "TOK_FLOAT") { return 5; }
     if str_eq(name, "TOK_FN") { return 10; }
     if str_eq(name, "TOK_LET") { return 11; }
     if str_eq(name, "TOK_STRUCT") { return 12; }
@@ -255,6 +403,7 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "AST_ENUM_VARIANT") { return 15; }
     if str_eq(name, "AST_MATCH_STMT") { return 16; }
     if str_eq(name, "AST_MATCH_ARM") { return 17; }
+    if str_eq(name, "AST_IMPORT_DECL") { return 18; }
     if str_eq(name, "AST_INT_LIT") { return 20; }
     if str_eq(name, "AST_STR_LIT") { return 21; }
     if str_eq(name, "AST_BOOL_LIT") { return 22; }
@@ -271,6 +420,9 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "AST_INTERP_EXPR") { return 33; }
     if str_eq(name, "AST_AWAIT_EXPR") { return 34; }
     if str_eq(name, "AST_ASYNC_FN_DECL") { return 35; }
+    if str_eq(name, "AST_FLOAT_LIT") { return 36; }
+    if str_eq(name, "AST_CAST") { return 37; }
+    if str_eq(name, "AST_METHOD_CALL") { return 38; }
 
     if str_eq(name, "IR_OP_ALLOC_HEAP") { return 1; }
     if str_eq(name, "IR_OP_ALLOC_STACK") { return 2; }
@@ -296,6 +448,8 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "IR_OP_CALL_INDIRECT") { return 22; }
     if str_eq(name, "IR_OP_WEAK_RETAIN") { return 23; }
     if str_eq(name, "IR_OP_WEAK_RELEASE") { return 24; }
+    if str_eq(name, "IR_OP_CONST_FLOAT") { return 25; }
+    if str_eq(name, "IR_OP_CAST") { return 26; }
 
     if str_eq(name, "TYPE_VOID") { return 0; }
     if str_eq(name, "TYPE_INT") { return 1; }
@@ -306,18 +460,23 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "TYPE_RAW") { return 6; }
     if str_eq(name, "TYPE_FN") { return 7; }
     if str_eq(name, "TYPE_WEAK") { return 8; }
+    if str_eq(name, "TYPE_F64") { return 9; }
+    if str_eq(name, "TYPE_F32") { return 10; }
 
     if str_eq(name, "TARGET_WINDOWS") { return 1; }
     if str_eq(name, "TARGET_LINUX") { return 2; }
     if str_eq(name, "TARGET_LINUX_ARM64") { return 3; }
     if str_eq(name, "TARGET_MACOS_ARM64") { return 4; }
+    if str_eq(name, "TARGET_WASM") { return 5; }
 
     if str_eq(name, "ARCH_X86_64") { return 1; }
     if str_eq(name, "ARCH_AARCH64") { return 2; }
+    if str_eq(name, "ARCH_WASM") { return 3; }
 
     if str_eq(name, "OS_WINDOWS") { return 1; }
     if str_eq(name, "OS_LINUX") { return 2; }
     if str_eq(name, "OS_MACOS") { return 3; }
+    if str_eq(name, "OS_WASM") { return 4; }
 
     if str_eq(name, "A64_X0") { return 0; }
     if str_eq(name, "A64_X1") { return 1; }
@@ -357,6 +516,10 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "A64_COND_NE") { return 1; }
     if str_eq(name, "A64_COND_CS") { return 2; }
     if str_eq(name, "A64_COND_CC") { return 3; }
+    if str_eq(name, "A64_COND_MI") { return 4; }
+    if str_eq(name, "A64_COND_PL") { return 5; }
+    if str_eq(name, "A64_COND_HI") { return 8; }
+    if str_eq(name, "A64_COND_LS") { return 9; }
     if str_eq(name, "A64_COND_GE") { return 10; }
     if str_eq(name, "A64_COND_LT") { return 11; }
     if str_eq(name, "A64_COND_GT") { return 12; }
@@ -379,11 +542,47 @@ fn get_const_val(name: string) -> i64 {
 
 fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
     if expr == nil { return 0; }
+    let prev_line = ctx.cur_line;
+    if expr.line > 0 {
+        ctx.cur_line = expr.line;
+    }
+    let res = ir_build_expr_inner(ctx, expr);
+    ctx.cur_line = prev_line;
+    return res;
+}
+
+fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
+    if expr == nil { return 0; }
 
     if expr.kind == AST_INT_LIT {
         let dest = ir_alloc_val(ctx);
         let inst = ir_emit(ctx, IR_OP_CONST_INT, dest, 0);
         inst.int_val = expr.int_val;
+        return dest;
+    }
+
+    if expr.kind == AST_FLOAT_LIT {
+        let dest = ir_alloc_val(ctx);
+        let inst = ir_emit(ctx, IR_OP_CONST_FLOAT, dest, 0);
+        if expr.type_kind == TYPE_F32 || str_eq(expr.type_name, "f32") {
+            inst.type_kind = TYPE_F32;
+            inst.int_val = ir_f64_bits_to_f32_bits(expr.int_val);
+        } else {
+            inst.type_kind = TYPE_F64;
+            inst.int_val = expr.int_val;
+        }
+        return dest;
+    }
+
+    if expr.kind == AST_CAST {
+        let src_val = ir_build_expr(ctx, expr.left);
+        let src_t = ir_get_expr_type(ctx, expr.left);
+        let src_kind = ir_type_kind(ctx, src_t);
+        let dst_kind = ir_type_kind(ctx, expr.type_name);
+        let dest = ir_alloc_val(ctx);
+        let inst = ir_emit(ctx, IR_OP_CAST, dest, src_val);
+        inst.type_kind = dst_kind;
+        inst.extra = src_kind;
         return dest;
     }
 
@@ -430,12 +629,83 @@ fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
     }
 
     if expr.kind == AST_BIN_OP {
+        if str_eq(expr.str_val, "&&") {
+            let res = ir_alloc_val(ctx);
+            let false_lbl = ir_new_label(ctx, ".L_and_false_");
+            let end_lbl = ir_new_label(ctx, ".L_and_end_");
+            let left = ir_build_expr(ctx, expr.left);
+            let b1 = ir_emit(ctx, IR_OP_BRANCH, 0, left);
+            b1.label = false_lbl;
+            let right = ir_build_expr(ctx, expr.right);
+            let b2 = ir_emit(ctx, IR_OP_BRANCH, 0, right);
+            b2.label = false_lbl;
+            let c1 = ir_emit(ctx, IR_OP_CONST_BOOL, res, 0);
+            c1.int_val = 1;
+            let j1 = ir_emit(ctx, IR_OP_JUMP, 0, 0);
+            j1.label = end_lbl;
+            let lf = ir_emit(ctx, IR_OP_LABEL, 0, 0);
+            lf.label = false_lbl;
+            let c0 = ir_emit(ctx, IR_OP_CONST_BOOL, res, 0);
+            c0.int_val = 0;
+            let le = ir_emit(ctx, IR_OP_LABEL, 0, 0);
+            le.label = end_lbl;
+            return res;
+        }
+        if str_eq(expr.str_val, "||") {
+            let res = ir_alloc_val(ctx);
+            let eval_r_lbl = ir_new_label(ctx, ".L_or_rhs_");
+            let false_lbl = ir_new_label(ctx, ".L_or_false_");
+            let end_lbl = ir_new_label(ctx, ".L_or_end_");
+            let left = ir_build_expr(ctx, expr.left);
+            let b1 = ir_emit(ctx, IR_OP_BRANCH, 0, left);
+            b1.label = eval_r_lbl;
+            let c1 = ir_emit(ctx, IR_OP_CONST_BOOL, res, 0);
+            c1.int_val = 1;
+            let j1 = ir_emit(ctx, IR_OP_JUMP, 0, 0);
+            j1.label = end_lbl;
+            let lr = ir_emit(ctx, IR_OP_LABEL, 0, 0);
+            lr.label = eval_r_lbl;
+            let right = ir_build_expr(ctx, expr.right);
+            let b2 = ir_emit(ctx, IR_OP_BRANCH, 0, right);
+            b2.label = false_lbl;
+            let c2 = ir_emit(ctx, IR_OP_CONST_BOOL, res, 0);
+            c2.int_val = 1;
+            let j2 = ir_emit(ctx, IR_OP_JUMP, 0, 0);
+            j2.label = end_lbl;
+            let lf = ir_emit(ctx, IR_OP_LABEL, 0, 0);
+            lf.label = false_lbl;
+            let c0 = ir_emit(ctx, IR_OP_CONST_BOOL, res, 0);
+            c0.int_val = 0;
+            let le = ir_emit(ctx, IR_OP_LABEL, 0, 0);
+            le.label = end_lbl;
+            return res;
+        }
         let left = ir_build_expr(ctx, expr.left);
         let right = ir_build_expr(ctx, expr.right);
+        let lt = ir_get_expr_type(ctx, expr.left);
+        let rt = ir_get_expr_type(ctx, expr.right);
+        if str_eq(lt, "f64") && str_eq(rt, "f32") {
+            let widened_r = ir_alloc_val(ctx);
+            let cast_inst = ir_emit(ctx, IR_OP_CAST, widened_r, right);
+            cast_inst.type_kind = TYPE_F64;
+            cast_inst.extra = TYPE_F32;
+            right = widened_r;
+        } else if str_eq(lt, "f32") && str_eq(rt, "f64") {
+            let widened_l = ir_alloc_val(ctx);
+            let cast_inst = ir_emit(ctx, IR_OP_CAST, widened_l, left);
+            cast_inst.type_kind = TYPE_F64;
+            cast_inst.extra = TYPE_F32;
+            left = widened_l;
+        }
         let dest = ir_alloc_val(ctx);
         let inst = ir_emit(ctx, IR_OP_BIN_OP, dest, left);
         inst.src2 = right;
         inst.str_val = expr.str_val;
+        if str_eq(lt, "f64") || str_eq(rt, "f64") {
+            inst.type_kind = TYPE_F64;
+        } else if str_eq(lt, "f32") || str_eq(rt, "f32") {
+            inst.type_kind = TYPE_F32;
+        }
         return dest;
     }
 
@@ -444,6 +714,14 @@ fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
         let dest = ir_alloc_val(ctx);
         let inst = ir_emit(ctx, IR_OP_UN_OP, dest, right);
         inst.str_val = expr.str_val;
+        if str_eq(expr.str_val, "-") {
+            let lt = ir_get_expr_type(ctx, expr.left);
+            if str_eq(lt, "f64") {
+                inst.type_kind = TYPE_F64;
+            } else if str_eq(lt, "f32") {
+                inst.type_kind = TYPE_F32;
+            }
+        }
         return dest;
     }
 
@@ -464,6 +742,12 @@ fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
                         t_kind = TYPE_STRING;
                     } else if str_eq(t_name, "bool") {
                         t_kind = TYPE_BOOL;
+                    } else if str_eq(t_name, "f64") {
+                        t_kind = TYPE_F64;
+                    } else if str_eq(t_name, "f32") {
+                        t_kind = TYPE_F32;
+                    } else if arg.kind == AST_FLOAT_LIT {
+                        t_kind = TYPE_F64;
                     }
                 }
                 inst.type_kind = t_kind;
@@ -506,6 +790,16 @@ fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
             }
         }
 
+        let n_args: i64 = 0;
+        let tmp_a = expr.child;
+        while tmp_a != nil {
+            n_args = n_args + 1;
+            tmp_a = tmp_a.next;
+        }
+        let tmp_args: raw i64 = nil;
+        if n_args > 4 {
+            tmp_args = alloc_mem(n_args * 8);
+        }
         let arg = expr.child;
         let count: i64 = 0;
         let a1: i64 = 0;
@@ -513,13 +807,25 @@ fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
         let a3: i64 = 0;
         let a4: i64 = 0;
         let a5: i64 = 0;
+        let fmask: i64 = 0;
+        let extra_fmask: i64 = 0;
         while arg != nil {
             let v = ir_build_expr(ctx, arg);
+            let arg_t = ir_get_expr_type(ctx, arg);
+            let arg_fc = ir_float_code(ir_type_kind(ctx, arg_t));
+            if count < 8 && arg_fc > 0 {
+                fmask = fmask + arg_fc * ir_pow4(count);
+            } else if count >= 8 && count < 32 && arg_fc > 0 {
+                extra_fmask = extra_fmask + arg_fc * ir_pow4(count - 8);
+            }
             if count == 0 { a1 = v; }
             else if count == 1 { a2 = v; }
             else if count == 2 { a3 = v; }
             else if count == 3 { a4 = v; }
             else if count == 4 { a5 = v; }
+            if tmp_args != nil {
+                tmp_args[count] = v;
+            }
             count = count + 1;
             arg = arg.next;
         }
@@ -535,6 +841,17 @@ fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
                 inst.int_val = a3;
                 inst.extra = a4;
                 inst.arg_count = count;
+                if count > 4 {
+                    inst.extra_args = tmp_args;
+                }
+                inst.extra_float_mask = extra_fmask;
+                let ret_t = "i64";
+                if tc_is_fn_type(local_fn.type_name) {
+                    ret_t = tc_extract_fn_ret_type(local_fn.type_name);
+                }
+                let ret_kind = ir_type_kind(ctx, ret_t);
+                inst.type_kind = ret_kind;
+                inst.float_mask = fmask + ir_float_code(ret_kind) * 65536;
                 return dest;
             }
         }
@@ -547,6 +864,16 @@ fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
         inst.extra = a5;
         inst.str_val = expr.str_val;
         inst.arg_count = count;
+        if count > 5 {
+            inst.extra_args = tmp_args;
+        } else if tmp_args != nil {
+            free_mem(tmp_args);
+        }
+        inst.extra_float_mask = extra_fmask;
+        let ret_t = ir_get_expr_type(ctx, expr);
+        let ret_kind = ir_type_kind(ctx, ret_t);
+        inst.type_kind = ret_kind;
+        inst.float_mask = fmask + ir_float_code(ret_kind) * 65536;
         return dest;
     }
 
@@ -651,6 +978,12 @@ fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
                 inst.type_kind = TYPE_STRING;
             } else if arg.kind == AST_BOOL_LIT || str_eq(type_n, "bool") {
                 inst.type_kind = TYPE_BOOL;
+            } else if str_eq(type_n, "f64") {
+                inst.type_kind = TYPE_F64;
+            } else if str_eq(type_n, "f32") {
+                inst.type_kind = TYPE_F32;
+            } else if arg.kind == AST_FLOAT_LIT {
+                inst.type_kind = TYPE_F64;
             } else {
                 inst.type_kind = TYPE_INT;
             }
@@ -662,12 +995,37 @@ fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
     if expr.kind == AST_INTERP_EXPR {
         let v = ir_build_expr(ctx, expr.left);
         let type_n = ir_get_expr_type(ctx, expr.left);
-        if expr.left.kind == AST_STR_LIT || str_eq(type_n, "string") {
+        if str_eq(type_n, "string") {
             return v;
+        }
+        if expr.left != nil {
+            if expr.left.kind == AST_STR_LIT {
+                return v;
+            }
         }
         let dest = ir_alloc_val(ctx);
         let inst = ir_emit(ctx, IR_OP_CALL, dest, v);
-        inst.str_val = "str_from_int";
+        if str_eq(type_n, "f64") {
+            inst.str_val = "str_from_f64";
+            inst.float_mask = 1;
+        } else if str_eq(type_n, "f32") {
+            inst.str_val = "str_from_f32";
+            inst.float_mask = 2;
+        } else {
+            let is_flit = false;
+            if expr.left != nil {
+                if expr.left.kind == AST_FLOAT_LIT {
+                    is_flit = true;
+                }
+            }
+            if is_flit {
+                inst.str_val = "str_from_f64";
+                inst.float_mask = 1;
+            } else {
+                inst.str_val = "str_from_int";
+            }
+        }
+        inst.type_kind = TYPE_STRING;
         inst.arg_count = 1;
         return dest;
     }
@@ -676,6 +1034,16 @@ fn ir_build_expr(ctx: IRContext, expr: ASTNode) -> i64 {
 }
 
 fn ir_build_stmt(ctx: IRContext, stmt: ASTNode) {
+    if stmt == nil { return; }
+    let prev_line = ctx.cur_line;
+    if stmt.line > 0 {
+        ctx.cur_line = stmt.line;
+    }
+    ir_build_stmt_inner(ctx, stmt);
+    ctx.cur_line = prev_line;
+}
+
+fn ir_build_stmt_inner(ctx: IRContext, stmt: ASTNode) {
     if stmt == nil { return; }
 
     if stmt.kind == AST_EXPR_STMT {
@@ -686,11 +1054,12 @@ fn ir_build_stmt(ctx: IRContext, stmt: ASTNode) {
     if stmt.kind == AST_LET_STMT {
         let val = ir_build_expr(ctx, stmt.left);
         let var_id = ir_alloc_val(ctx);
-        ir_emit(ctx, IR_OP_COPY, var_id, val);
+        let cp = ir_emit(ctx, IR_OP_COPY, var_id, val);
         let type_n = stmt.type_name;
         if str_len(type_n) == 0 {
             type_n = ir_get_expr_type(ctx, stmt.left);
         }
+        cp.type_kind = ir_type_kind(ctx, type_n);
         let ti = tc_find_type(ctx.tc, type_n);
         let is_ref: i64 = 0;
         if ti != nil {
@@ -710,7 +1079,8 @@ fn ir_build_stmt(ctx: IRContext, stmt: ASTNode) {
         if stmt.left.kind == AST_IDENT {
             let sym = ir_get_local(ctx, stmt.left.str_val);
             if sym != nil {
-                ir_emit(ctx, IR_OP_COPY, sym.offset, rhs);
+                let cp = ir_emit(ctx, IR_OP_COPY, sym.offset, rhs);
+                cp.type_kind = sym.type_kind;
             }
         } else if stmt.left.kind == AST_MEMBER {
             let obj = ir_build_expr(ctx, stmt.left.left);
@@ -719,6 +1089,7 @@ fn ir_build_stmt(ctx: IRContext, stmt: ASTNode) {
             let offset = tc_get_field_offset(ti, stmt.left.str_val);
             let inst = ir_emit(ctx, IR_OP_STORE, obj, rhs);
             inst.offset = offset;
+            inst.type_kind = ir_type_kind(ctx, tc_get_field_type(ti, stmt.left.str_val));
         } else if stmt.left.kind == AST_INDEX {
             let base = ir_build_expr(ctx, stmt.left.left);
             let idx = ir_build_expr(ctx, stmt.left.right);
@@ -739,7 +1110,10 @@ fn ir_build_stmt(ctx: IRContext, stmt: ASTNode) {
         if stmt.left != nil {
             ret_val = ir_build_expr(ctx, stmt.left);
         }
-        ir_emit(ctx, IR_OP_RETURN, 0, ret_val);
+        let ret_inst = ir_emit(ctx, IR_OP_RETURN, 0, ret_val);
+        if ctx.cur_fn != nil {
+            ret_inst.type_kind = ctx.cur_fn.ret_type_kind;
+        }
         return;
     }
 
@@ -867,13 +1241,17 @@ fn ir_build_block(ctx: IRContext, block: ASTNode) {
 }
 
 fn ir_build_function(ctx: IRContext, fn_decl: ASTNode) {
+    let ret_k = ir_type_kind(ctx, fn_decl.type_name);
     let fn_obj = new IRFunc {
         name: fn_decl.str_val,
         param_count: 0,
         max_local: 0,
         inst_head: nil,
         inst_tail: nil,
-        next: nil
+        next: nil,
+        ret_type_kind: ret_k,
+        param_float_mask: 0,
+        param_extra_float_mask: 0
     };
     ctx.cur_fn = fn_obj;
     ctx.val_seq = 1;
@@ -882,18 +1260,29 @@ fn ir_build_function(ctx: IRContext, fn_decl: ASTNode) {
     // Parameters (borrowed by default)
     let p = fn_decl.left;
     let p_idx: i64 = 0;
+    let p_fmask: i64 = 0;
+    let p_extra_fmask: i64 = 0;
     while p != nil {
         let pid = ir_alloc_val(ctx);
         ir_set_local(ctx, p.str_val, pid, 0, p.type_name);
+        let p_fc = ir_float_code(ir_type_kind(ctx, p.type_name));
+        if p_idx < 8 && p_fc > 0 {
+            p_fmask = p_fmask + p_fc * ir_pow4(p_idx);
+        } else if p_idx >= 8 && p_idx < 32 && p_fc > 0 {
+            p_extra_fmask = p_extra_fmask + p_fc * ir_pow4(p_idx - 8);
+        }
         p_idx = p_idx + 1;
         p = p.next;
     }
     fn_obj.param_count = p_idx;
+    fn_obj.param_float_mask = p_fmask;
+    fn_obj.param_extra_float_mask = p_extra_fmask;
 
     ir_build_block(ctx, fn_decl.right);
 
     if fn_obj.inst_tail == nil || fn_obj.inst_tail.op != IR_OP_RETURN {
-        ir_emit(ctx, IR_OP_RETURN, 0, 0);
+        let r_inst = ir_emit(ctx, IR_OP_RETURN, 0, 0);
+        r_inst.type_kind = fn_obj.ret_type_kind;
     }
 
     if ctx.funcs_head == nil {

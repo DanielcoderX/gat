@@ -1,27 +1,37 @@
 // ============================================================================
-// std/event.gat - Experimental Event Loop & Timer Scheduler
+// std/event.gat - OS-Polled Event Loop & Async Task Scheduler
 // ============================================================================
 //
-// EXPERIMENTAL:
-// Single-threaded event-loop abstraction for timer tasks and socket probing.
-// Note: timers currently sleep sequentially via proc_sleep(), and EVENT_READ
-// marks readiness as a stub without OS poll()/kqueue()/epoll() integration.
+// Single-threaded OS-polled event loop (kqueue on macOS, epoll on Linux,
+// WSAPoll on Windows) and resumable async/await coroutine task scheduler.
 
 import "std/net.gat";
 import "std/vec.gat";
 import "std/process.gat";
 
-// Event callback function type: (context: i64) -> void
+// Event kinds
 let EVENT_READ: i64 = 1;
 let EVENT_WRITE: i64 = 2;
 let EVENT_TIMER: i64 = 3;
+let EVENT_TASK: i64 = 4;
+
+class AsyncTaskFrame {
+    __step_fn: fn(raw i8) -> i64;
+    __state: i64;
+    __result: i64;
+    __wait_fd: i64;
+    __wait_kind: i64;
+}
 
 class EventTask {
     task_id: i64;
     kind: i64;
+    wait_kind: i64;
     fd: i64;
     delay_ms: i64;
     fired: i64;
+    ready_events: i64;
+    frame: AsyncTaskFrame;
     next: EventTask;
 }
 
@@ -30,6 +40,14 @@ class EventLoop {
     tasks_tail: EventTask;
     task_count: i64;
     running: bool;
+    poll_fd: i64;
+
+    deinit {
+        if self.poll_fd >= 0 {
+            event_poll_close(self.poll_fd);
+            self.poll_fd = 0 - 1;
+        }
+    }
 }
 
 fn event_loop_new() -> EventLoop {
@@ -37,8 +55,17 @@ fn event_loop_new() -> EventLoop {
         tasks_head: nil,
         tasks_tail: nil,
         task_count: 0,
-        running: true
+        running: true,
+        poll_fd: event_poll_create()
     };
+}
+
+fn event_loop_close(loop: EventLoop) {
+    if loop == nil { return; }
+    if loop.poll_fd >= 0 {
+        event_poll_close(loop.poll_fd);
+        loop.poll_fd = 0 - 1;
+    }
 }
 
 // Register a timer task to fire after delay_ms
@@ -48,10 +75,13 @@ fn event_add_timer(loop: EventLoop, delay_ms: i64) -> i64 {
 
     let task = new EventTask {
         task_id: id,
-        kind: EVENT_TIMER,
+        kind: 3,
+        wait_kind: 3,
         fd: 0 - 1,
         delay_ms: delay_ms,
         fired: 0,
+        ready_events: 0,
+        frame: nil,
         next: nil
     };
 
@@ -65,17 +95,20 @@ fn event_add_timer(loop: EventLoop, delay_ms: i64) -> i64 {
     return id;
 }
 
-// Register a socket for read readiness polling
+// Register a socket/fd for read readiness polling
 fn event_add_read(loop: EventLoop, fd: i64) -> i64 {
     let id = loop.task_count + 1;
     loop.task_count = loop.task_count + 1;
 
     let task = new EventTask {
         task_id: id,
-        kind: EVENT_READ,
+        kind: 1,
+        wait_kind: 1,
         fd: fd,
         delay_ms: 0,
         fired: 0,
+        ready_events: 0,
+        frame: nil,
         next: nil
     };
 
@@ -89,38 +122,256 @@ fn event_add_read(loop: EventLoop, fd: i64) -> i64 {
     return id;
 }
 
+// Register a socket/fd for write readiness polling
+fn event_add_write(loop: EventLoop, fd: i64) -> i64 {
+    let id = loop.task_count + 1;
+    loop.task_count = loop.task_count + 1;
+
+    let task = new EventTask {
+        task_id: id,
+        kind: 2,
+        wait_kind: 2,
+        fd: fd,
+        delay_ms: 0,
+        fired: 0,
+        ready_events: 0,
+        frame: nil,
+        next: nil
+    };
+
+    if loop.tasks_head == nil {
+        loop.tasks_head = task;
+        loop.tasks_tail = task;
+    } else {
+        loop.tasks_tail.next = task;
+        loop.tasks_tail = task;
+    }
+    return id;
+}
+
+// Spawn a resumable async task frame onto the event loop
+fn async_spawn(loop: EventLoop, task_frame: raw i8) -> i64 {
+    let id = loop.task_count + 1;
+    loop.task_count = loop.task_count + 1;
+    let f: AsyncTaskFrame = task_frame;
+
+    let task = new EventTask {
+        task_id: id,
+        kind: 4,
+        wait_kind: 0,
+        fd: 0 - 1,
+        delay_ms: 0,
+        fired: 0,
+        ready_events: 1,
+        frame: f,
+        next: nil
+    };
+
+    if loop.tasks_head == nil {
+        loop.tasks_head = task;
+        loop.tasks_tail = task;
+    } else {
+        loop.tasks_tail.next = task;
+        loop.tasks_tail = task;
+    }
+    return id;
+}
+
+fn event_step_async_task(cur: EventTask) -> i64 {
+    let f: AsyncTaskFrame = cur.frame;
+    if f == nil {
+        cur.fired = 1;
+        cur.ready_events = 0;
+        return 1;
+    }
+    let step_fn: fn(raw i8) -> i64 = f.__step_fn;
+    let rc: i64 = step_fn(f);
+    if rc != 0 {
+        cur.fired = 1;
+        cur.ready_events = 0;
+        cur.wait_kind = 0;
+        return 1;
+    }
+    let wk: i64 = f.__wait_kind;
+    let wfd: i64 = f.__wait_fd;
+    cur.wait_kind = wk;
+    if wk == 1 || wk == 2 {
+        cur.fd = wfd;
+        cur.delay_ms = 0;
+        cur.ready_events = 0;
+    } else if wk == 3 {
+        cur.fd = 0 - 1;
+        cur.delay_ms = wfd;
+        if wfd <= 0 {
+            cur.ready_events = 1;
+        } else {
+            cur.ready_events = 0;
+        }
+    } else {
+        cur.fd = 0 - 1;
+        cur.delay_ms = 0;
+        cur.ready_events = 1;
+    }
+    return 0;
+}
+
 // Single step / tick of the event loop
 fn event_loop_step(loop: EventLoop) -> i64 {
-    let cur = loop.tasks_head;
+    if loop == nil { return 0; }
     let events_handled: i64 = 0;
 
+    // Pass 1: Advance any async tasks that are currently ready to step
+    let cur = loop.tasks_head;
     while cur != nil {
-        if cur.fired == 0 {
-            if cur.kind == EVENT_TIMER {
-                if cur.delay_ms > 0 {
-                    proc_sleep(cur.delay_ms);
-                }
-                cur.fired = 1;
-                events_handled = events_handled + 1;
-            } else if cur.kind == EVENT_READ {
-                // Check read readiness by attempting a peek/non-blocking probe
-                cur.fired = 1;
+        if cur.fired == 0 && cur.kind == 4 && cur.ready_events != 0 {
+            let done = event_step_async_task(cur);
+            if done != 0 {
                 events_handled = events_handled + 1;
             }
         }
         cur = cur.next;
     }
+
+    // Pass 2: Gather pending I/O descriptors and minimum timer wait
+    let fd_count: i64 = 0;
+    let min_timer_ms: i64 = 0 - 1;
+    let has_immediate: i64 = 0;
+
+    cur = loop.tasks_head;
+    while cur != nil {
+        if cur.fired == 0 {
+            if cur.kind == 4 && cur.ready_events != 0 {
+                has_immediate = 1;
+            } else if (cur.wait_kind == 1 || cur.wait_kind == 2) && cur.fd >= 0 {
+                fd_count = fd_count + 1;
+            } else if cur.wait_kind == 3 {
+                if cur.delay_ms <= 0 {
+                    if cur.kind != 4 {
+                        cur.fired = 1;
+                        events_handled = events_handled + 1;
+                    } else {
+                        cur.ready_events = 1;
+                        has_immediate = 1;
+                    }
+                } else {
+                    if min_timer_ms < 0 || cur.delay_ms < min_timer_ms {
+                        min_timer_ms = cur.delay_ms;
+                    }
+                }
+            }
+        }
+        cur = cur.next;
+    }
+
+    if fd_count == 0 && min_timer_ms < 0 {
+        return events_handled;
+    }
+
+    if loop.poll_fd < 0 {
+        loop.poll_fd = event_poll_create();
+    }
+
+    let timeout_ms: i64 = 0 - 1;
+    if has_immediate != 0 {
+        timeout_ms = 0;
+    } else if min_timer_ms >= 0 {
+        timeout_ms = min_timer_ms;
+    }
+
+    let alloc_cnt: i64 = fd_count;
+    if alloc_cnt < 1 { alloc_cnt = 1; }
+    let fds_raw: raw i8 = alloc_mem(alloc_cnt * 8);
+    let evs_raw: raw i8 = alloc_mem(alloc_cnt * 8);
+    let fds_arr: raw i64 = fds_raw;
+    let evs_arr: raw i64 = evs_raw;
+
+    let idx: i64 = 0;
+    cur = loop.tasks_head;
+    while cur != nil {
+        if cur.fired == 0 && (cur.wait_kind == 1 || cur.wait_kind == 2) && cur.fd >= 0 {
+            if !(cur.kind == 4 && cur.ready_events != 0) {
+                fds_arr[idx] = cur.fd;
+                evs_arr[idx] = cur.wait_kind;
+                idx = idx + 1;
+            }
+        }
+        cur = cur.next;
+    }
+
+    let nready = event_poll_wait(loop.poll_fd, fds_arr, evs_arr, idx, timeout_ms);
+
+    // Map ready I/O descriptors back to tasks
+    if nready > 0 {
+        idx = 0;
+        cur = loop.tasks_head;
+        while cur != nil {
+            if cur.fired == 0 && (cur.wait_kind == 1 || cur.wait_kind == 2) && cur.fd >= 0 {
+                if !(cur.kind == 4 && cur.ready_events != 0) {
+                    let rev = evs_arr[idx];
+                    if rev != 0 {
+                        if cur.kind == 4 {
+                            cur.ready_events = rev;
+                        } else {
+                            cur.fired = 1;
+                            cur.ready_events = rev;
+                            events_handled = events_handled + 1;
+                        }
+                    }
+                    idx = idx + 1;
+                }
+            }
+            cur = cur.next;
+        }
+    }
+
+    free_mem(fds_raw);
+    free_mem(evs_raw);
+
+    // Fire or advance timers when wait elapsed
+    if min_timer_ms >= 0 && has_immediate == 0 && (fd_count == 0 || nready == 0) {
+        cur = loop.tasks_head;
+        while cur != nil {
+            if cur.fired == 0 && cur.wait_kind == 3 {
+                if !(cur.kind == 4 && cur.ready_events != 0) {
+                    if cur.delay_ms <= min_timer_ms {
+                        cur.delay_ms = 0;
+                        if cur.kind == 4 {
+                            cur.ready_events = 1;
+                        } else {
+                            cur.fired = 1;
+                            events_handled = events_handled + 1;
+                        }
+                    } else {
+                        cur.delay_ms = cur.delay_ms - min_timer_ms;
+                    }
+                }
+            }
+            cur = cur.next;
+        }
+    }
+
+    // Pass 3: Resume async tasks woken by I/O or timer expiration
+    cur = loop.tasks_head;
+    while cur != nil {
+        if cur.fired == 0 && cur.kind == 4 && cur.ready_events != 0 {
+            let done = event_step_async_task(cur);
+            events_handled = events_handled + 1;
+        }
+        cur = cur.next;
+    }
+
     return events_handled;
 }
 
 // Run loop until all registered tasks have executed
 fn event_loop_run(loop: EventLoop) -> i64 {
+    if loop == nil { return 0; }
+    loop.running = true;
     let total_handled: i64 = 0;
     while loop.running {
         let handled = event_loop_step(loop);
         total_handled = total_handled + handled;
 
-        // Check if any unfinished tasks remain
         let has_pending: i64 = 0;
         let cur = loop.tasks_head;
         while cur != nil {
@@ -137,19 +388,98 @@ fn event_loop_run(loop: EventLoop) -> i64 {
     return total_handled;
 }
 
+fn event_run_tasks(loop: EventLoop) -> i64 {
+    return event_loop_run(loop);
+}
+
+fn async_join_all(loop: EventLoop) -> i64 {
+    event_loop_run(loop);
+    let completed: i64 = 0;
+    if loop == nil { return 0; }
+    let cur = loop.tasks_head;
+    while cur != nil {
+        if cur.fired != 0 {
+            completed = completed + 1;
+        }
+        cur = cur.next;
+    }
+    return completed;
+}
+
 fn event_loop_stop(loop: EventLoop) {
     loop.running = false;
 }
 
-// Coroutine async timer helper
-fn async_delay(ms: i64) -> i64 {
-    return ms;
+fn async_task_result(task_frame: raw i8) -> i64 {
+    if task_frame == nil { return 0; }
+    let f: AsyncTaskFrame = task_frame;
+    return f.__result;
 }
 
-// Run async timer over event loop
-fn async_sleep(ms: i64) -> i64 {
-    let loop = event_loop_new();
-    event_add_timer(loop, ms);
-    event_loop_run(loop);
-    return ms;
+// Coroutine async timer helper
+fn async_delay(ms: i64) -> raw i8 {
+    return async_sleep(ms);
+}
+
+fn __async_step_sleep(raw_frame: raw i8) -> i64 {
+    let f: AsyncTaskFrame = raw_frame;
+    if f.__state == 0 {
+        f.__state = 1;
+        return 0;
+    }
+    f.__state = 0 - 1;
+    return 1;
+}
+
+// Pollable async timer frame (__wait_kind = 3 = EVENT_TIMER)
+fn async_sleep(ms: i64) -> raw i8 {
+    return new AsyncTaskFrame {
+        __step_fn: __async_step_sleep,
+        __state: 0,
+        __result: ms,
+        __wait_fd: ms,
+        __wait_kind: 3
+    };
+}
+
+fn __async_step_read_ready(raw_frame: raw i8) -> i64 {
+    let f: AsyncTaskFrame = raw_frame;
+    if f.__state == 0 {
+        f.__state = 1;
+        return 0;
+    }
+    f.__state = 0 - 1;
+    return 1;
+}
+
+// Pollable async read-readiness frame (__wait_kind = 1 = EVENT_READ)
+fn async_read_ready(fd: i64) -> raw i8 {
+    return new AsyncTaskFrame {
+        __step_fn: __async_step_read_ready,
+        __state: 0,
+        __result: fd,
+        __wait_fd: fd,
+        __wait_kind: 1
+    };
+}
+
+fn __async_step_write_ready(raw_frame: raw i8) -> i64 {
+    let f: AsyncTaskFrame = raw_frame;
+    if f.__state == 0 {
+        f.__state = 1;
+        return 0;
+    }
+    f.__state = 0 - 1;
+    return 1;
+}
+
+// Pollable async write-readiness frame (__wait_kind = 2 = EVENT_WRITE)
+fn async_write_ready(fd: i64) -> raw i8 {
+    return new AsyncTaskFrame {
+        __step_fn: __async_step_write_ready,
+        __state: 0,
+        __result: fd,
+        __wait_fd: fd,
+        __wait_kind: 2
+    };
 }

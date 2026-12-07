@@ -1,0 +1,48 @@
+// Black-box acceptance test: WASM 1.0 block/loop/br_if, linear memory LOAD/STORE + bump alloc, strings, WASI fd_write
+
+class WasmBox {
+    x: i64;
+    y: i64;
+}
+
+fn sum_to(n: i64) -> i64 {
+    let acc: i64 = 0;
+    let i: i64 = 1;
+    while i <= n {
+        if i % 2 == 0 {
+            acc = acc + i;
+        } else {
+            acc = acc + (i * 2);
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() -> i64 {
+    // 1. Control flow (block/loop/br_if) + negative integer encoding (signed LEB128)
+    let neg: i64 = -17;
+    let s = sum_to(6);
+    // odd: 1*2 + 3*2 + 5*2 = 18; even: 2 + 4 + 6 = 12; total = 30
+    let total = s + neg; // 13
+
+    // 2. Heap class allocation (IR_OP_ALLOC_HEAP + IR_OP_STORE / IR_OP_LOAD)
+    let b1 = new WasmBox { x: 100, y: 200 };
+    let b2 = new WasmBox { x: b1.x + total, y: b1.y - 50 };
+
+    // 3. Bump allocation via alloc_mem + IR_OP_STORE_INDEX / IR_OP_LOAD_INDEX (word + byte)
+    let buf: raw i8 = alloc_mem(32);
+    let arr: raw i64 = buf;
+    arr[0] = b2.x; // 113
+    arr[1] = b2.y; // 150
+    arr[2] = arr[0] + arr[1]; // 263
+
+    let bytes: raw i8 = alloc_mem(8);
+    bytes[0] = 65;
+    bytes[1] = 66;
+    let bsum = bytes[0] + bytes[1]; // 131
+
+    // 4. Strings + WASI fd_write (IR_OP_PRINT)
+    print("wasm_ok:", arr[2], ":", bsum, ":", (total == 13), "\n");
+    return 0;
+}

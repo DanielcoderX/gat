@@ -12,6 +12,7 @@ fn main() -> i64 {
     let target_backend: TargetBackend = target_get_windows();
     let target_override = false;
     let is_check_only: i64 = 0;
+    let is_debug: i64 = 0;
 
     let arg_idx: i64 = 1;
     let arg = get_cmd_arg(arg_idx);
@@ -25,7 +26,7 @@ fn main() -> i64 {
         } else if str_eq(arg, "--check") || str_eq(arg, "-c") {
             is_check_only = 1;
         } else if str_eq(arg, "-g") || str_eq(arg, "--debug") {
-            // Accepted for CLI compatibility (DWARF emission not yet implemented)
+            is_debug = 1;
         } else if str_eq(arg, "--target") || str_eq(arg, "-t") {
             arg_idx = arg_idx + 1;
             let next_target = get_cmd_arg(arg_idx);
@@ -119,6 +120,7 @@ fn main() -> i64 {
     }
 
     let ir_ctx = ir_new(tc);
+    ir_ctx.debug_info = is_debug;
     ir_build_program(ir_ctx, prog);
     opt_optimize_program(ir_ctx);
 
@@ -129,6 +131,7 @@ fn main() -> i64 {
         let is_aarch64 = target_is_arm64(target_backend);
 
         let cg: CodeGen = cg_new_target(target_backend);
+        cg.debug_info = is_debug;
         if is_aarch64 {
             cg_arm64_emit_runtime(cg);
         } else {
@@ -143,6 +146,11 @@ fn main() -> i64 {
                 cg_emit_function(cg, fn_cur);
             }
             fn_cur = fn_cur.next;
+        }
+        if is_aarch64 {
+            cg_arm64_emit_deinit_dispatch(cg, ir_ctx);
+        } else {
+            cg_emit_deinit_dispatch(cg, ir_ctx);
         }
 
         if target_is_macos(target_backend) {

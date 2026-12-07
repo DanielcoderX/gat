@@ -79,6 +79,14 @@ jobs:
           chmod +x hello_linux
           ./hello_linux
 
+          echo "=== 2b. Linux Host Auto-Target (no --target flag) ==="
+          ./bin/gatc examples/hello.gat -o hello_linux_auto_gatc
+          chmod +x hello_linux_auto_gatc
+          ./hello_linux_auto_gatc
+          ./bin/gat build examples/hello.gat -o hello_linux_auto_gat
+          chmod +x hello_linux_auto_gat
+          ./hello_linux_auto_gat
+
           echo "=== 3. Linux Direct Syscall Suite ==="
           ./bin/gat build examples/test_linux_suite.gat -o suite_linux --target=linux
           chmod +x suite_linux
@@ -105,6 +113,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js (for WASM/LSP verification)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
 
       - name: Download macOS Objects
         uses: actions/download-artifact@v4

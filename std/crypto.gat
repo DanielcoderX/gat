@@ -1,17 +1,47 @@
 // ============================================================================
-// std/crypto.gat - Gat Standard Library: Crypto & Hashing
+// std/crypto.gat - Gat Standard Library: Pure-Gat Cryptography
 // ============================================================================
 //
-// Pure Gat implementation of Base64 encoding/decoding, bitwise helpers,
-// SHA-256 cryptographic hashing, and HMAC-SHA256 message authentication.
+// Pure Gat implementations of:
+// - Bitwise & constant-time helpers
+// - Base64 encoding/decoding
+// - SHA-256 (raw & hex) and HMAC-SHA256 (raw & hex)
+// - HKDF-SHA256 (RFC 5869) & TLS 1.3 HKDF-Expand-Label (RFC 8446)
+// - SHA-512 (raw, FIPS 180-4)
+// - X25519 ECDH (RFC 7748)
+// - ChaCha20-Poly1305 AEAD (RFC 8439)
+// - Ed25519 Signatures (RFC 8032)
 
 import "std/str.gat";
 
 // ----------------------------------------------------------------------------
-// 1. Bitwise Utilities (32-bit & 64-bit emulation via arithmetic)
+// 0. Parameter Slice Contexts (keeps function arities <= 5)
 // ----------------------------------------------------------------------------
 
-// 32-bit Modulo Mask (x & 0xFFFFFFFF)
+class CryptoSlice {
+    data: raw i8;
+    len: i64;
+}
+
+fn crypto_slice(data: raw i8, len: i64) -> CryptoSlice {
+    return new CryptoSlice { data: data, len: len };
+}
+
+class ChaChaPolyCtx {
+    key: raw i8;   // 32 bytes
+    nonce: raw i8; // 12 bytes
+    aad: raw i8;
+    aad_len: i64;
+}
+
+fn chachapoly_ctx(key: raw i8, nonce: raw i8, aad: raw i8, aad_len: i64) -> ChaChaPolyCtx {
+    return new ChaChaPolyCtx { key: key, nonce: nonce, aad: aad, aad_len: aad_len };
+}
+
+// ----------------------------------------------------------------------------
+// 1. Bitwise & Memory Utilities (32-bit & 64-bit arithmetic emulation)
+// ----------------------------------------------------------------------------
+
 fn crypto_u32(x: i64) -> i64 {
     let m = x % 4294967296;
     if m < 0 {
@@ -20,107 +50,223 @@ fn crypto_u32(x: i64) -> i64 {
     return m;
 }
 
-// Bitwise AND for 32-bit unsigned integers
-fn crypto_and32(a: i64, b: i64) -> i64 {
-    let res: i64 = 0;
-    let bit: i64 = 1;
-    let v1 = crypto_u32(a);
-    let v2 = crypto_u32(b);
-    while v1 > 0 && v2 > 0 {
-        if (v1 % 2 == 1) && (v2 % 2 == 1) {
-            res = res + bit;
-        }
-        v1 = v1 / 2;
-        v2 = v2 / 2;
-        bit = bit * 2;
+fn crypto_u8(x: i64) -> i64 {
+    let m = x % 256;
+    if m < 0 {
+        m = m + 256;
     }
+    return m;
+}
+
+fn crypto_get_u8(buf: raw i8, idx: i64) -> i64 {
+    let b = buf[idx] % 256;
+    if b < 0 { b = b + 256; }
+    return b;
+}
+
+fn crypto_pow2(n: i64) -> i64 {
+    if n <= 0 { return 1; }
+    if n >= 32 { return 4294967296; }
+    let res: i64 = 1;
+    let rem = n;
+    while rem >= 8 { res = res * 256; rem = rem - 8; }
+    if rem >= 4 { res = res * 16; rem = rem - 4; }
+    if rem >= 2 { res = res * 4; rem = rem - 2; }
+    if rem >= 1 { res = res * 2; }
     return res;
 }
 
-// Bitwise OR for 32-bit unsigned integers
-fn crypto_or32(a: i64, b: i64) -> i64 {
-    let res: i64 = 0;
-    let bit: i64 = 1;
-    let v1 = crypto_u32(a);
-    let v2 = crypto_u32(b);
-    while v1 > 0 || v2 > 0 {
-        if (v1 % 2 == 1) || (v2 % 2 == 1) {
-            res = res + bit;
-        }
-        v1 = v1 / 2;
-        v2 = v2 / 2;
-        bit = bit * 2;
-    }
-    return res;
+fn crypto_xor4(a: i64, b: i64) -> i64 {
+    let tbl = "ABCDEFGHIJKLMNOPBADCFEHGJILKNMPOCDABGHEFKLIJOPMNDCBAHGFELKJIPONMEFGHABCDMNOPIJKLFEHGBADCNMPOJILKGHEFCDABOPMNKLIJHGFEDCBAPONMLKJIIJKLMNOPABCDEFGHJILKNMPOBADCFEHGKLIJOPMNCDABGHEFLKJIPONMDCBAHGLEMNOPIJKLEFGHABCDNMPOJILKFEHGBADCOPMNKLIJGHEFCDABPONMLKJIHGFEDCBA";
+    let idx = a * 16 + b;
+    if idx == 190 { return 5; }
+    return str_char(tbl, idx) - 65;
 }
 
-// Bitwise XOR for 32-bit unsigned integers
+fn crypto_xor8(a: i64, b: i64) -> i64 {
+    let va = crypto_u8(a);
+    let vb = crypto_u8(b);
+    let lo = crypto_xor4(va % 16, vb % 16);
+    let hi = crypto_xor4(va / 16, vb / 16);
+    return hi * 16 + lo;
+}
+
 fn crypto_xor32(a: i64, b: i64) -> i64 {
-    let res: i64 = 0;
-    let bit: i64 = 1;
     let v1 = crypto_u32(a);
     let v2 = crypto_u32(b);
-    while v1 > 0 || v2 > 0 {
-        let b1 = v1 % 2;
-        let b2 = v2 % 2;
-        if (b1 + b2) == 1 {
-            res = res + bit;
-        }
-        v1 = v1 / 2;
-        v2 = v2 / 2;
-        bit = bit * 2;
+    let tbl = "ABCDEFGHIJKLMNOPBADCFEHGJILKNMPOCDABGHEFKLIJOPMNDCBAHGFELKJIPONMEFGHABCDMNOPIJKLFEHGBADCNMPOJILKGHEFCDABOPMNKLIJHGFEDCBAPONMLKJIIJKLMNOPABCDEFGHJILKNMPOBADCFEHGKLIJOPMNCDABGHEFLKJIPONMDCBAHGLEMNOPIJKLEFGHABCDNMPOJILKFEHGBADCOPMNKLIJGHEFCDABPONMLKJIHGFEDCBA";
+    let res: i64 = 0;
+    let mul: i64 = 1;
+    let i: i64 = 0;
+    while i < 8 {
+        let n1 = v1 % 16;
+        let n2 = v2 % 16;
+        let idx = n1 * 16 + n2;
+        let xr: i64 = 0;
+        if idx == 190 { xr = 5; }
+        else { xr = str_char(tbl, idx) - 65; }
+        res = res + xr * mul;
+        v1 = v1 / 16;
+        v2 = v2 / 16;
+        mul = mul * 16;
+        i = i + 1;
     }
     return res;
 }
 
-// Bitwise NOT for 32-bit unsigned integers (~x & 0xFFFFFFFF)
+fn crypto_and32(a: i64, b: i64) -> i64 {
+    let v1 = crypto_u32(a);
+    let v2 = crypto_u32(b);
+    let x = crypto_xor32(v1, v2);
+    return (v1 + v2 - x) / 2;
+}
+
+fn crypto_or32(a: i64, b: i64) -> i64 {
+    let v1 = crypto_u32(a);
+    let v2 = crypto_u32(b);
+    let x = crypto_xor32(v1, v2);
+    return (v1 + v2 + x) / 2;
+}
+
 fn crypto_not32(x: i64) -> i64 {
     return 4294967295 - crypto_u32(x);
 }
 
-// Right shift 32-bit
 fn crypto_shr32(x: i64, n: i64) -> i64 {
     let v = crypto_u32(x);
-    let i: i64 = 0;
-    while i < n {
-        v = v / 2;
-        i = i + 1;
-    }
-    return v;
+    if n <= 0 { return v; }
+    if n >= 32 { return 0; }
+    return v / crypto_pow2(n);
 }
 
-// Left shift 32-bit
 fn crypto_shl32(x: i64, n: i64) -> i64 {
     let v = crypto_u32(x);
-    let i: i64 = 0;
-    while i < n {
-        v = (v * 2) % 4294967296;
-        i = i + 1;
-    }
-    return v;
+    if n <= 0 { return v; }
+    if n >= 32 { return 0; }
+    return (v * crypto_pow2(n)) % 4294967296;
 }
 
-// Right rotate 32-bit (ROTR(x, n))
 fn crypto_rotr32(x: i64, n: i64) -> i64 {
     let v = crypto_u32(x);
-    let r1 = crypto_shr32(v, n);
-    let r2 = crypto_shl32(v, 32 - n);
-    return crypto_or32(r1, r2);
+    let k = n % 32;
+    if k < 0 { k = k + 32; }
+    if k == 0 { return v; }
+    let r1 = v / crypto_pow2(k);
+    let r2 = (v * crypto_pow2(32 - k)) % 4294967296;
+    return r1 + r2;
 }
 
-// Hex digit char to integer (0..15)
+fn crypto_rotl32(x: i64, n: i64) -> i64 {
+    let k = n % 32;
+    if k < 0 { k = k + 32; }
+    if k == 0 { return crypto_u32(x); }
+    return crypto_rotr32(x, 32 - k);
+}
+
 fn crypto_hex_to_int(ch: i64) -> i64 {
-    if ch >= 48 && ch <= 57 { return ch - 48; }       // '0'-'9'
-    if ch >= 97 && ch <= 102 { return ch - 97 + 10; } // 'a'-'f'
-    if ch >= 65 && ch <= 70 { return ch - 65 + 10; }  // 'A'-'F'
+    if ch >= 48 && ch <= 57 { return ch - 48; }
+    if ch >= 97 && ch <= 102 { return ch - 97 + 10; }
+    if ch >= 65 && ch <= 70 { return ch - 65 + 10; }
     return 0;
 }
 
-// Integer to hex char
 fn crypto_int_to_hex_char(nibble: i64) -> i64 {
     let n = nibble % 16;
+    if n < 0 { n = n + 16; }
     if n < 10 { return 48 + n; }
     return 97 + (n - 10);
+}
+
+fn crypto_zero(buf: raw i8, len: i64) {
+    if buf == nil { return; }
+    let i: i64 = 0;
+    while i < len {
+        buf[i] = 0;
+        i = i + 1;
+    }
+}
+
+fn crypto_copy(dst: raw i8, src: raw i8, len: i64) {
+    if dst == nil || src == nil { return; }
+    let i: i64 = 0;
+    while i < len {
+        dst[i] = src[i];
+        i = i + 1;
+    }
+}
+
+fn crypto_ct_eq(a: raw i8, b: raw i8, len: i64) -> bool {
+    if a == nil || b == nil { return false; }
+    let diff: i64 = 0;
+    let i: i64 = 0;
+    while i < len {
+        let ba = crypto_get_u8(a, i);
+        let bb = crypto_get_u8(b, i);
+        diff = diff + crypto_xor8(ba, bb);
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+fn crypto_bytes_to_hex(data: raw i8, len: i64) -> string {
+    if data == nil || len <= 0 { return ""; }
+    let out: raw i8 = alloc_mem(len * 2 + 1);
+    let i: i64 = 0;
+    while i < len {
+        let b = crypto_get_u8(data, i);
+        out[i * 2] = crypto_int_to_hex_char(b / 16);
+        out[i * 2 + 1] = crypto_int_to_hex_char(b % 16);
+        i = i + 1;
+    }
+    out[len * 2] = 0;
+    return out;
+}
+
+fn crypto_hex_to_bytes(hex: string, out: raw i8, max_len: i64) -> i64 {
+    if hex == nil || out == nil { return 0; }
+    let slen = str_len(hex);
+    let n = slen / 2;
+    if n > max_len { n = max_len; }
+    let i: i64 = 0;
+    while i < n {
+        let hi = crypto_hex_to_int(str_char(hex, i * 2));
+        let lo = crypto_hex_to_int(str_char(hex, i * 2 + 1));
+        out[i] = hi * 16 + lo;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn crypto_load_le32(p: raw i8, off: i64) -> i64 {
+    let b0 = crypto_get_u8(p, off);
+    let b1 = crypto_get_u8(p, off + 1);
+    let b2 = crypto_get_u8(p, off + 2);
+    let b3 = crypto_get_u8(p, off + 3);
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+}
+
+fn crypto_store_le32(p: raw i8, off: i64, v: i64) {
+    let u = crypto_u32(v);
+    p[off] = u % 256;
+    p[off + 1] = (u / 256) % 256;
+    p[off + 2] = (u / 65536) % 256;
+    p[off + 3] = (u / 16777216) % 256;
+}
+
+fn crypto_load_be32(p: raw i8, off: i64) -> i64 {
+    let b0 = crypto_get_u8(p, off);
+    let b1 = crypto_get_u8(p, off + 1);
+    let b2 = crypto_get_u8(p, off + 2);
+    let b3 = crypto_get_u8(p, off + 3);
+    return b0 * 16777216 + b1 * 65536 + b2 * 256 + b3;
+}
+
+fn crypto_store_be32(p: raw i8, off: i64, v: i64) {
+    let u = crypto_u32(v);
+    p[off] = (u / 16777216) % 256;
+    p[off + 1] = (u / 65536) % 256;
+    p[off + 2] = (u / 256) % 256;
+    p[off + 3] = u % 256;
 }
 
 // ----------------------------------------------------------------------------
@@ -133,11 +279,11 @@ fn base64_table_char(idx: i64) -> i64 {
 }
 
 fn base64_char_to_val(ch: i64) -> i64 {
-    if ch >= 65 && ch <= 90 { return ch - 65; }        // 'A'-'Z': 0-25
-    if ch >= 97 && ch <= 122 { return ch - 97 + 26; }  // 'a'-'z': 26-51
-    if ch >= 48 && ch <= 57 { return ch - 48 + 52; }   // '0'-'9': 52-61
-    if ch == 43 { return 62; }                         // '+'
-    if ch == 47 { return 63; }                         // '/'
+    if ch >= 65 && ch <= 90 { return ch - 65; }
+    if ch >= 97 && ch <= 122 { return ch - 97 + 26; }
+    if ch >= 48 && ch <= 57 { return ch - 48 + 52; }
+    if ch == 43 { return 62; }
+    if ch == 47 { return 63; }
     return 0 - 1;
 }
 
@@ -158,7 +304,6 @@ fn base64_encode(input: string) -> string {
         if rem > 2 { b2 = str_char(input, i + 2); }
 
         let n = (b0 * 65536) + (b1 * 256) + b2;
-
         let i0 = (n / 262144) % 64;
         let i1 = (n / 4096) % 64;
         let i2 = (n / 64) % 64;
@@ -168,11 +313,11 @@ fn base64_encode(input: string) -> string {
         sb_append_char(sb, base64_table_char(i1));
 
         if rem == 1 {
-            sb_append_char(sb, 61); // '='
-            sb_append_char(sb, 61); // '='
+            sb_append_char(sb, 61);
+            sb_append_char(sb, 61);
         } else if rem == 2 {
             sb_append_char(sb, base64_table_char(i2));
-            sb_append_char(sb, 61); // '='
+            sb_append_char(sb, 61);
         } else {
             sb_append_char(sb, base64_table_char(i2));
             sb_append_char(sb, base64_table_char(i3));
@@ -205,11 +350,11 @@ fn base64_decode(input: string) -> string {
             let b0 = (v0 * 4) + (v1 / 16);
             sb_append_char(sb, b0);
 
-            if c2 != 61 && v2 >= 0 { // not '='
+            if c2 != 61 && v2 >= 0 {
                 let b1 = ((v1 % 16) * 16) + (v2 / 4);
                 sb_append_char(sb, b1);
 
-                if c3 != 61 && v3 >= 0 { // not '='
+                if c3 != 61 && v3 >= 0 {
                     let b2 = ((v2 % 4) * 64) + v3;
                     sb_append_char(sb, b2);
                 }
@@ -221,10 +366,9 @@ fn base64_decode(input: string) -> string {
 }
 
 // ----------------------------------------------------------------------------
-// 3. SHA-256 Cryptographic Hash
+// 3. SHA-256 Cryptographic Hash (Raw & Hex)
 // ----------------------------------------------------------------------------
 
-// Constants K for SHA-256
 fn sha256_k(idx: i64) -> i64 {
     if idx == 0 { return 1116352408; } if idx == 1 { return 1899447441; } if idx == 2 { return 3049323471; } if idx == 3 { return 3921009573; }
     if idx == 4 { return 961987163; } if idx == 5 { return 1508970993; } if idx == 6 { return 2453635748; } if idx == 7 { return 2870763221; }
@@ -245,7 +389,6 @@ fn sha256_k(idx: i64) -> i64 {
     return 0;
 }
 
-// SHA-256 round helper functions
 fn sha256_ch(x: i64, y: i64, z: i64) -> i64 {
     return crypto_xor32(crypto_and32(x, y), crypto_and32(crypto_not32(x), z));
 }
@@ -270,41 +413,26 @@ fn sha256_sig1(x: i64) -> i64 {
     return crypto_xor32(crypto_xor32(crypto_rotr32(x, 17), crypto_rotr32(x, 19)), crypto_shr32(x, 10));
 }
 
-// Compute SHA-256 hash returning a 64-character lowercase hex string
-fn sha256_hex(data: string) -> string {
-    let msg_len: i64 = 0;
-    if data != nil { msg_len = str_len(data); }
+fn sha256_raw(data: raw i8, len: i64, out32: raw i8) {
+    let msg_len = len;
+    if msg_len < 0 || data == nil { msg_len = 0; }
 
-    // Padding calculation: msg_len + 1 byte (0x80) + padding + 8 bytes length = multiple of 64
     let pad_len = 64 - ((msg_len + 9) % 64);
     if pad_len == 64 { pad_len = 0; }
     let total_len = msg_len + 1 + pad_len + 8;
 
     let buf: raw i8 = alloc_mem(total_len + 8);
-    let i: i64 = 0;
-    while i < msg_len {
-        buf[i] = str_char(data, i);
-        i = i + 1;
+    if msg_len > 0 {
+        crypto_copy(buf, data, msg_len);
     }
-    buf[msg_len] = 128; // 0x80
-    i = msg_len + 1;
-    while i < msg_len + 1 + pad_len {
-        buf[i] = 0;
-        i = i + 1;
-    }
+    buf[msg_len] = 128;
+    crypto_zero(buf + msg_len + 1, pad_len + 8);
 
-    // Append 64-bit bit length in big-endian
-    let bit_len = msg_len * 8;
-    buf[total_len - 8] = 0;
-    buf[total_len - 7] = 0;
-    buf[total_len - 6] = 0;
-    buf[total_len - 5] = 0;
-    buf[total_len - 4] = (bit_len / 16777216) % 256;
-    buf[total_len - 3] = (bit_len / 65536) % 256;
-    buf[total_len - 2] = (bit_len / 256) % 256;
-    buf[total_len - 1] = bit_len % 256;
+    let bit_lo = crypto_u32(msg_len * 8);
+    let bit_hi = crypto_u32(msg_len / 536870912);
+    crypto_store_be32(buf, total_len - 8, bit_hi);
+    crypto_store_be32(buf, total_len - 4, bit_lo);
 
-    // Initial hash values
     let h0: i64 = 1779033703;
     let h1: i64 = 3144134277;
     let h2: i64 = 1013904242;
@@ -318,22 +446,11 @@ fn sha256_hex(data: string) -> string {
 
     let chunk: i64 = 0;
     while chunk < total_len {
-        // Prepare message schedule W[0..15]
         let t: i64 = 0;
         while t < 16 {
-            let offset = chunk + (t * 4);
-            let b0 = buf[offset] % 256;
-            if b0 < 0 { b0 = b0 + 256; }
-            let b1 = buf[offset + 1] % 256;
-            if b1 < 0 { b1 = b1 + 256; }
-            let b2 = buf[offset + 2] % 256;
-            if b2 < 0 { b2 = b2 + 256; }
-            let b3 = buf[offset + 3] % 256;
-            if b3 < 0 { b3 = b3 + 256; }
-            w[t] = (b0 * 16777216) + (b1 * 65536) + (b2 * 256) + b3;
+            w[t] = crypto_load_be32(buf, chunk + t * 4);
             t = t + 1;
         }
-        // Extend to W[16..63]
         while t < 64 {
             let s0 = sha256_sig0(w[t - 15]);
             let s1 = sha256_sig1(w[t - 2]);
@@ -380,103 +497,1506 @@ fn sha256_hex(data: string) -> string {
     free_mem(buf);
     free_mem(w);
 
-    // Format 8 32-bit words into 64 hex characters
-    let out_buf: raw i8 = alloc_mem(65);
-    let hash_words: raw i64 = alloc_mem(8 * 8);
-    hash_words[0] = h0; hash_words[1] = h1; hash_words[2] = h2; hash_words[3] = h3;
-    hash_words[4] = h4; hash_words[5] = h5; hash_words[6] = h6; hash_words[7] = h7;
+    crypto_store_be32(out32, 0, h0);
+    crypto_store_be32(out32, 4, h1);
+    crypto_store_be32(out32, 8, h2);
+    crypto_store_be32(out32, 12, h3);
+    crypto_store_be32(out32, 16, h4);
+    crypto_store_be32(out32, 20, h5);
+    crypto_store_be32(out32, 24, h6);
+    crypto_store_be32(out32, 28, h7);
+}
 
-    let w_idx: i64 = 0;
-    let out_pos: i64 = 0;
-    while w_idx < 8 {
-        let val = hash_words[w_idx];
-        let shift: i64 = 28;
-        while shift >= 0 {
-            let nibble = crypto_shr32(val, shift) % 16;
-            out_buf[out_pos] = crypto_int_to_hex_char(nibble);
-            out_pos = out_pos + 1;
-            shift = shift - 4;
-        }
-        w_idx = w_idx + 1;
-    }
-    out_buf[64] = 0;
-    free_mem(hash_words);
-
-    return out_buf;
+fn sha256_hex(data: string) -> string {
+    let msg_len: i64 = 0;
+    if data != nil { msg_len = str_len(data); }
+    let out32: raw i8 = alloc_mem(32);
+    sha256_raw(data, msg_len, out32);
+    let hex = crypto_bytes_to_hex(out32, 32);
+    free_mem(out32);
+    return hex;
 }
 
 // ----------------------------------------------------------------------------
-// 4. HMAC-SHA256 (Hash-based Message Authentication Code)
+// 4. HMAC-SHA256 (Raw & Hex)
 // ----------------------------------------------------------------------------
 
-fn hmac_sha256_hex(key: string, message: string) -> string {
-    let key_len = str_len(key);
+fn hmac_sha256_raw(key: raw i8, klen: i64, msg: raw i8, mlen: i64, out32: raw i8) {
+    let eff_klen = klen;
+    if eff_klen < 0 || key == nil { eff_klen = 0; }
+    let eff_mlen = mlen;
+    if eff_mlen < 0 || msg == nil { eff_mlen = 0; }
+
     let k_buf: raw i8 = alloc_mem(64);
+    crypto_zero(k_buf, 64);
+
+    if eff_klen > 64 {
+        sha256_raw(key, eff_klen, k_buf);
+    } else if eff_klen > 0 {
+        crypto_copy(k_buf, key, eff_klen);
+    }
+
+    let ipad: raw i8 = alloc_mem(64 + eff_mlen + 8);
+    let opad: raw i8 = alloc_mem(64 + 32 + 8);
 
     let i: i64 = 0;
     while i < 64 {
-        k_buf[i] = 0;
+        let kb = crypto_get_u8(k_buf, i);
+        ipad[i] = crypto_xor8(kb, 54);
+        opad[i] = crypto_xor8(kb, 92);
         i = i + 1;
     }
 
-    if key_len > 64 {
-        // Hash the key first if longer than block size
-        let k_hash = sha256_hex(key);
-        let h_idx: i64 = 0;
-        while h_idx < 32 {
-            let hi = crypto_hex_to_int(str_char(k_hash, h_idx * 2));
-            let lo = crypto_hex_to_int(str_char(k_hash, h_idx * 2 + 1));
-            k_buf[h_idx] = (hi * 16) + lo;
-            h_idx = h_idx + 1;
-        }
-    } else {
-        i = 0;
-        while i < key_len {
-            k_buf[i] = str_char(key, i);
-            i = i + 1;
-        }
+    if eff_mlen > 0 {
+        crypto_copy(ipad + 64, msg, eff_mlen);
     }
 
-    // Prepare inner and outer padded keys
-    let ipad: raw i8 = alloc_mem(64 + str_len(message) + 1);
-    let opad: raw i8 = alloc_mem(64 + 32 + 1);
+    let inner32: raw i8 = alloc_mem(32);
+    sha256_raw(ipad, 64 + eff_mlen, inner32);
+    crypto_copy(opad + 64, inner32, 32);
+    sha256_raw(opad, 96, out32);
 
-    i = 0;
-    while i < 64 {
-        let kb = k_buf[i] % 256;
-        if kb < 0 { kb = kb + 256; }
-        ipad[i] = crypto_xor32(kb, 54);  // 0x36
-        opad[i] = crypto_xor32(kb, 92);  // 0x5C
-        i = i + 1;
-    }
-
-    // Append message to ipad
-    let msg_len = str_len(message);
-    i = 0;
-    while i < msg_len {
-        ipad[64 + i] = str_char(message, i);
-        i = i + 1;
-    }
-    ipad[64 + msg_len] = 0;
-
-    // inner_hash = sha256(ipad || message)
-    let inner_hash = sha256_hex(ipad);
-
-    // Append raw 32 bytes of inner_hash to opad
-    i = 0;
-    while i < 32 {
-        let hi = crypto_hex_to_int(str_char(inner_hash, i * 2));
-        let lo = crypto_hex_to_int(str_char(inner_hash, i * 2 + 1));
-        opad[64 + i] = (hi * 16) + lo;
-        i = i + 1;
-    }
-    opad[64 + 32] = 0;
-
-    let final_hmac = sha256_hex(opad);
-
+    crypto_zero(k_buf, 64);
     free_mem(k_buf);
     free_mem(ipad);
     free_mem(opad);
+    free_mem(inner32);
+}
 
-    return final_hmac;
+fn hmac_sha256_hex(key: string, message: string) -> string {
+    let klen: i64 = 0;
+    if key != nil { klen = str_len(key); }
+    let mlen: i64 = 0;
+    if message != nil { mlen = str_len(message); }
+    let out32: raw i8 = alloc_mem(32);
+    hmac_sha256_raw(key, klen, message, mlen, out32);
+    let hex = crypto_bytes_to_hex(out32, 32);
+    free_mem(out32);
+    return hex;
+}
+
+// ----------------------------------------------------------------------------
+// 5. HKDF-SHA256 (RFC 5869) & TLS 1.3 HKDF-Expand-Label (RFC 8446)
+// ----------------------------------------------------------------------------
+
+fn hkdf_extract(salt: raw i8, slen: i64, ikm: raw i8, ilen: i64, out_prk32: raw i8) {
+    if salt == nil || slen <= 0 {
+        let zeros: raw i8 = alloc_mem(32);
+        crypto_zero(zeros, 32);
+        hmac_sha256_raw(zeros, 32, ikm, ilen, out_prk32);
+        free_mem(zeros);
+    } else {
+        hmac_sha256_raw(salt, slen, ikm, ilen, out_prk32);
+    }
+}
+
+fn hkdf_expand(prk: raw i8, info: raw i8, info_len: i64, out: raw i8, out_len: i64) {
+    if out_len <= 0 { return; }
+    let ilen = info_len;
+    if ilen < 0 || info == nil { ilen = 0; }
+
+    let t_prev: raw i8 = alloc_mem(32);
+    let t_len: i64 = 0;
+    let in_buf: raw i8 = alloc_mem(32 + ilen + 4);
+    let written: i64 = 0;
+    let counter: i64 = 1;
+
+    while written < out_len {
+        let pos: i64 = 0;
+        if t_len > 0 {
+            crypto_copy(in_buf, t_prev, 32);
+            pos = 32;
+        }
+        if ilen > 0 {
+            crypto_copy(in_buf + pos, info, ilen);
+            pos = pos + ilen;
+        }
+        in_buf[pos] = counter % 256;
+        pos = pos + 1;
+
+        hmac_sha256_raw(prk, 32, in_buf, pos, t_prev);
+        t_len = 32;
+
+        let take = out_len - written;
+        if take > 32 { take = 32; }
+        crypto_copy(out + written, t_prev, take);
+        written = written + take;
+        counter = counter + 1;
+    }
+
+    crypto_zero(t_prev, 32);
+    free_mem(t_prev);
+    free_mem(in_buf);
+}
+
+fn hkdf_expand_label(secret: raw i8, label: string, ctx: CryptoSlice, out: raw i8, out_len: i64) {
+    let lbl_len = str_len(label);
+    let full_lbl_len = 6 + lbl_len;
+    let ctx_len: i64 = 0;
+    let ctx_ptr: raw i8 = nil;
+    if ctx != nil && ctx.data != nil && ctx.len > 0 {
+        ctx_len = ctx.len;
+        ctx_ptr = ctx.data;
+    }
+
+    let info_len = 2 + 1 + full_lbl_len + 1 + ctx_len;
+    let info: raw i8 = alloc_mem(info_len + 4);
+    info[0] = (out_len / 256) % 256;
+    info[1] = out_len % 256;
+    info[2] = full_lbl_len % 256;
+    info[3] = 116; // 't'
+    info[4] = 108; // 'l'
+    info[5] = 115; // 's'
+    info[6] = 49;  // '1'
+    info[7] = 51;  // '3'
+    info[8] = 32;  // ' '
+    let i: i64 = 0;
+    while i < lbl_len {
+        info[9 + i] = str_char(label, i);
+        i = i + 1;
+    }
+    info[9 + lbl_len] = ctx_len % 256;
+    if ctx_len > 0 {
+        crypto_copy(info + 10 + lbl_len, ctx_ptr, ctx_len);
+    }
+
+    hkdf_expand(secret, info, info_len, out, out_len);
+    free_mem(info);
+}
+
+fn hkdf_expand_label32(secret: raw i8, label: string, ctx: raw i8, ctx_len: i64, out32: raw i8) {
+    let sl = crypto_slice(ctx, ctx_len);
+    hkdf_expand_label(secret, label, sl, out32, 32);
+}
+
+fn hkdf_expand_label12(secret: raw i8, label: string, ctx: raw i8, ctx_len: i64, out12: raw i8) {
+    let sl = crypto_slice(ctx, ctx_len);
+    hkdf_expand_label(secret, label, sl, out12, 12);
+}
+
+// ----------------------------------------------------------------------------
+// 6. SHA-512 Raw (FIPS 180-4)
+// ----------------------------------------------------------------------------
+
+fn sha512_k_hi(idx: i64) -> i64 {
+    if idx < 64 { return sha256_k(idx); }
+    if idx == 64 { return 0xca273ece; } if idx == 65 { return 0xd186b8c7; }
+    if idx == 66 { return 0xeada7dd6; } if idx == 67 { return 0xf57d4f7f; }
+    if idx == 68 { return 0x06f067aa; } if idx == 69 { return 0x0a637dc5; }
+    if idx == 70 { return 0x113f9804; } if idx == 71 { return 0x1b710b35; }
+    if idx == 72 { return 0x28db77f5; } if idx == 73 { return 0x32caab7b; }
+    if idx == 74 { return 0x3c9ebe0a; } if idx == 75 { return 0x431d67c4; }
+    if idx == 76 { return 0x4cc5d4be; } if idx == 77 { return 0x597f299c; }
+    if idx == 78 { return 0x5fcb6fab; } if idx == 79 { return 0x6c44198c; }
+    return 0;
+}
+
+fn sha512_k_lo(idx: i64) -> i64 {
+    if idx == 0 { return 0xd728ae22; } if idx == 1 { return 0x23ef65cd; } if idx == 2 { return 0xec4d3b2f; } if idx == 3 { return 0x8189dbbc; }
+    if idx == 4 { return 0xf348b538; } if idx == 5 { return 0xb605d019; } if idx == 6 { return 0xaf194f9b; } if idx == 7 { return 0xda6d8118; }
+    if idx == 8 { return 0xa3030242; } if idx == 9 { return 0x45706fbe; } if idx == 10 { return 0x4ee4b28c; } if idx == 11 { return 0xd5ffb4e2; }
+    if idx == 12 { return 0xf27b896f; } if idx == 13 { return 0x3b1696b1; } if idx == 14 { return 0x25c71235; } if idx == 15 { return 0xcf692694; }
+    if idx == 16 { return 0x9ef14ad2; } if idx == 17 { return 0x384f25e3; } if idx == 18 { return 0x8b8cd5b5; } if idx == 19 { return 0x77ac9c65; }
+    if idx == 20 { return 0x592b0275; } if idx == 21 { return 0x6ea6e483; } if idx == 22 { return 0xbd41fbd4; } if idx == 23 { return 0x831153b5; }
+    if idx == 24 { return 0xee66dfab; } if idx == 25 { return 0x2db43210; } if idx == 26 { return 0x98fb213f; } if idx == 27 { return 0xbeef0ee4; }
+    if idx == 28 { return 0x3da88fc2; } if idx == 29 { return 0x930aa725; } if idx == 30 { return 0xe003826f; } if idx == 31 { return 0x0a0e6e70; }
+    if idx == 32 { return 0x46d22ffc; } if idx == 33 { return 0x5c26c926; } if idx == 34 { return 0x5ac42aed; } if idx == 35 { return 0x9d95b3df; }
+    if idx == 36 { return 0x8baf63de; } if idx == 37 { return 0x3c77b2a8; } if idx == 38 { return 0x47edaee6; } if idx == 39 { return 0x1482353b; }
+    if idx == 40 { return 0x4cf10364; } if idx == 41 { return 0xbc423001; } if idx == 42 { return 0xd0f89791; } if idx == 43 { return 0x0654be30; }
+    if idx == 44 { return 0xd6ef5218; } if idx == 45 { return 0x5565a910; } if idx == 46 { return 0x5771202a; } if idx == 47 { return 0x32bbd1b8; }
+    if idx == 48 { return 0xb8d2d0c8; } if idx == 49 { return 0x5141ab53; } if idx == 50 { return 0xdf8eeb99; } if idx == 51 { return 0xe19b48a8; }
+    if idx == 52 { return 0xc5c95a63; } if idx == 53 { return 0xe3418acb; } if idx == 54 { return 0x7763e373; } if idx == 55 { return 0xd6b2b8a3; }
+    if idx == 56 { return 0x5defb2fc; } if idx == 57 { return 0x43172f60; } if idx == 58 { return 0xa1f0ab72; } if idx == 59 { return 0x1a6439ec; }
+    if idx == 60 { return 0x23631e28; } if idx == 61 { return 0xde82bde9; } if idx == 62 { return 0xb2c67915; } if idx == 63 { return 0xe372532b; }
+    if idx == 64 { return 0xea26619c; } if idx == 65 { return 0x21c0c207; } if idx == 66 { return 0xcde0eb1e; } if idx == 67 { return 0xee6ed178; }
+    if idx == 68 { return 0x72176fba; } if idx == 69 { return 0xa2c898a6; } if idx == 70 { return 0xbef90dae; } if idx == 71 { return 0x131c471b; }
+    if idx == 72 { return 0x23047d84; } if idx == 73 { return 0x40c72493; } if idx == 74 { return 0x15c9bebc; } if idx == 75 { return 0x9c100d4c; }
+    if idx == 76 { return 0xcb3e42b6; } if idx == 77 { return 0xfc657e2a; } if idx == 78 { return 0x3ad6faec; } if idx == 79 { return 0x4a475817; }
+    return 0;
+}
+
+fn u64_rotr_hi(hi: i64, lo: i64, n: i64) -> i64 {
+    if n == 0 { return hi; }
+    if n == 32 { return lo; }
+    if n < 32 {
+        return crypto_shr32(hi, n) + crypto_shl32(lo, 32 - n);
+    }
+    let m = n - 32;
+    return crypto_shr32(lo, m) + crypto_shl32(hi, 32 - m);
+}
+
+fn u64_rotr_lo(hi: i64, lo: i64, n: i64) -> i64 {
+    if n == 0 { return lo; }
+    if n == 32 { return hi; }
+    if n < 32 {
+        return crypto_shr32(lo, n) + crypto_shl32(hi, 32 - n);
+    }
+    let m = n - 32;
+    return crypto_shr32(hi, m) + crypto_shl32(lo, 32 - m);
+}
+
+fn sha512_raw(data: raw i8, len: i64, out64: raw i8) {
+    let msg_len = len;
+    if msg_len < 0 || data == nil { msg_len = 0; }
+
+    let rem = (msg_len + 17) % 128;
+    let pad_len: i64 = 0;
+    if rem != 0 { pad_len = 128 - rem; }
+    let total_len = msg_len + 1 + pad_len + 16;
+
+    let buf: raw i8 = alloc_mem(total_len + 8);
+    if msg_len > 0 {
+        crypto_copy(buf, data, msg_len);
+    }
+    buf[msg_len] = 128;
+    crypto_zero(buf + msg_len + 1, pad_len + 16);
+
+    let bit_lo = crypto_u32(msg_len * 8);
+    let bit_hi = crypto_u32(msg_len / 536870912);
+    crypto_store_be32(buf, total_len - 8, bit_hi);
+    crypto_store_be32(buf, total_len - 4, bit_lo);
+
+    let h: raw i64 = alloc_mem(16 * 8);
+    h[0] = 0x6a09e667; h[1] = 0xf3bcc908;
+    h[2] = 0xbb67ae85; h[3] = 0x84caa73b;
+    h[4] = 0x3c6ef372; h[5] = 0xfe94f82b;
+    h[6] = 0xa54ff53a; h[7] = 0x5f1d36f1;
+    h[8] = 0x510e527f; h[9] = 0xade682d1;
+    h[10] = 0x9b05688c; h[11] = 0x2b3e6c1f;
+    h[12] = 0x1f83d9ab; h[13] = 0xfb41bd6b;
+    h[14] = 0x5be0cd19; h[15] = 0x137e2179;
+
+    let w_hi: raw i64 = alloc_mem(80 * 8);
+    let w_lo: raw i64 = alloc_mem(80 * 8);
+
+    let chunk: i64 = 0;
+    while chunk < total_len {
+        let t: i64 = 0;
+        while t < 16 {
+            w_hi[t] = crypto_load_be32(buf, chunk + t * 8);
+            w_lo[t] = crypto_load_be32(buf, chunk + t * 8 + 4);
+            t = t + 1;
+        }
+        while t < 80 {
+            let xhi = w_hi[t - 15];
+            let xlo = w_lo[t - 15];
+            let s0_hi = crypto_xor32(crypto_xor32(u64_rotr_hi(xhi, xlo, 1), u64_rotr_hi(xhi, xlo, 8)), crypto_shr32(xhi, 7));
+            let s0_lo = crypto_xor32(crypto_xor32(u64_rotr_lo(xhi, xlo, 1), u64_rotr_lo(xhi, xlo, 8)), crypto_shr32(xlo, 7) + crypto_shl32(xhi, 25));
+
+            let yhi = w_hi[t - 2];
+            let ylo = w_lo[t - 2];
+            let s1_hi = crypto_xor32(crypto_xor32(u64_rotr_hi(yhi, ylo, 19), u64_rotr_hi(yhi, ylo, 61)), crypto_shr32(yhi, 6));
+            let s1_lo = crypto_xor32(crypto_xor32(u64_rotr_lo(yhi, ylo, 19), u64_rotr_lo(yhi, ylo, 61)), crypto_shr32(ylo, 6) + crypto_shl32(yhi, 26));
+
+            let sum_lo = w_lo[t - 16] + s0_lo + w_lo[t - 7] + s1_lo;
+            let carry = sum_lo / 4294967296;
+            w_lo[t] = sum_lo % 4294967296;
+            w_hi[t] = (w_hi[t - 16] + s0_hi + w_hi[t - 7] + s1_hi + carry) % 4294967296;
+            t = t + 1;
+        }
+
+        let ahi = h[0]; let alo = h[1];
+        let bhi = h[2]; let blo = h[3];
+        let chi = h[4]; let clo = h[5];
+        let dhi = h[6]; let dlo = h[7];
+        let ehi = h[8]; let elo = h[9];
+        let fhi = h[10]; let flo = h[11];
+        let ghi = h[12]; let glo = h[13];
+        let hhi = h[14]; let hlo = h[15];
+
+        t = 0;
+        while t < 80 {
+            let S1_hi = crypto_xor32(crypto_xor32(u64_rotr_hi(ehi, elo, 14), u64_rotr_hi(ehi, elo, 18)), u64_rotr_hi(ehi, elo, 41));
+            let S1_lo = crypto_xor32(crypto_xor32(u64_rotr_lo(ehi, elo, 14), u64_rotr_lo(ehi, elo, 18)), u64_rotr_lo(ehi, elo, 41));
+            let ch_hi = sha256_ch(ehi, fhi, ghi);
+            let ch_lo = sha256_ch(elo, flo, glo);
+
+            let t1_lo = hlo + S1_lo + ch_lo + sha512_k_lo(t) + w_lo[t];
+            let t1_c = t1_lo / 4294967296;
+            t1_lo = t1_lo % 4294967296;
+            let t1_hi = (hhi + S1_hi + ch_hi + sha512_k_hi(t) + w_hi[t] + t1_c) % 4294967296;
+
+            let S0_hi = crypto_xor32(crypto_xor32(u64_rotr_hi(ahi, alo, 28), u64_rotr_hi(ahi, alo, 34)), u64_rotr_hi(ahi, alo, 39));
+            let S0_lo = crypto_xor32(crypto_xor32(u64_rotr_lo(ahi, alo, 28), u64_rotr_lo(ahi, alo, 34)), u64_rotr_lo(ahi, alo, 39));
+            let maj_hi = sha256_maj(ahi, bhi, chi);
+            let maj_lo = sha256_maj(alo, blo, clo);
+
+            let t2_lo = S0_lo + maj_lo;
+            let t2_c = t2_lo / 4294967296;
+            t2_lo = t2_lo % 4294967296;
+            let t2_hi = (S0_hi + maj_hi + t2_c) % 4294967296;
+
+            hhi = ghi; hlo = glo;
+            ghi = fhi; glo = flo;
+            fhi = ehi; flo = elo;
+
+            let ne_lo = dlo + t1_lo;
+            elo = ne_lo % 4294967296;
+            ehi = (dhi + t1_hi + (ne_lo / 4294967296)) % 4294967296;
+
+            dhi = chi; dlo = clo;
+            chi = bhi; clo = blo;
+            bhi = ahi; blo = alo;
+
+            let na_lo = t1_lo + t2_lo;
+            alo = na_lo % 4294967296;
+            ahi = (t1_hi + t2_hi + (na_lo / 4294967296)) % 4294967296;
+
+            t = t + 1;
+        }
+
+        let s0 = h[1] + alo; h[1] = s0 % 4294967296; h[0] = (h[0] + ahi + s0 / 4294967296) % 4294967296;
+        let s1 = h[3] + blo; h[3] = s1 % 4294967296; h[2] = (h[2] + bhi + s1 / 4294967296) % 4294967296;
+        let s2 = h[5] + clo; h[5] = s2 % 4294967296; h[4] = (h[4] + chi + s2 / 4294967296) % 4294967296;
+        let s3 = h[7] + dlo; h[7] = s3 % 4294967296; h[6] = (h[6] + dhi + s3 / 4294967296) % 4294967296;
+        let s4 = h[9] + elo; h[9] = s4 % 4294967296; h[8] = (h[8] + ehi + s4 / 4294967296) % 4294967296;
+        let s5 = h[11] + flo; h[11] = s5 % 4294967296; h[10] = (h[10] + fhi + s5 / 4294967296) % 4294967296;
+        let s6 = h[13] + glo; h[13] = s6 % 4294967296; h[12] = (h[12] + ghi + s6 / 4294967296) % 4294967296;
+        let s7 = h[15] + hlo; h[15] = s7 % 4294967296; h[14] = (h[14] + hhi + s7 / 4294967296) % 4294967296;
+
+        chunk = chunk + 128;
+    }
+
+    let k: i64 = 0;
+    while k < 8 {
+        crypto_store_be32(out64, k * 8, h[k * 2]);
+        crypto_store_be32(out64, k * 8 + 4, h[k * 2 + 1]);
+        k = k + 1;
+    }
+
+    free_mem(buf);
+    free_mem(h);
+    free_mem(w_hi);
+    free_mem(w_lo);
+}
+
+// ----------------------------------------------------------------------------
+// 7. Curve25519 Field Arithmetic (16 x 16-bit limbs mod 2^255 - 19) & X25519
+// ----------------------------------------------------------------------------
+
+fn fe_new() -> raw i64 {
+    let f: raw i64 = alloc_mem(16 * 8);
+    let i: i64 = 0;
+    while i < 16 { f[i] = 0; i = i + 1; }
+    return f;
+}
+
+fn fe_set_int(o: raw i64, val: i64) {
+    let i: i64 = 0;
+    while i < 16 { o[i] = 0; i = i + 1; }
+    o[0] = val;
+}
+
+fn fe_copy(o: raw i64, a: raw i64) {
+    let i: i64 = 0;
+    while i < 16 { o[i] = a[i]; i = i + 1; }
+}
+
+fn fe_add(o: raw i64, a: raw i64, b: raw i64) {
+    let i: i64 = 0;
+    while i < 16 { o[i] = a[i] + b[i]; i = i + 1; }
+}
+
+fn fe_sub(o: raw i64, a: raw i64, b: raw i64) {
+    let i: i64 = 0;
+    while i < 16 { o[i] = a[i] - b[i]; i = i + 1; }
+}
+
+fn fe_car(o: raw i64) {
+    let i: i64 = 0;
+    while i < 16 {
+        o[i] = o[i] + 65536;
+        let v = o[i];
+        let rem = v % 65536;
+        if rem < 0 { rem = rem + 65536; }
+        let c = (v - rem) / 65536;
+        o[i] = rem;
+        if i < 15 {
+            o[i + 1] = o[i + 1] + c - 1;
+        } else {
+            o[0] = o[0] + 38 * (c - 1);
+        }
+        i = i + 1;
+    }
+}
+
+fn fe_car2(o: raw i64) {
+    fe_car(o);
+    fe_car(o);
+}
+
+fn fe_cswap(p: raw i64, q: raw i64, b: i64) {
+    let i: i64 = 0;
+    while i < 16 {
+        let t = b * (p[i] - q[i]);
+        p[i] = p[i] - t;
+        q[i] = q[i] + t;
+        i = i + 1;
+    }
+}
+
+fn fe_mul(o: raw i64, a: raw i64, b: raw i64) {
+    let t: raw i64 = alloc_mem(32 * 8);
+    let i: i64 = 0;
+    while i < 32 { t[i] = 0; i = i + 1; }
+    i = 0;
+    while i < 16 {
+        let j: i64 = 0;
+        while j < 16 {
+            t[i + j] = t[i + j] + a[i] * b[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 15 {
+        t[i] = t[i] + 38 * t[i + 16];
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 { o[i] = t[i]; i = i + 1; }
+    free_mem(t);
+    fe_car2(o);
+}
+
+fn fe_sq(o: raw i64, a: raw i64) {
+    fe_mul(o, a, a);
+}
+
+fn fe_mul_small(o: raw i64, a: raw i64, k: i64) {
+    let i: i64 = 0;
+    while i < 16 { o[i] = a[i] * k; i = i + 1; }
+    fe_car2(o);
+}
+
+fn fe_unpack(o: raw i64, n: raw i8) {
+    let i: i64 = 0;
+    while i < 16 {
+        let lo = crypto_get_u8(n, 2 * i);
+        let hi = crypto_get_u8(n, 2 * i + 1);
+        o[i] = lo + 256 * hi;
+        i = i + 1;
+    }
+    o[15] = o[15] % 32768;
+}
+
+fn fe_unpack_full(o: raw i64, n: raw i8) {
+    let i: i64 = 0;
+    while i < 16 {
+        let lo = crypto_get_u8(n, 2 * i);
+        let hi = crypto_get_u8(n, 2 * i + 1);
+        o[i] = lo + 256 * hi;
+        i = i + 1;
+    }
+}
+
+fn fe_pack(out: raw i8, n: raw i64) {
+    let t = fe_new();
+    let m = fe_new();
+    fe_copy(t, n);
+    fe_car2(t);
+    fe_car(t);
+
+    let j: i64 = 0;
+    while j < 2 {
+        m[0] = t[0] - 0xffed;
+        let i: i64 = 1;
+        while i < 15 {
+            let borrow: i64 = 0;
+            if m[i - 1] < 0 {
+                borrow = 1;
+                m[i - 1] = m[i - 1] + 65536;
+            }
+            m[i] = t[i] - 0xffff - borrow;
+            i = i + 1;
+        }
+        let borrow15: i64 = 0;
+        if m[14] < 0 {
+            borrow15 = 1;
+            m[14] = m[14] + 65536;
+        }
+        m[15] = t[15] - 0x7fff - borrow15;
+        let b: i64 = 1;
+        if m[15] < 0 { b = 0; }
+        fe_cswap(t, m, b);
+        j = j + 1;
+    }
+
+    let i: i64 = 0;
+    while i < 16 {
+        out[2 * i] = t[i] % 256;
+        out[2 * i + 1] = (t[i] / 256) % 256;
+        i = i + 1;
+    }
+    free_mem(t);
+    free_mem(m);
+}
+
+fn fe_inv(o: raw i64, i_in: raw i64) {
+    let c = fe_new();
+    let t = fe_new();
+    fe_copy(c, i_in);
+    let a: i64 = 253;
+    while a >= 0 {
+        fe_sq(t, c);
+        fe_copy(c, t);
+        if a != 2 && a != 4 {
+            fe_mul(t, c, i_in);
+            fe_copy(c, t);
+        }
+        a = a - 1;
+    }
+    fe_copy(o, c);
+    free_mem(c);
+    free_mem(t);
+}
+
+fn x25519(out32: raw i8, scalar32: raw i8, point32: raw i8) {
+    let z: raw i8 = alloc_mem(32);
+    crypto_copy(z, scalar32, 32);
+    z[0] = crypto_and32(crypto_get_u8(z, 0), 248);
+    let z31 = crypto_get_u8(z, 31);
+    z31 = crypto_and32(z31, 127);
+    z31 = crypto_or32(z31, 64);
+    z[31] = z31;
+
+    let x1 = fe_new();
+    let x2 = fe_new();
+    let z2 = fe_new();
+    let x3 = fe_new();
+    let z3 = fe_new();
+    let tA = fe_new();
+    let tAA = fe_new();
+    let tB = fe_new();
+    let tBB = fe_new();
+    let tE = fe_new();
+    let tC = fe_new();
+    let tD = fe_new();
+    let tDA = fe_new();
+    let tCB = fe_new();
+    let tmp1 = fe_new();
+    let tmp2 = fe_new();
+
+    fe_unpack(x1, point32);
+    fe_set_int(x2, 1);
+    fe_set_int(z2, 0);
+    fe_copy(x3, x1);
+    fe_set_int(z3, 1);
+
+    let swap: i64 = 0;
+    let t: i64 = 254;
+    while t >= 0 {
+        let byte_val = crypto_get_u8(z, t / 8);
+        let kt = (byte_val / crypto_pow2(t % 8)) % 2;
+        if kt != swap {
+            fe_cswap(x2, x3, 1);
+            fe_cswap(z2, z3, 1);
+        }
+        swap = kt;
+
+        fe_add(tA, x2, z2);
+        fe_sq(tAA, tA);
+        fe_sub(tB, x2, z2);
+        fe_sq(tBB, tB);
+        fe_sub(tE, tAA, tBB);
+        fe_add(tC, x3, z3);
+        fe_sub(tD, x3, z3);
+        fe_mul(tDA, tD, tA);
+        fe_mul(tCB, tC, tB);
+
+        fe_add(tmp1, tDA, tCB);
+        fe_sq(x3, tmp1);
+
+        fe_sub(tmp1, tDA, tCB);
+        fe_sq(tmp2, tmp1);
+        fe_mul(z3, x1, tmp2);
+
+        fe_mul(x2, tAA, tBB);
+        fe_mul_small(tmp1, tE, 121665);
+        fe_add(tmp2, tAA, tmp1);
+        fe_mul(z2, tE, tmp2);
+
+        t = t - 1;
+    }
+
+    if swap == 1 {
+        fe_cswap(x2, x3, 1);
+        fe_cswap(z2, z3, 1);
+    }
+
+    fe_inv(tmp1, z2);
+    fe_mul(tmp2, x2, tmp1);
+    fe_pack(out32, tmp2);
+
+    crypto_zero(z, 32);
+    free_mem(z);
+    free_mem(x1); free_mem(x2); free_mem(z2); free_mem(x3); free_mem(z3);
+    free_mem(tA); free_mem(tAA); free_mem(tB); free_mem(tBB); free_mem(tE);
+    free_mem(tC); free_mem(tD); free_mem(tDA); free_mem(tCB);
+    free_mem(tmp1); free_mem(tmp2);
+}
+
+fn x25519_base(out32: raw i8, scalar32: raw i8) {
+    let base: raw i8 = alloc_mem(32);
+    crypto_zero(base, 32);
+    base[0] = 9;
+    x25519(out32, scalar32, base);
+    free_mem(base);
+}
+
+// ----------------------------------------------------------------------------
+// 8. ChaCha20-Poly1305 AEAD (RFC 8439)
+// ----------------------------------------------------------------------------
+
+fn chacha20_qr(st: raw i64, a: i64, b: i64, c: i64, d: i64) {
+    let va = st[a]; let vb = st[b]; let vc = st[c]; let vd = st[d];
+    va = crypto_u32(va + vb); vd = crypto_rotl32(crypto_xor32(vd, va), 16);
+    vc = crypto_u32(vc + vd); vb = crypto_rotl32(crypto_xor32(vb, vc), 12);
+    va = crypto_u32(va + vb); vd = crypto_rotl32(crypto_xor32(vd, va), 8);
+    vc = crypto_u32(vc + vd); vb = crypto_rotl32(crypto_xor32(vb, vc), 7);
+    st[a] = va; st[b] = vb; st[c] = vc; st[d] = vd;
+}
+
+fn chacha20_block(key32: raw i8, counter: i64, nonce12: raw i8, out64: raw i8) {
+    let st: raw i64 = alloc_mem(16 * 8);
+    let wk: raw i64 = alloc_mem(16 * 8);
+
+    st[0] = 0x61707865;
+    st[1] = 0x3320646e;
+    st[2] = 0x79622d32;
+    st[3] = 0x6b206574;
+    let i: i64 = 0;
+    while i < 8 {
+        st[4 + i] = crypto_load_le32(key32, i * 4);
+        i = i + 1;
+    }
+    st[12] = crypto_u32(counter);
+    st[13] = crypto_load_le32(nonce12, 0);
+    st[14] = crypto_load_le32(nonce12, 4);
+    st[15] = crypto_load_le32(nonce12, 8);
+
+    i = 0;
+    while i < 16 { wk[i] = st[i]; i = i + 1; }
+
+    let r: i64 = 0;
+    while r < 10 {
+        chacha20_qr(wk, 0, 4, 8, 12);
+        chacha20_qr(wk, 1, 5, 9, 13);
+        chacha20_qr(wk, 2, 6, 10, 14);
+        chacha20_qr(wk, 3, 7, 11, 15);
+        chacha20_qr(wk, 0, 5, 10, 15);
+        chacha20_qr(wk, 1, 6, 11, 12);
+        chacha20_qr(wk, 2, 7, 8, 13);
+        chacha20_qr(wk, 3, 4, 9, 14);
+        r = r + 1;
+    }
+
+    i = 0;
+    while i < 16 {
+        crypto_store_le32(out64, i * 4, crypto_u32(wk[i] + st[i]));
+        i = i + 1;
+    }
+
+    free_mem(st);
+    free_mem(wk);
+}
+
+fn chacha20_xor(key32: raw i8, counter: i64, nonce12: raw i8, data: CryptoSlice, out: raw i8) {
+    if data == nil || data.len <= 0 { return; }
+    let dlen = data.len;
+    let in_ptr = data.data;
+    let blk: raw i8 = alloc_mem(64);
+    let pos: i64 = 0;
+    let ctr = counter;
+
+    while pos < dlen {
+        chacha20_block(key32, ctr, nonce12, blk);
+        let take = dlen - pos;
+        if take > 64 { take = 64; }
+        let i: i64 = 0;
+        while i < take {
+            let db = crypto_get_u8(in_ptr, pos + i);
+            let kb = crypto_get_u8(blk, i);
+            out[pos + i] = crypto_xor8(db, kb);
+            i = i + 1;
+        }
+        pos = pos + take;
+        ctr = ctr + 1;
+    }
+
+    crypto_zero(blk, 64);
+    free_mem(blk);
+}
+
+fn poly1305_mac(key32: raw i8, msg: raw i8, mlen: i64, out16: raw i8) {
+    let rk: raw i8 = alloc_mem(16);
+    crypto_copy(rk, key32, 16);
+    rk[3] = crypto_and32(crypto_get_u8(rk, 3), 15);
+    rk[7] = crypto_and32(crypto_get_u8(rk, 7), 15);
+    rk[11] = crypto_and32(crypto_get_u8(rk, 11), 15);
+    rk[15] = crypto_and32(crypto_get_u8(rk, 15), 15);
+    rk[4] = crypto_and32(crypto_get_u8(rk, 4), 252);
+    rk[8] = crypto_and32(crypto_get_u8(rk, 8), 252);
+    rk[12] = crypto_and32(crypto_get_u8(rk, 12), 252);
+
+    let r0 = crypto_load_le32(rk, 0) % 67108864;
+    let r1 = (crypto_load_le32(rk, 3) / 4) % 67108864;
+    let r2 = (crypto_load_le32(rk, 6) / 16) % 67108864;
+    let r3 = (crypto_load_le32(rk, 9) / 64) % 67108864;
+    let r4 = (crypto_load_le32(rk, 12) / 256) % 67108864;
+
+    let s1 = r1 * 5;
+    let s2 = r2 * 5;
+    let s3 = r3 * 5;
+    let s4 = r4 * 5;
+
+    let h0: i64 = 0; let h1: i64 = 0; let h2: i64 = 0; let h3: i64 = 0; let h4: i64 = 0;
+    let blk: raw i8 = alloc_mem(17);
+
+    let pos: i64 = 0;
+    while pos < mlen {
+        crypto_zero(blk, 17);
+        let take = mlen - pos;
+        if take > 16 { take = 16; }
+        crypto_copy(blk, msg + pos, take);
+        blk[take] = 1;
+
+        h0 = h0 + (crypto_load_le32(blk, 0) % 67108864);
+        h1 = h1 + ((crypto_load_le32(blk, 3) / 4) % 67108864);
+        h2 = h2 + ((crypto_load_le32(blk, 6) / 16) % 67108864);
+        h3 = h3 + ((crypto_load_le32(blk, 9) / 64) % 67108864);
+        h4 = h4 + (crypto_load_le32(blk, 12) / 256) + crypto_get_u8(blk, 16) * 16777216;
+
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+        let c = d0 / 67108864; h0 = d0 % 67108864; d1 = d1 + c;
+        c = d1 / 67108864; h1 = d1 % 67108864; d2 = d2 + c;
+        c = d2 / 67108864; h2 = d2 % 67108864; d3 = d3 + c;
+        c = d3 / 67108864; h3 = d3 % 67108864; d4 = d4 + c;
+        c = d4 / 67108864; h4 = d4 % 67108864; h0 = h0 + c * 5;
+        c = h0 / 67108864; h0 = h0 % 67108864; h1 = h1 + c;
+
+        pos = pos + take;
+    }
+
+    let c = h1 / 67108864; h1 = h1 % 67108864; h2 = h2 + c;
+    c = h2 / 67108864; h2 = h2 % 67108864; h3 = h3 + c;
+    c = h3 / 67108864; h3 = h3 % 67108864; h4 = h4 + c;
+    c = h4 / 67108864; h4 = h4 % 67108864; h0 = h0 + c * 5;
+    c = h0 / 67108864; h0 = h0 % 67108864; h1 = h1 + c;
+
+    let g0 = h0 + 5; c = g0 / 67108864; g0 = g0 % 67108864;
+    let g1 = h1 + c; c = g1 / 67108864; g1 = g1 % 67108864;
+    let g2 = h2 + c; c = g2 / 67108864; g2 = g2 % 67108864;
+    let g3 = h3 + c; c = g3 / 67108864; g3 = g3 % 67108864;
+    let g4 = h4 + c - 67108864;
+    if g4 >= 0 {
+        h0 = g0; h1 = g1; h2 = g2; h3 = g3; h4 = g4;
+    }
+
+    let f0 = (h0 + h1 * 67108864) % 4294967296;
+    let f1 = ((h1 / 64) + h2 * 1048576) % 4294967296;
+    let f2 = ((h2 / 4096) + h3 * 16384) % 4294967296;
+    let f3 = ((h3 / 262144) + h4 * 256) % 4294967296;
+
+    f0 = f0 + crypto_load_le32(key32, 16);
+    f1 = f1 + crypto_load_le32(key32, 20) + (f0 / 4294967296);
+    f2 = f2 + crypto_load_le32(key32, 24) + (f1 / 4294967296);
+    f3 = f3 + crypto_load_le32(key32, 28) + (f2 / 4294967296);
+
+    crypto_store_le32(out16, 0, f0 % 4294967296);
+    crypto_store_le32(out16, 4, f1 % 4294967296);
+    crypto_store_le32(out16, 8, f2 % 4294967296);
+    crypto_store_le32(out16, 12, f3 % 4294967296);
+
+    crypto_zero(rk, 16);
+    free_mem(rk);
+    free_mem(blk);
+}
+
+fn poly1305_aead_tag(otk32: raw i8, aad: CryptoSlice, ct: CryptoSlice, out16: raw i8) {
+    let alen: i64 = 0;
+    let aptr: raw i8 = nil;
+    if aad != nil && aad.data != nil && aad.len > 0 {
+        alen = aad.len;
+        aptr = aad.data;
+    }
+    let clen: i64 = 0;
+    let cptr: raw i8 = nil;
+    if ct != nil && ct.data != nil && ct.len > 0 {
+        clen = ct.len;
+        cptr = ct.data;
+    }
+    let apad = (16 - (alen % 16)) % 16;
+    let cpad = (16 - (clen % 16)) % 16;
+    let total = alen + apad + clen + cpad + 16;
+    let mac_in: raw i8 = alloc_mem(total + 8);
+    crypto_zero(mac_in, total);
+    if alen > 0 { crypto_copy(mac_in, aptr, alen); }
+    let off = alen + apad;
+    if clen > 0 { crypto_copy(mac_in + off, cptr, clen); }
+    off = off + clen + cpad;
+    crypto_store_le32(mac_in, off, alen % 4294967296);
+    crypto_store_le32(mac_in, off + 4, alen / 4294967296);
+    crypto_store_le32(mac_in, off + 8, clen % 4294967296);
+    crypto_store_le32(mac_in, off + 12, clen / 4294967296);
+
+    poly1305_mac(otk32, mac_in, total, out16);
+    free_mem(mac_in);
+}
+
+fn chacha20_poly1305_encrypt(ctx: ChaChaPolyCtx, pt: raw i8, pt_len: i64, ct: raw i8, tag16: raw i8) {
+    let otk: raw i8 = alloc_mem(64);
+    chacha20_block(ctx.key, 0, ctx.nonce, otk);
+
+    let pt_sl = crypto_slice(pt, pt_len);
+    chacha20_xor(ctx.key, 1, ctx.nonce, pt_sl, ct);
+
+    let aad_sl = crypto_slice(ctx.aad, ctx.aad_len);
+    let ct_sl = crypto_slice(ct, pt_len);
+    poly1305_aead_tag(otk, aad_sl, ct_sl, tag16);
+
+    crypto_zero(otk, 64);
+    free_mem(otk);
+}
+
+fn chacha20_poly1305_decrypt(ctx: ChaChaPolyCtx, ct: raw i8, ct_len: i64, pt: raw i8, tag16: raw i8) -> bool {
+    let otk: raw i8 = alloc_mem(64);
+    chacha20_block(ctx.key, 0, ctx.nonce, otk);
+
+    let expected_tag: raw i8 = alloc_mem(16);
+    let aad_sl = crypto_slice(ctx.aad, ctx.aad_len);
+    let ct_sl = crypto_slice(ct, ct_len);
+    poly1305_aead_tag(otk, aad_sl, ct_sl, expected_tag);
+
+    let ok = crypto_ct_eq(expected_tag, tag16, 16);
+    crypto_zero(otk, 64);
+    free_mem(otk);
+    free_mem(expected_tag);
+
+    if !ok {
+        return false;
+    }
+
+    chacha20_xor(ctx.key, 1, ctx.nonce, ct_sl, pt);
+    return true;
+}
+
+fn chacha20_poly1305_seal(key32: raw i8, nonce12: raw i8, aad: CryptoSlice, pt: CryptoSlice, out_ct_tag: raw i8) -> i64 {
+    let pt_len: i64 = 0;
+    let pt_ptr: raw i8 = nil;
+    if pt != nil {
+        pt_len = pt.len;
+        pt_ptr = pt.data;
+    }
+    let aad_len: i64 = 0;
+    let aad_ptr: raw i8 = nil;
+    if aad != nil {
+        aad_len = aad.len;
+        aad_ptr = aad.data;
+    }
+    let ctx = chachapoly_ctx(key32, nonce12, aad_ptr, aad_len);
+    chacha20_poly1305_encrypt(ctx, pt_ptr, pt_len, out_ct_tag, out_ct_tag + pt_len);
+    return pt_len + 16;
+}
+
+fn chacha20_poly1305_open(key32: raw i8, nonce12: raw i8, aad: CryptoSlice, ct_tag: CryptoSlice, out_pt: raw i8) -> i64 {
+    if ct_tag == nil || ct_tag.len < 16 { return 0 - 1; }
+    let ct_len = ct_tag.len - 16;
+    let aad_len: i64 = 0;
+    let aad_ptr: raw i8 = nil;
+    if aad != nil {
+        aad_len = aad.len;
+        aad_ptr = aad.data;
+    }
+    let ctx = chachapoly_ctx(key32, nonce12, aad_ptr, aad_len);
+    let ok = chacha20_poly1305_decrypt(ctx, ct_tag.data, ct_len, out_pt, ct_tag.data + ct_len);
+    if !ok { return 0 - 1; }
+    return ct_len;
+}
+
+// ----------------------------------------------------------------------------
+// 9. Ed25519 Signatures (RFC 8032)
+// ----------------------------------------------------------------------------
+
+class EdPoint {
+    x: raw i64;
+    y: raw i64;
+    z: raw i64;
+    t: raw i64;
+
+    deinit {
+        if self.x != nil { free_mem(self.x); self.x = nil; }
+        if self.y != nil { free_mem(self.y); self.y = nil; }
+        if self.z != nil { free_mem(self.z); self.z = nil; }
+        if self.t != nil { free_mem(self.t); self.t = nil; }
+    }
+}
+
+fn ed_point_new() -> EdPoint {
+    let p = new EdPoint {
+        x: fe_new(),
+        y: fe_new(),
+        z: fe_new(),
+        t: fe_new()
+    };
+    fe_set_int(p.y, 1);
+    fe_set_int(p.z, 1);
+    return p;
+}
+
+fn ed_point_copy(dst: EdPoint, src: EdPoint) {
+    fe_copy(dst.x, src.x);
+    fe_copy(dst.y, src.y);
+    fe_copy(dst.z, src.z);
+    fe_copy(dst.t, src.t);
+}
+
+fn ed_const_d(o: raw i64) {
+    // d = -121665 / 121666 mod p
+    let num = fe_new();
+    let den = fe_new();
+    let inv = fe_new();
+    fe_set_int(num, 0 - 121665);
+    fe_set_int(den, 121666);
+    fe_inv(inv, den);
+    fe_mul(o, num, inv);
+    free_mem(num);
+    free_mem(den);
+    free_mem(inv);
+}
+
+fn ed_const_sqrt_m1(o: raw i64) {
+    // sqrt(-1) = 2^((p-1)/4) mod p = 0x2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0
+    let b: raw i8 = alloc_mem(32);
+    crypto_hex_to_bytes("b0a00e4a271beec478e42fad0618432fa7d7fb3d99004d2b0bdfc14f8024832b", b, 32);
+    fe_unpack(o, b);
+    free_mem(b);
+}
+
+fn ed_base_point() -> EdPoint {
+    let B = ed_point_new();
+    // Bx = 15112221349535400772501151409588531511454012693041857206046113283949847762202
+    // By = 4 / 5 mod p
+    let bx_bytes: raw i8 = alloc_mem(32);
+    crypto_hex_to_bytes("1ad5258f602d56c9b2a7259560c72c695cdcd6fd31e2a4c0fe536ecdd3366921", bx_bytes, 32);
+    fe_unpack(B.x, bx_bytes);
+    free_mem(bx_bytes);
+
+    let four = fe_new();
+    let five = fe_new();
+    let inv5 = fe_new();
+    fe_set_int(four, 4);
+    fe_set_int(five, 5);
+    fe_inv(inv5, five);
+    fe_mul(B.y, four, inv5);
+    fe_set_int(B.z, 1);
+    fe_mul(B.t, B.x, B.y);
+    free_mem(four);
+    free_mem(five);
+    free_mem(inv5);
+    return B;
+}
+
+// Unified twisted Edwards addition (RFC 8032 §5.1.4, complete for a = -1)
+fn ed_point_add(out: EdPoint, p: EdPoint, q: EdPoint, d2: raw i64) {
+    let tA = fe_new();
+    let tB = fe_new();
+    let tC = fe_new();
+    let tD = fe_new();
+    let tE = fe_new();
+    let tF = fe_new();
+    let tG = fe_new();
+    let tH = fe_new();
+    let tmp1 = fe_new();
+    let tmp2 = fe_new();
+
+    fe_sub(tmp1, p.y, p.x);
+    fe_sub(tmp2, q.y, q.x);
+    fe_mul(tA, tmp1, tmp2);
+
+    fe_add(tmp1, p.y, p.x);
+    fe_add(tmp2, q.y, q.x);
+    fe_mul(tB, tmp1, tmp2);
+
+    fe_mul(tmp1, p.t, q.t);
+    fe_mul(tC, tmp1, d2);
+
+    fe_mul(tmp1, p.z, q.z);
+    fe_add(tD, tmp1, tmp1);
+
+    fe_sub(tE, tB, tA);
+    fe_sub(tF, tD, tC);
+    fe_add(tG, tD, tC);
+    fe_add(tH, tB, tA);
+
+    fe_mul(out.x, tE, tF);
+    fe_mul(out.y, tG, tH);
+    fe_mul(out.t, tE, tH);
+    fe_mul(out.z, tF, tG);
+
+    free_mem(tA); free_mem(tB); free_mem(tC); free_mem(tD);
+    free_mem(tE); free_mem(tF); free_mem(tG); free_mem(tH);
+    free_mem(tmp1); free_mem(tmp2);
+}
+
+fn ed_point_cswap(p: EdPoint, q: EdPoint, b: i64) {
+    fe_cswap(p.x, q.x, b);
+    fe_cswap(p.y, q.y, b);
+    fe_cswap(p.z, q.z, b);
+    fe_cswap(p.t, q.t, b);
+}
+
+fn ed_scalarmult(out: EdPoint, scalar32: raw i8, point: EdPoint) {
+    let d = fe_new();
+    let d2 = fe_new();
+    ed_const_d(d);
+    fe_add(d2, d, d);
+
+    let r0 = ed_point_new();
+    let r1 = ed_point_new();
+    let tmp = ed_point_new();
+    ed_point_copy(r1, point);
+
+    let i: i64 = 255;
+    while i >= 0 {
+        let bv = crypto_get_u8(scalar32, i / 8);
+        let bit = (bv / crypto_pow2(i % 8)) % 2;
+        ed_point_cswap(r0, r1, bit);
+        ed_point_add(tmp, r0, r1, d2);
+        ed_point_copy(r1, tmp);
+        ed_point_add(tmp, r0, r0, d2);
+        ed_point_copy(r0, tmp);
+        ed_point_cswap(r0, r1, bit);
+        i = i - 1;
+    }
+
+    ed_point_copy(out, r0);
+    free_mem(d);
+    free_mem(d2);
+}
+
+fn ed_point_encode(p: EdPoint, out32: raw i8) {
+    let zi = fe_new();
+    let x = fe_new();
+    let y = fe_new();
+    let xb: raw i8 = alloc_mem(32);
+
+    fe_inv(zi, p.z);
+    fe_mul(x, p.x, zi);
+    fe_mul(y, p.y, zi);
+    fe_pack(out32, y);
+    fe_pack(xb, x);
+
+    let lsb = crypto_get_u8(xb, 0) % 2;
+    if lsb == 1 {
+        let b31 = crypto_get_u8(out32, 31);
+        out32[31] = b31 + 128;
+    }
+
+    free_mem(zi);
+    free_mem(x);
+    free_mem(y);
+    free_mem(xb);
+}
+
+fn ed_pow_2_252_m3(o: raw i64, z: raw i64) {
+    let t = fe_new();
+    let c = fe_new();
+    fe_copy(c, z);
+    // Compute z^((p-5)/8) = z^(2^252 - 3)
+    // Addition chain: compute z^(2^252 - 1) - wait: bit loop from bit 251 down to 0 of (2^252 - 3)!
+    // 2^252 - 3 in binary has bit 0 = 1, bit 1 = 0, bits 2..251 = 1!
+    let bit: i64 = 250;
+    while bit >= 0 {
+        fe_sq(t, c);
+        fe_copy(c, t);
+        if bit != 1 {
+            fe_mul(t, c, z);
+            fe_copy(c, t);
+        }
+        bit = bit - 1;
+    }
+    fe_copy(o, c);
+    free_mem(t);
+    free_mem(c);
+}
+
+fn ed_fe_is_canonical(in32: raw i8) -> bool {
+    // Check y < 2^255 - 19 (after clearing top bit of byte 31)
+    let b31 = crypto_get_u8(in32, 31) % 128;
+    if b31 < 127 { return true; }
+    let i: i64 = 30;
+    while i >= 1 {
+        if crypto_get_u8(in32, i) < 255 { return true; }
+        i = i - 1;
+    }
+    return crypto_get_u8(in32, 0) < 237;
+}
+
+fn ed_point_decode(in32: raw i8, out: EdPoint) -> bool {
+    if !ed_fe_is_canonical(in32) {
+        return false;
+    }
+    let x_sign = crypto_get_u8(in32, 31) / 128;
+    let y = fe_new();
+    fe_unpack(y, in32);
+
+    let d = fe_new();
+    ed_const_d(d);
+
+    let y2 = fe_new();
+    let one = fe_new();
+    let u = fe_new();
+    let v = fe_new();
+    let v3 = fe_new();
+    let v7 = fe_new();
+    let uv7 = fe_new();
+    let cand = fe_new();
+    let x = fe_new();
+    let vx2 = fe_new();
+    let x2 = fe_new();
+    let neg_u = fe_new();
+    let check_b: raw i8 = alloc_mem(32);
+    let check_b2: raw i8 = alloc_mem(32);
+    let zero_fe = fe_new();
+
+    fe_set_int(one, 1);
+    fe_sq(y2, y);
+    fe_sub(u, y2, one);       // u = y^2 - 1
+    fe_mul(v, d, y2);
+    fe_add(v, v, one);        // v = d*y^2 + 1
+
+    fe_sq(v3, v);
+    fe_mul(v3, v3, v);        // v^3
+    fe_sq(v7, v3);
+    fe_mul(v7, v7, v);        // v^7
+    fe_mul(uv7, u, v7);       // u * v^7
+
+    ed_pow_2_252_m3(cand, uv7);
+    fe_mul(x, u, v3);
+    fe_mul(x, x, cand);       // x = u * v^3 * (u*v^7)^((p-5)/8)
+
+    fe_sq(x2, x);
+    fe_mul(vx2, v, x2);
+    fe_pack(check_b, vx2);
+    fe_pack(check_b2, u);
+
+    let valid = false;
+    if crypto_ct_eq(check_b, check_b2, 32) {
+        valid = true;
+    } else {
+        fe_sub(neg_u, zero_fe, u);
+        fe_pack(check_b2, neg_u);
+        if crypto_ct_eq(check_b, check_b2, 32) {
+            let sm1 = fe_new();
+            ed_const_sqrt_m1(sm1);
+            fe_mul(cand, x, sm1);
+            fe_copy(x, cand);
+            free_mem(sm1);
+            valid = true;
+        }
+    }
+
+    if valid {
+        fe_pack(check_b, x);
+        let all_zero = true;
+        let zi: i64 = 0;
+        while zi < 32 {
+            if crypto_get_u8(check_b, zi) != 0 { all_zero = false; }
+            zi = zi + 1;
+        }
+        if all_zero && x_sign == 1 {
+            valid = false;
+        } else {
+            let x_lsb = crypto_get_u8(check_b, 0) % 2;
+            if x_lsb != x_sign {
+                fe_sub(cand, zero_fe, x);
+                fe_copy(x, cand);
+            }
+            fe_copy(out.x, x);
+            fe_copy(out.y, y);
+            fe_set_int(out.z, 1);
+            fe_mul(out.t, x, y);
+        }
+    }
+
+    free_mem(y); free_mem(d); free_mem(y2); free_mem(one);
+    free_mem(u); free_mem(v); free_mem(v3); free_mem(v7);
+    free_mem(uv7); free_mem(cand); free_mem(x); free_mem(vx2);
+    free_mem(x2); free_mem(neg_u); free_mem(check_b); free_mem(check_b2);
+    free_mem(zero_fe);
+    return valid;
+}
+
+fn ed_l_byte(idx: i64) -> i64 {
+    // L = 2^252 + 27742317777372353535851937790883648493 (little-endian)
+    if idx == 0 { return 0xed; } if idx == 1 { return 0xd3; } if idx == 2 { return 0xf5; } if idx == 3 { return 0x5c; }
+    if idx == 4 { return 0x1a; } if idx == 5 { return 0x63; } if idx == 6 { return 0x12; } if idx == 7 { return 0x58; }
+    if idx == 8 { return 0xd6; } if idx == 9 { return 0x9c; } if idx == 10 { return 0xf7; } if idx == 11 { return 0xa2; }
+    if idx == 12 { return 0xde; } if idx == 13 { return 0xf9; } if idx == 14 { return 0xde; } if idx == 15 { return 0x14; }
+    if idx == 31 { return 0x10; }
+    return 0;
+}
+
+fn ed_sc_is_canonical(s32: raw i8) -> bool {
+    let i: i64 = 31;
+    while i >= 0 {
+        let sb = crypto_get_u8(s32, i);
+        let lb = ed_l_byte(i);
+        if sb < lb { return true; }
+        if sb > lb { return false; }
+        i = i - 1;
+    }
+    return false; // s == L is non-canonical
+}
+
+fn ed_sc_reduce_arr(x: raw i64, out32: raw i8) {
+    let ls: raw i64 = alloc_mem(66 * 8);
+    let shift: i64 = 260;
+    while shift >= 0 {
+        let i: i64 = 0;
+        while i < 66 { ls[i] = 0; i = i + 1; }
+        let bshift = shift / 8;
+        let bit = shift % 8;
+        let mul = crypto_pow2(bit);
+        let carry: i64 = 0;
+        i = 0;
+        while i < 32 {
+            let v = ed_l_byte(i) * mul + carry;
+            ls[bshift + i] = v % 256;
+            carry = v / 256;
+            i = i + 1;
+        }
+        ls[bshift + 32] = carry;
+
+        // Compare x >= ls
+        let ge = true;
+        let decided = false;
+        i = 65;
+        while i >= 0 && !decided {
+            if x[i] > ls[i] {
+                ge = true;
+                decided = true;
+            } else if x[i] < ls[i] {
+                ge = false;
+                decided = true;
+            }
+            i = i - 1;
+        }
+
+        if ge {
+            let borrow: i64 = 0;
+            i = 0;
+            while i < 66 {
+                let d = x[i] - ls[i] - borrow;
+                if d < 0 {
+                    d = d + 256;
+                    borrow = 1;
+                } else {
+                    borrow = 0;
+                }
+                x[i] = d;
+                i = i + 1;
+            }
+        }
+        shift = shift - 1;
+    }
+
+    let i: i64 = 0;
+    while i < 32 {
+        out32[i] = x[i] % 256;
+        i = i + 1;
+    }
+    free_mem(ls);
+}
+
+fn ed_sc_reduce(in64: raw i8, out32: raw i8) {
+    let x: raw i64 = alloc_mem(66 * 8);
+    let i: i64 = 0;
+    while i < 64 {
+        x[i] = crypto_get_u8(in64, i);
+        i = i + 1;
+    }
+    x[64] = 0;
+    x[65] = 0;
+    ed_sc_reduce_arr(x, out32);
+    free_mem(x);
+}
+
+fn ed25519_pubkey(sk32: raw i8, pk32: raw i8) {
+    let az: raw i8 = alloc_mem(64);
+    sha512_raw(sk32, 32, az);
+    az[0] = crypto_and32(crypto_get_u8(az, 0), 248);
+    let b31 = crypto_get_u8(az, 31);
+    b31 = crypto_and32(b31, 127);
+    b31 = crypto_or32(b31, 64);
+    az[31] = b31;
+
+    let B = ed_base_point();
+    let A = ed_point_new();
+    ed_scalarmult(A, az, B);
+    ed_point_encode(A, pk32);
+
+    crypto_zero(az, 64);
+    free_mem(az);
+}
+
+fn ed25519_sign(sk32: raw i8, msg: raw i8, mlen: i64, sig64: raw i8) {
+    let eff_mlen = mlen;
+    if eff_mlen < 0 || msg == nil { eff_mlen = 0; }
+
+    let az: raw i8 = alloc_mem(64);
+    sha512_raw(sk32, 32, az);
+    az[0] = crypto_and32(crypto_get_u8(az, 0), 248);
+    let b31 = crypto_get_u8(az, 31);
+    b31 = crypto_and32(b31, 127);
+    b31 = crypto_or32(b31, 64);
+    az[31] = b31;
+
+    let B = ed_base_point();
+    let A = ed_point_new();
+    ed_scalarmult(A, az, B);
+    let pk32: raw i8 = alloc_mem(32);
+    ed_point_encode(A, pk32);
+
+    // r = SHA512(az[32..63] || msg) mod L
+    let r_in: raw i8 = alloc_mem(32 + eff_mlen + 4);
+    crypto_copy(r_in, az + 32, 32);
+    if eff_mlen > 0 { crypto_copy(r_in + 32, msg, eff_mlen); }
+    let r_hash: raw i8 = alloc_mem(64);
+    sha512_raw(r_in, 32 + eff_mlen, r_hash);
+    let r32: raw i8 = alloc_mem(32);
+    ed_sc_reduce(r_hash, r32);
+
+    let R = ed_point_new();
+    ed_scalarmult(R, r32, B);
+    ed_point_encode(R, sig64);
+
+    // k = SHA512(R || pk || msg) mod L
+    let k_in: raw i8 = alloc_mem(64 + eff_mlen + 4);
+    crypto_copy(k_in, sig64, 32);
+    crypto_copy(k_in + 32, pk32, 32);
+    if eff_mlen > 0 { crypto_copy(k_in + 64, msg, eff_mlen); }
+    let k_hash: raw i8 = alloc_mem(64);
+    sha512_raw(k_in, 64 + eff_mlen, k_hash);
+    let k32: raw i8 = alloc_mem(32);
+    ed_sc_reduce(k_hash, k32);
+
+    // S = (r + k * s) mod L
+    let acc: raw i64 = alloc_mem(66 * 8);
+    let i: i64 = 0;
+    while i < 32 {
+        acc[i] = crypto_get_u8(r32, i);
+        i = i + 1;
+    }
+    while i < 66 { acc[i] = 0; i = i + 1; }
+
+    i = 0;
+    while i < 32 {
+        let ki = crypto_get_u8(k32, i);
+        let j: i64 = 0;
+        while j < 32 {
+            acc[i + j] = acc[i + j] + ki * crypto_get_u8(az, j);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    let carry: i64 = 0;
+    i = 0;
+    while i < 66 {
+        let v = acc[i] + carry;
+        acc[i] = v % 256;
+        carry = v / 256;
+        i = i + 1;
+    }
+
+    ed_sc_reduce_arr(acc, sig64 + 32);
+
+    crypto_zero(az, 64);
+    crypto_zero(r_in, 32 + eff_mlen);
+    crypto_zero(r_hash, 64);
+    crypto_zero(r32, 32);
+    free_mem(az);
+    free_mem(pk32);
+    free_mem(r_in);
+    free_mem(r_hash);
+    free_mem(r32);
+    free_mem(k_in);
+    free_mem(k_hash);
+    free_mem(k32);
+    free_mem(acc);
+}
+
+fn ed25519_verify(pk32: raw i8, msg: raw i8, mlen: i64, sig64: raw i8) -> bool {
+    if pk32 == nil || sig64 == nil { return false; }
+    let eff_mlen = mlen;
+    if eff_mlen < 0 || msg == nil { eff_mlen = 0; }
+
+    if !ed_sc_is_canonical(sig64 + 32) {
+        return false;
+    }
+
+    let A = ed_point_new();
+    if !ed_point_decode(pk32, A) {
+        return false;
+    }
+
+    let R = ed_point_new();
+    if !ed_point_decode(sig64, R) {
+        return false;
+    }
+
+    let k_in: raw i8 = alloc_mem(64 + eff_mlen + 4);
+    crypto_copy(k_in, sig64, 32);
+    crypto_copy(k_in + 32, pk32, 32);
+    if eff_mlen > 0 { crypto_copy(k_in + 64, msg, eff_mlen); }
+    let k_hash: raw i8 = alloc_mem(64);
+    sha512_raw(k_in, 64 + eff_mlen, k_hash);
+    let k32: raw i8 = alloc_mem(32);
+    ed_sc_reduce(k_hash, k32);
+
+    let B = ed_base_point();
+    let sb = ed_point_new();
+    let ka = ed_point_new();
+    let rhs = ed_point_new();
+    let d = fe_new();
+    let d2 = fe_new();
+    ed_const_d(d);
+    fe_add(d2, d, d);
+
+    ed_scalarmult(sb, sig64 + 32, B);
+    ed_scalarmult(ka, k32, A);
+    ed_point_add(rhs, R, ka, d2);
+
+    // Cofactored verification: [8][S]B == [8](R + [k]A)
+    let tmp = ed_point_new();
+    let c: i64 = 0;
+    while c < 3 {
+        ed_point_add(tmp, sb, sb, d2);
+        ed_point_copy(sb, tmp);
+        ed_point_add(tmp, rhs, rhs, d2);
+        ed_point_copy(rhs, tmp);
+        c = c + 1;
+    }
+
+    let lhs_enc: raw i8 = alloc_mem(32);
+    let rhs_enc: raw i8 = alloc_mem(32);
+    ed_point_encode(sb, lhs_enc);
+    ed_point_encode(rhs, rhs_enc);
+    let ok = crypto_ct_eq(lhs_enc, rhs_enc, 32);
+
+    free_mem(k_in);
+    free_mem(k_hash);
+    free_mem(k32);
+    free_mem(d);
+    free_mem(d2);
+    free_mem(lhs_enc);
+    free_mem(rhs_enc);
+    return ok;
 }

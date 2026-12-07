@@ -34,6 +34,16 @@ class ASTNode {
     right: ASTNode;
     child: ASTNode;
     next: ASTNode;
+    line: i64;
+    col: i64;
+}
+
+class DiagEntry {
+    line: i64;
+    col: i64;
+    severity: i64;
+    message: string;
+    next: DiagEntry;
 }
 
 class Parser {
@@ -42,6 +52,9 @@ class Parser {
     peek_tok: Token;
     had_error: i64;
     context: string;
+    silent_mode: i64;
+    diags_head: DiagEntry;
+    diags_tail: DiagEntry;
 }
 
 class Symbol {
@@ -79,6 +92,10 @@ class IRInst {
     type_is_ref: i64;
     arg_count: i64;
     next: IRInst;
+    line: i64;
+    float_mask: i64;
+    extra_args: raw i64;
+    extra_float_mask: i64;
 }
 
 class IRFunc {
@@ -88,6 +105,15 @@ class IRFunc {
     next: IRFunc;
     max_local: i64;
     param_count: i64;
+    ret_type_kind: i64;
+    param_float_mask: i64;
+    param_extra_float_mask: i64;
+}
+
+class LineEntry {
+    code_offset: i64;
+    line: i64;
+    next: LineEntry;
 }
 
 class StringConst {

@@ -15,6 +15,9 @@ class TypeChecker {
     had_error: i64;
     fn_sigs_head: Symbol;
     globals_head: Symbol;
+    silent_mode: i64;
+    diags_head: DiagEntry;
+    diags_tail: DiagEntry;
 }
 
 fn tc_new() -> TypeChecker {
@@ -26,12 +29,17 @@ fn tc_new() -> TypeChecker {
         funcs_tail: nil,
         had_error: 0,
         fn_sigs_head: nil,
-        globals_head: nil
+        globals_head: nil,
+        silent_mode: 0,
+        diags_head: nil,
+        diags_tail: nil
     };
 
     tc_add_primitive(tc, "void", TYPE_VOID, 0);
     tc_add_primitive(tc, "i8", TYPE_INT, 1);
     tc_add_primitive(tc, "i64", TYPE_INT, 8);
+    tc_add_primitive(tc, "f64", TYPE_F64, 8);
+    tc_add_primitive(tc, "f32", TYPE_F32, 4);
     tc_add_primitive(tc, "bool", TYPE_BOOL, 8);
     tc_add_primitive(tc, "string", TYPE_STRING, 8);
     tc_add_primitive(tc, "array", TYPE_INT, 8);
@@ -39,9 +47,42 @@ fn tc_new() -> TypeChecker {
     return tc;
 }
 
-fn tc_report_error(tc: TypeChecker, msg: string) {
+fn tc_report_error_at(tc: TypeChecker, line: i64, col: i64, msg: string) {
     tc.had_error = 1;
-    print("[Type Error] ", msg, "\n");
+    if tc.silent_mode == 0 {
+        print("[Type Error] ", msg, "\n");
+    } else {
+        let d = new DiagEntry {
+            line: line,
+            col: col,
+            severity: 1,
+            message: str_concat("[Type Error] ", msg),
+            next: nil
+        };
+        if tc.diags_head == nil {
+            tc.diags_head = d;
+            tc.diags_tail = d;
+        } else {
+            tc.diags_tail.next = d;
+            tc.diags_tail = d;
+        }
+    }
+}
+
+fn tc_report_error_node(tc: TypeChecker, node: ASTNode, msg: string) {
+    let ln: i64 = 1;
+    let cl: i64 = 1;
+    if node != nil {
+        if node.line > 0 {
+            ln = node.line;
+            cl = node.col;
+        }
+    }
+    tc_report_error_at(tc, ln, cl, msg);
+}
+
+fn tc_report_error(tc: TypeChecker, msg: string) {
+    tc_report_error_at(tc, 1, 1, msg);
 }
 
 fn tc_add_primitive(tc: TypeChecker, name: string, kind: i64, size: i64) {
@@ -102,7 +143,8 @@ fn tc_is_weak_type(t_name: string) -> bool {
 }
 
 fn tc_is_thread_safe_arg_type(tc: TypeChecker, type_name: string) -> bool {
-    if str_eq(type_name, "i64") || str_eq(type_name, "bool") || str_eq(type_name, "void") {
+    if str_eq(type_name, "i64") || str_eq(type_name, "f64") || str_eq(type_name, "f32") ||
+       str_eq(type_name, "bool") || str_eq(type_name, "void") {
         return true;
     }
     if str_eq(type_name, "string") {
@@ -221,10 +263,102 @@ fn tc_is_builtin(name: string) -> bool {
        str_eq(name, "__gat_simd_i32x4_add") || str_eq(name, "__gat_simd_i32x4_mul") ||
        str_eq(name, "__gat_simd_i64x2_add") ||
        str_eq(name, "__gat_simd_i32x4_and") || str_eq(name, "__gat_simd_i32x4_or") || str_eq(name, "__gat_simd_i32x4_xor") ||
-       str_eq(name, "__gat_simd_f32x4_add") || str_eq(name, "__gat_simd_f64x2_add") {
+       str_eq(name, "__gat_simd_f32x4_add") || str_eq(name, "__gat_simd_f64x2_add") ||
+       str_eq(name, "event_poll_create") || str_eq(name, "event_poll_wait") || str_eq(name, "event_poll_close") ||
+       str_eq(name, "__gat_event_poll_create") || str_eq(name, "__gat_event_poll_wait") || str_eq(name, "__gat_event_poll_close") ||
+       str_eq(name, "crypto_random_bytes") || str_eq(name, "__gat_crypto_random_bytes") ||
+       str_eq(name, "strong_retain_if_nonzero") || str_eq(name, "__gat_strong_retain_if_nonzero") ||
+       str_eq(name, "fd_read") || str_eq(name, "fd_write") ||
+       str_eq(name, "__gat_fd_read") || str_eq(name, "__gat_fd_write") ||
+       str_eq(name, "str_from_f64") || str_eq(name, "str_from_f32") ||
+       str_eq(name, "__gat_str_from_f64") || str_eq(name, "__gat_str_from_f32") ||
+       str_eq(name, "time_now") || str_eq(name, "__gat_time_now") {
         return true;
     }
     return false;
+}
+
+fn tc_type_kind_from_name(tc: TypeChecker, t_name: string) -> i64 {
+    if str_len(t_name) == 0 { return TYPE_INT; }
+    if str_eq(t_name, "void") { return TYPE_VOID; }
+    if str_eq(t_name, "i64") || str_eq(t_name, "i8") || str_eq(t_name, "array") { return TYPE_INT; }
+    if str_eq(t_name, "f64") { return TYPE_F64; }
+    if str_eq(t_name, "f32") { return TYPE_F32; }
+    if str_eq(t_name, "bool") { return TYPE_BOOL; }
+    if str_eq(t_name, "string") { return TYPE_STRING; }
+    if str_len(t_name) >= 4 {
+        if str_eq(str_sub(t_name, 0, 4), "raw ") { return TYPE_RAW; }
+    }
+    if str_len(t_name) >= 5 {
+        if str_eq(str_sub(t_name, 0, 5), "weak ") { return TYPE_WEAK; }
+    }
+    if tc_is_fn_type(t_name) { return TYPE_FN; }
+    let ti = tc_find_type(tc, t_name);
+    if ti != nil { return ti.kind; }
+    return TYPE_INT;
+}
+
+fn tc_extract_param_type(fn_sig: string, target_idx: i64) -> string {
+    if !tc_is_fn_type(fn_sig) || target_idx < 0 { return ""; }
+    let len = str_len(fn_sig);
+    let i: i64 = 3; // after "fn("
+    let p_depth: i64 = 0;
+    let cur_idx: i64 = 0;
+    let start: i64 = 3;
+    while i < len {
+        let c = str_char(fn_sig, i);
+        if c == 40 { // '('
+            p_depth = p_depth + 1;
+        } else if c == 41 { // ')'
+            if p_depth == 0 {
+                if cur_idx == target_idx && i > start {
+                    return str_sub(fn_sig, start, i - start);
+                }
+                return "";
+            }
+            p_depth = p_depth - 1;
+        } else if c == 44 && p_depth == 0 { // ','
+            if cur_idx == target_idx {
+                return str_sub(fn_sig, start, i - start);
+            }
+            cur_idx = cur_idx + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn tc_is_float_lit_expr(node: ASTNode) -> bool {
+    if node == nil { return false; }
+    if node.kind == AST_FLOAT_LIT { return true; }
+    if node.kind == AST_UN_OP && str_eq(node.str_val, "-") {
+        return tc_is_float_lit_expr(node.left);
+    }
+    if node.kind == AST_BIN_OP && (str_eq(node.str_val, "+") || str_eq(node.str_val, "-") || str_eq(node.str_val, "*") || str_eq(node.str_val, "/")) {
+        return tc_is_float_lit_expr(node.left) && tc_is_float_lit_expr(node.right);
+    }
+    return false;
+}
+
+fn tc_narrow_float_lit(node: ASTNode, target_type: string) {
+    if node == nil { return; }
+    if !str_eq(target_type, "f32") { return; }
+    if node.kind == AST_FLOAT_LIT {
+        node.type_name = "f32";
+        node.type_kind = TYPE_F32;
+    } else if node.kind == AST_UN_OP && str_eq(node.str_val, "-") {
+        if node.left != nil {
+            tc_narrow_float_lit(node.left, "f32");
+            if str_eq(node.left.type_name, "f32") {
+                node.type_name = "f32";
+                node.type_kind = TYPE_F32;
+            }
+        }
+    } else if node.kind == AST_BIN_OP && (str_eq(node.str_val, "+") || str_eq(node.str_val, "-") || str_eq(node.str_val, "*") || str_eq(node.str_val, "/")) {
+        tc_narrow_float_lit(node.left, "f32");
+        tc_narrow_float_lit(node.right, "f32");
+    }
 }
 
 fn tc_register_decl(tc: TypeChecker, decl: ASTNode) {
@@ -234,7 +368,7 @@ fn tc_register_decl(tc: TypeChecker, decl: ASTNode) {
         if existing != nil {
             let msg = str_concat("duplicate declaration of function '", decl.str_val);
             msg = str_concat(msg, "' across flat imports [E0008]");
-            tc_report_error(tc, msg);
+            tc_report_error_node(tc, decl, msg);
             return;
         }
 
@@ -259,7 +393,7 @@ fn tc_register_decl(tc: TypeChecker, decl: ASTNode) {
 
         let fn_sym = new Symbol {
             name: decl.str_val,
-            type_kind: TYPE_INT,
+            type_kind: tc_type_kind_from_name(tc, ret_type),
             type_name: ret_type,
             is_ref: 0,
             size: 8,
@@ -292,15 +426,19 @@ fn tc_register_decl(tc: TypeChecker, decl: ASTNode) {
         if existing_t != nil {
             let msg = str_concat("duplicate declaration of type '", decl.str_val);
             msg = str_concat(msg, "' across flat imports [E0008]");
-            tc_report_error(tc, msg);
+            tc_report_error_node(tc, decl, msg);
             return;
         }
 
         let is_ref: i64 = 0;
         let k = TYPE_STRUCT;
+        let deinit_name = "";
         if decl.kind == AST_CLASS_DECL {
             is_ref = 1;
             k = TYPE_CLASS;
+            if decl.right != nil {
+                deinit_name = str_concat("__gat_deinit_", decl.str_val);
+            }
         }
         let ti = new TypeInfo {
             name: decl.str_val,
@@ -309,7 +447,7 @@ fn tc_register_decl(tc: TypeChecker, decl: ASTNode) {
             is_ref: is_ref,
             type_id: tc.type_id_seq,
             fields: nil,
-            deinit_fn: "",
+            deinit_fn: deinit_name,
             next: nil
         };
         tc.type_id_seq = tc.type_id_seq + 1;
@@ -323,7 +461,7 @@ fn tc_register_decl(tc: TypeChecker, decl: ASTNode) {
             let f_sym = new Symbol {
                 name: f.str_val,
                 type_name: f.type_name,
-                type_kind: TYPE_INT,
+                type_kind: tc_type_kind_from_name(tc, f.type_name),
                 is_ref: 0,
                 size: 8,
                 offset: offset,
@@ -458,41 +596,101 @@ fn tc_has_dot(s: string) -> bool {
     return false;
 }
 
+fn tc_set_expr_type(tc: TypeChecker, expr: ASTNode, t_name: string) -> string {
+    if expr != nil {
+        expr.type_name = t_name;
+        expr.type_kind = tc_type_kind_from_name(tc, t_name);
+    }
+    return t_name;
+}
+
+fn tc_builtin_ret_type(name: string) -> string {
+    if str_eq(name, "print") { return "void"; }
+    if str_eq(name, "str_concat") || str_eq(name, "str_sub") ||
+       str_eq(name, "str_from_int") || str_eq(name, "get_cmd_arg") ||
+       str_eq(name, "read_file") || str_eq(name, "get_temp_dir") ||
+       str_eq(name, "str_from_f64") || str_eq(name, "__gat_str_from_f64") ||
+       str_eq(name, "str_from_f32") || str_eq(name, "__gat_str_from_f32") {
+        return "string";
+    }
+    if str_eq(name, "str_eq") || str_eq(name, "delete_file") ||
+       str_eq(name, "strong_retain_if_nonzero") || str_eq(name, "__gat_strong_retain_if_nonzero") {
+        return "bool";
+    }
+    return "i64";
+}
+
 fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
     if expr == nil { return "void"; }
 
-    if expr.kind == AST_INT_LIT { return "i64"; }
-    if expr.kind == AST_STR_LIT { return "string"; }
-    if expr.kind == AST_BOOL_LIT { return "bool"; }
+    if expr.kind == AST_INT_LIT { return tc_set_expr_type(tc, expr, "i64"); }
+    if expr.kind == AST_FLOAT_LIT {
+        if str_eq(expr.type_name, "f32") {
+            return tc_set_expr_type(tc, expr, "f32");
+        }
+        return tc_set_expr_type(tc, expr, "f64");
+    }
+    if expr.kind == AST_STR_LIT { return tc_set_expr_type(tc, expr, "string"); }
+    if expr.kind == AST_BOOL_LIT { return tc_set_expr_type(tc, expr, "bool"); }
+
+    if expr.kind == AST_INTERP_EXPR {
+        tc_check_expr(tc, expr.left, locals);
+        return tc_set_expr_type(tc, expr, "string");
+    }
+
+    if expr.kind == AST_PRINT {
+        let a = expr.child;
+        while a != nil {
+            tc_check_expr(tc, a, locals);
+            a = a.next;
+        }
+        return tc_set_expr_type(tc, expr, "void");
+    }
+
+    if expr.kind == AST_ARRAY_LIT {
+        let e = expr.child;
+        while e != nil {
+            tc_check_expr(tc, e, locals);
+            e = e.next;
+        }
+        return tc_set_expr_type(tc, expr, "array");
+    }
+
+    if expr.kind == AST_CAST {
+        tc_check_expr(tc, expr.left, locals);
+        let dst_t = expr.type_name;
+        if str_len(dst_t) == 0 { dst_t = "i64"; }
+        return tc_set_expr_type(tc, expr, dst_t);
+    }
 
     if expr.kind == AST_IDENT {
-        if str_eq(expr.str_val, "nil") { return "nil"; }
-        if str_eq(expr.str_val, "true") || str_eq(expr.str_val, "false") { return "bool"; }
+        if str_eq(expr.str_val, "nil") { return tc_set_expr_type(tc, expr, "nil"); }
+        if str_eq(expr.str_val, "true") || str_eq(expr.str_val, "false") { return tc_set_expr_type(tc, expr, "bool"); }
         // Check locals
         let cur = locals;
         while cur != nil {
             if str_eq(cur.name, expr.str_val) {
-                return cur.type_name;
+                return tc_set_expr_type(tc, expr, cur.type_name);
             }
             cur = cur.next;
         }
         // Check globals
         let g_sym = tc_find_global(tc, expr.str_val);
         if g_sym != nil {
-            if str_len(g_sym.type_name) > 0 { return g_sym.type_name; }
-            return "i64";
+            if str_len(g_sym.type_name) > 0 { return tc_set_expr_type(tc, expr, g_sym.type_name); }
+            return tc_set_expr_type(tc, expr, "i64");
         }
         // Check global functions or types
         let fn_sym = tc_find_func(tc, expr.str_val);
         if fn_sym != nil {
-            return tc_get_func_sig(tc, expr.str_val);
+            return tc_set_expr_type(tc, expr, tc_get_func_sig(tc, expr.str_val));
         }
-        if tc_find_type(tc, expr.str_val) != nil { return expr.str_val; }
-        if tc_is_builtin(expr.str_val) { return "fn"; }
+        if tc_find_type(tc, expr.str_val) != nil { return tc_set_expr_type(tc, expr, expr.str_val); }
+        if tc_is_builtin(expr.str_val) { return tc_set_expr_type(tc, expr, "fn"); }
         let msg = str_concat("use of undeclared identifier '", expr.str_val);
         msg = str_concat(msg, "' [E0002]");
-        tc_report_error(tc, msg);
-        return "i64";
+        tc_report_error_node(tc, expr, msg);
+        return tc_set_expr_type(tc, expr, "i64");
     }
 
     if expr.kind == AST_CALL {
@@ -510,25 +708,37 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
             }
             if found_local_fn != nil {
                 let a = expr.child;
+                let idx: i64 = 0;
                 while a != nil {
+                    let pt = tc_extract_param_type(found_local_fn.type_name, idx);
+                    tc_narrow_float_lit(a, pt);
                     tc_check_expr(tc, a, locals);
+                    idx = idx + 1;
                     a = a.next;
                 }
-                return tc_extract_fn_ret_type(found_local_fn.type_name);
+                return tc_set_expr_type(tc, expr, tc_extract_fn_ret_type(found_local_fn.type_name));
             }
             // If not found in types/funcs/builtins, check if enum constructor or method (contains '.')
+            let a = expr.child;
+            while a != nil {
+                tc_check_expr(tc, a, locals);
+                a = a.next;
+            }
             if !tc_has_dot(fn_name) {
                 let msg = str_concat("call to undeclared function '", fn_name);
                 msg = str_concat(msg, "' [E0003]");
-                tc_report_error(tc, msg);
+                tc_report_error_node(tc, expr, msg);
             }
+            return tc_set_expr_type(tc, expr, "i64");
         } else if fn_sym != nil {
-            // Check arity
+            let fn_sig = tc_get_func_sig(tc, fn_name);
             let arg_count: i64 = 0;
             let a = expr.child;
             while a != nil {
-                arg_count = arg_count + 1;
+                let pt = tc_extract_param_type(fn_sig, arg_count);
+                tc_narrow_float_lit(a, pt);
                 tc_check_expr(tc, a, locals);
+                arg_count = arg_count + 1;
                 a = a.next;
             }
             if arg_count != fn_sym.offset {
@@ -538,36 +748,57 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
                 msg = str_concat(msg, " arguments, got ");
                 msg = str_concat(msg, str_from_int(arg_count));
                 msg = str_concat(msg, " [E0004]");
-                tc_report_error(tc, msg);
+                tc_report_error_node(tc, expr, msg);
             }
 
-            if str_eq(fn_name, "thread_spawn") || str_eq(fn_name, "__gat_thread_spawn") {
+            if str_eq(fn_name, "thread_spawn") || str_eq(fn_name, "__gat_thread_spawn") || str_starts_with_prefix(fn_name, "thread_spawn__") {
                 if expr.child != nil && expr.child.next != nil {
                     let arg_node = expr.child.next;
                     let arg_type = tc_check_expr(tc, arg_node, locals);
                     if !tc_is_thread_safe_arg_type(tc, arg_type) {
                         let msg = str_concat("cannot pass reference-counted type '", arg_type);
                         msg = str_concat(msg, "' across thread boundary in thread_spawn [E0006]");
-                        tc_report_error(tc, msg);
+                        tc_report_error_node(tc, arg_node, msg);
                     }
                 }
             }
 
-            return fn_sym.type_name;
+            return tc_set_expr_type(tc, expr, fn_sym.type_name);
         }
 
-        if str_eq(fn_name, "thread_spawn") || str_eq(fn_name, "__gat_thread_spawn") {
+        // Builtin call
+        let a = expr.child;
+        let idx: i64 = 0;
+        while a != nil {
+            if idx == 0 && (str_eq(fn_name, "str_from_f32") || str_eq(fn_name, "__gat_str_from_f32")) {
+                tc_narrow_float_lit(a, "f32");
+            }
+            tc_check_expr(tc, a, locals);
+            idx = idx + 1;
+            a = a.next;
+        }
+        if str_eq(fn_name, "thread_spawn") || str_eq(fn_name, "__gat_thread_spawn") || str_starts_with_prefix(fn_name, "thread_spawn__") {
             if expr.child != nil && expr.child.next != nil {
                 let arg_node = expr.child.next;
                 let arg_type = tc_check_expr(tc, arg_node, locals);
                 if !tc_is_thread_safe_arg_type(tc, arg_type) {
                     let msg = str_concat("cannot pass reference-counted type '", arg_type);
                     msg = str_concat(msg, "' across thread boundary in thread_spawn [E0006]");
-                    tc_report_error(tc, msg);
+                    tc_report_error_node(tc, arg_node, msg);
                 }
             }
         }
-        return "i64";
+        return tc_set_expr_type(tc, expr, tc_builtin_ret_type(fn_name));
+    }
+
+    if expr.kind == AST_METHOD_CALL {
+        tc_check_expr(tc, expr.left, locals);
+        let a = expr.child;
+        while a != nil {
+            tc_check_expr(tc, a, locals);
+            a = a.next;
+        }
+        return tc_set_expr_type(tc, expr, "i64");
     }
 
     if expr.kind == AST_NEW {
@@ -575,9 +806,18 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
         if ti == nil {
             let msg = str_concat("unknown type in instantiation: '", expr.type_name);
             msg = str_concat(msg, "' [E0009]");
-            tc_report_error(tc, msg);
+            tc_report_error_node(tc, expr, msg);
         }
-        return expr.type_name;
+        let init = expr.child;
+        while init != nil {
+            if ti != nil {
+                let ft = tc_get_field_type(ti, init.str_val);
+                tc_narrow_float_lit(init.left, ft);
+            }
+            tc_check_expr(tc, init.left, locals);
+            init = init.next;
+        }
+        return tc_set_expr_type(tc, expr, expr.type_name);
     }
 
     if expr.kind == AST_MEMBER {
@@ -590,47 +830,64 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
                 msg = str_concat(msg, "' has no field named '");
                 msg = str_concat(msg, expr.str_val);
                 msg = str_concat(msg, "' [E0005]");
-                tc_report_error(tc, msg);
+                tc_report_error_node(tc, expr, msg);
             } else {
-                return ft;
+                return tc_set_expr_type(tc, expr, ft);
             }
         }
-        return "i64";
+        return tc_set_expr_type(tc, expr, "i64");
     }
 
     if expr.kind == AST_INDEX {
         tc_check_expr(tc, expr.left, locals);
         tc_check_expr(tc, expr.right, locals);
-        return "i64";
+        return tc_set_expr_type(tc, expr, "i64");
     }
 
     if expr.kind == AST_BIN_OP {
-        tc_check_expr(tc, expr.left, locals);
-        tc_check_expr(tc, expr.right, locals);
+        let lt = tc_check_expr(tc, expr.left, locals);
+        let rt = tc_check_expr(tc, expr.right, locals);
+        if str_eq(lt, "f32") && str_eq(rt, "f64") && tc_is_float_lit_expr(expr.right) {
+            tc_narrow_float_lit(expr.right, "f32");
+            rt = tc_check_expr(tc, expr.right, locals);
+        } else if str_eq(rt, "f32") && str_eq(lt, "f64") && tc_is_float_lit_expr(expr.left) {
+            tc_narrow_float_lit(expr.left, "f32");
+            lt = tc_check_expr(tc, expr.left, locals);
+        }
         let op = expr.str_val;
         if str_eq(op, "==") || str_eq(op, "!=") || str_eq(op, "<") ||
            str_eq(op, "<=") || str_eq(op, ">") || str_eq(op, ">=") ||
            str_eq(op, "&&") || str_eq(op, "||") {
-            return "bool";
+            return tc_set_expr_type(tc, expr, "bool");
         }
-        return "i64";
+        if str_eq(lt, "f64") || str_eq(rt, "f64") {
+            return tc_set_expr_type(tc, expr, "f64");
+        }
+        if str_eq(lt, "f32") || str_eq(rt, "f32") {
+            return tc_set_expr_type(tc, expr, "f32");
+        }
+        return tc_set_expr_type(tc, expr, "i64");
     }
 
     if expr.kind == AST_UN_OP {
-        tc_check_expr(tc, expr.right, locals);
+        let rt = tc_check_expr(tc, expr.left, locals);
         if str_eq(expr.str_val, "!") {
-            return "bool";
+            return tc_set_expr_type(tc, expr, "bool");
         }
-        return "i64";
+        if str_eq(expr.str_val, "-") && (str_eq(rt, "f64") || str_eq(rt, "f32")) {
+            return tc_set_expr_type(tc, expr, rt);
+        }
+        return tc_set_expr_type(tc, expr, "i64");
     }
 
-    return "i64";
+    return tc_set_expr_type(tc, expr, "i64");
 }
 
 fn tc_check_stmt(tc: TypeChecker, stmt: ASTNode, locals: Symbol, fn_name: string, ret_type: string) -> Symbol {
     if stmt == nil { return locals; }
 
     if stmt.kind == AST_LET_STMT {
+        tc_narrow_float_lit(stmt.left, stmt.type_name);
         let val_t = tc_check_expr(tc, stmt.left, locals);
         let var_t = stmt.type_name;
         if str_len(var_t) == 0 {
@@ -639,7 +896,7 @@ fn tc_check_stmt(tc: TypeChecker, stmt: ASTNode, locals: Symbol, fn_name: string
         let sym = new Symbol {
             name: stmt.str_val,
             type_name: var_t,
-            type_kind: TYPE_INT,
+            type_kind: tc_type_kind_from_name(tc, var_t),
             is_ref: 0,
             size: 8,
             offset: 0,
@@ -649,24 +906,35 @@ fn tc_check_stmt(tc: TypeChecker, stmt: ASTNode, locals: Symbol, fn_name: string
     }
 
     if stmt.kind == AST_ASSIGN_STMT {
+        let lhs_t = "i64";
         if stmt.left != nil && stmt.left.kind == AST_IDENT {
             let found = false;
             let cur = locals;
             while cur != nil {
-                if str_eq(cur.name, stmt.left.str_val) { found = true; }
+                if str_eq(cur.name, stmt.left.str_val) {
+                    found = true;
+                    lhs_t = cur.type_name;
+                }
                 cur = cur.next;
             }
-            if !found && tc_find_global(tc, stmt.left.str_val) != nil {
-                found = true;
+            if !found {
+                let g_sym = tc_find_global(tc, stmt.left.str_val);
+                if g_sym != nil {
+                    found = true;
+                    if str_len(g_sym.type_name) > 0 { lhs_t = g_sym.type_name; }
+                }
             }
             if !found {
                 let msg = str_concat("assignment to undeclared identifier '", stmt.left.str_val);
                 msg = str_concat(msg, "' [E0010]");
-                tc_report_error(tc, msg);
+                tc_report_error_node(tc, stmt.left, msg);
+            } else {
+                tc_set_expr_type(tc, stmt.left, lhs_t);
             }
         } else if stmt.left != nil {
-            tc_check_expr(tc, stmt.left, locals);
+            lhs_t = tc_check_expr(tc, stmt.left, locals);
         }
+        tc_narrow_float_lit(stmt.right, lhs_t);
         tc_check_expr(tc, stmt.right, locals);
         return locals;
     }
@@ -737,8 +1005,9 @@ fn tc_check_stmt(tc: TypeChecker, stmt: ASTNode, locals: Symbol, fn_name: string
         if str_eq(ret_type, "void") && stmt.left != nil {
             let msg = str_concat("void function '", fn_name);
             msg = str_concat(msg, "' cannot return a value [E0007]");
-            tc_report_error(tc, msg);
+            tc_report_error_node(tc, stmt, msg);
         } else if stmt.left != nil {
+            tc_narrow_float_lit(stmt.left, ret_type);
             tc_check_expr(tc, stmt.left, locals);
         }
         return locals;
@@ -770,7 +1039,7 @@ fn tc_check_function(tc: TypeChecker, fn_decl: ASTNode) {
         let p_sym = new Symbol {
             name: p.str_val,
             type_name: p.type_name,
-            type_kind: TYPE_INT,
+            type_kind: tc_type_kind_from_name(tc, p.type_name),
             is_ref: 0,
             size: 8,
             offset: 0,

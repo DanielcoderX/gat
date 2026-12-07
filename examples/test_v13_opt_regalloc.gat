@@ -1,0 +1,93 @@
+// Black-box acceptance test: >10 live vars across calls (x86-64 + ARM64 x19..x28),
+// copy propagation, dead-store elimination, small-fn inlining, mutual recursion safety.
+
+fn helper_clobber(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let t1 = a * 3 + b;
+    let t2 = c * 5 - d;
+    return t1 + t2;
+}
+
+// Small leaf function eligible for inlining
+fn sq(x: i64) -> i64 {
+    return x * x;
+}
+
+fn add_sq(a: i64, b: i64) -> i64 {
+    return sq(a) + sq(b);
+}
+
+// Mutual recursion (small enough to hit size threshold unless cycle guard works!)
+fn is_even(n: i64) -> bool {
+    if n == 0 { return true; }
+    return is_odd(n - 1);
+}
+
+fn is_odd(n: i64) -> bool {
+    if n == 0 { return false; }
+    return is_even(n - 1);
+}
+
+// 14 simultaneously live variables across multiple calls (exceeds 10 callee-saved regs x19..x28 on ARM64
+// and exceeds 6 regs on x86-64, exercising both expanded regalloc and spill slots)
+fn stress_live_vars(seed: i64) -> i64 {
+    let v0 = seed + 1;
+    let v1 = seed + 2;
+    let v2 = seed + 3;
+    let v3 = seed + 4;
+    let v4 = seed + 5;
+    let v5 = seed + 6;
+    let v6 = seed + 7;
+    let v7 = seed + 8;
+    let v8 = seed + 9;
+    let v9 = seed + 10;
+    let v10 = seed + 11;
+    let v11 = seed + 12;
+    let v12 = seed + 13;
+    let v13 = seed + 14;
+
+    // Dead stores and copy-prop chains interleaved
+    let dead1 = v0 * 99 + v1;
+    let dead2 = dead1 + 7;
+    dead2 = 123;
+
+    let c0 = v0;
+    let c1 = c0;
+    let c2 = c1;
+
+    let call1 = helper_clobber(v0, v1, v2, v3);
+    let call2 = helper_clobber(v4, v5, v6, v7);
+    let call3 = add_sq(v8, v9);
+
+    let sum = c2 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13;
+    return sum + call1 + call2 + call3;
+}
+
+fn main() -> i64 {
+    // 1. Live variables + copy prop + DSE + inlining
+    // seed = 1 -> v0..v13 = 2..15
+    // sum(2..15) = 14 * (2+15)/2 = 119
+    // call1 = (2*3 + 3) + (4*5 - 5) = 9 + 15 = 24
+    // call2 = (6*3 + 7) + (8*5 - 9) = 25 + 31 = 56
+    // call3 = 10^2 + 11^2 = 100 + 121 = 221
+    // total = 119 + 24 + 56 + 221 = 420
+    let r = stress_live_vars(1);
+    if r != 420 {
+        print("FAIL stress_live_vars: got ", r, "\n");
+        return 1;
+    }
+
+    // 2. Mutual recursion safety
+    if !is_even(10) || is_even(9) || !is_odd(9) || is_odd(10) {
+        print("FAIL mutual recursion\n");
+        return 1;
+    }
+
+    // 3. Inlined small fn chain
+    if add_sq(3, 4) != 25 {
+        print("FAIL add_sq\n");
+        return 1;
+    }
+
+    print("[PASS] test_opt_regalloc\n");
+    return 0;
+}

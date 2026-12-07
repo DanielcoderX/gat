@@ -1,6 +1,16 @@
 // ============================================================================
-// src/macho.gat - Minimal 64-bit Mach-O Object Generator for macOS (Apple Silicon ARM64)
+// src/macho.gat - Minimal 64-bit Mach-O Object & Executable Generator (ARM64)
 // ============================================================================
+
+class MachoSha256Ctx {
+    tbl_xor: raw i64;
+    tbl_and: raw i64;
+    pow2: raw i64;
+    k: raw i64;
+    w: raw i64;
+    state: raw i64;
+    block: raw i8;
+}
 
 fn macho_find_str_sym_idx(ctx: IRContext, label: string) -> i64 {
     let sc = ctx.strings_head;
@@ -28,12 +38,472 @@ fn bb_write_fixed_str_16(buf: ByteBuffer, s: string) {
     bb_write_fixed_str(buf, s, 16);
 }
 
+fn bb_write_u32_be(bb: ByteBuffer, dw: i64) {
+    let u = dw;
+    if u < 0 {
+        u = u + 4294967296;
+    }
+    bb_write_u8(bb, (u / 16777216) % 256);
+    bb_write_u8(bb, (u / 65536) % 256);
+    bb_write_u8(bb, (u / 256) % 256);
+    bb_write_u8(bb, u % 256);
+}
+
+fn bb_write_u64_be(bb: ByteBuffer, qw: i64) {
+    let lo = qw % 4294967296;
+    if lo < 0 {
+        lo = lo + 4294967296;
+    }
+    let hi = (qw - lo) / 4294967296;
+    if hi < 0 {
+        hi = hi + 4294967296;
+    }
+    bb_write_u32_be(bb, hi);
+    bb_write_u32_be(bb, lo);
+}
+
+fn bb_patch_u32(bb: ByteBuffer, pos: i64, dw: i64) {
+    let u = dw;
+    if u < 0 {
+        u = u + 4294967296;
+    }
+    bb.data[pos + 0] = u % 256;
+    bb.data[pos + 1] = (u / 256) % 256;
+    bb.data[pos + 2] = (u / 65536) % 256;
+    bb.data[pos + 3] = (u / 16777216) % 256;
+}
+
+fn macho_write_uleb128(bb: ByteBuffer, val: i64) {
+    let v = val;
+    if v < 0 { v = 0; }
+    let done = false;
+    while !done {
+        let b = v % 128;
+        v = v / 128;
+        if v != 0 {
+            b = b + 128;
+        } else {
+            done = true;
+        }
+        bb_write_u8(bb, b);
+    }
+}
+
+fn macho_write_sleb128(bb: ByteBuffer, val: i64) {
+    let v = val;
+    let more = true;
+    while more {
+        let rem = v % 128;
+        if rem < 0 {
+            rem = rem + 128;
+        }
+        v = (v - rem) / 128;
+        let sign_bit = (rem / 64) % 2;
+        if (v == 0 && sign_bit == 0) || (v == (0 - 1) && sign_bit == 1) {
+            more = false;
+        } else {
+            rem = rem + 128;
+        }
+        bb_write_u8(bb, rem);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Pure-Gat SHA-256 (FIPS 180-4) for Native LC_CODE_SIGNATURE
+// ----------------------------------------------------------------------------
+fn macho_sha256_new_ctx() -> MachoSha256Ctx {
+    let xor4: raw i64 = alloc_mem(256 * 8);
+    let and4: raw i64 = alloc_mem(256 * 8);
+    let x: i64 = 0;
+    while x < 16 {
+        let y: i64 = 0;
+        while y < 16 {
+            let bit: i64 = 1;
+            let rx: i64 = 0;
+            let ra: i64 = 0;
+            let tx = x;
+            let ty = y;
+            let b: i64 = 0;
+            while b < 4 {
+                let bx = tx % 2;
+                let by = ty % 2;
+                if bx != by { rx = rx + bit; }
+                if bx == 1 && by == 1 { ra = ra + bit; }
+                tx = tx / 2;
+                ty = ty / 2;
+                bit = bit * 2;
+                b = b + 1;
+            }
+            xor4[x * 16 + y] = rx;
+            and4[x * 16 + y] = ra;
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+
+    let tbl_xor: raw i64 = alloc_mem(65536 * 8);
+    let tbl_and: raw i64 = alloc_mem(65536 * 8);
+    let hi: i64 = 0;
+    while hi < 256 {
+        let hi_h = hi / 16;
+        let hi_l = hi % 16;
+        let lo: i64 = 0;
+        while lo < 256 {
+            let lo_h = lo / 16;
+            let lo_l = lo % 16;
+            let idx = hi * 256 + lo;
+            tbl_xor[idx] = xor4[hi_h * 16 + lo_h] * 16 + xor4[hi_l * 16 + lo_l];
+            tbl_and[idx] = and4[hi_h * 16 + lo_h] * 16 + and4[hi_l * 16 + lo_l];
+            lo = lo + 1;
+        }
+        hi = hi + 1;
+    }
+    free_mem(xor4);
+    free_mem(and4);
+
+    let pow2: raw i64 = alloc_mem(33 * 8);
+    let p: i64 = 1;
+    let pi: i64 = 0;
+    while pi <= 32 {
+        pow2[pi] = p;
+        p = p * 2;
+        pi = pi + 1;
+    }
+
+    let k: raw i64 = alloc_mem(64 * 8);
+    k[0] = 0x428a2f98;  k[1] = 0x71374491;  k[2] = 0xb5c0fbcf;  k[3] = 0xe9b5dba5;
+    k[4] = 0x3956c25b;  k[5] = 0x59f111f1;  k[6] = 0x923f82a4;  k[7] = 0xab1c5ed5;
+    k[8] = 0xd807aa98;  k[9] = 0x12835b01;  k[10] = 0x243185be; k[11] = 0x550c7dc3;
+    k[12] = 0x72be5d74; k[13] = 0x80deb1fe; k[14] = 0x9bdc06a7; k[15] = 0xc19bf174;
+    k[16] = 0xe49b69c1; k[17] = 0xefbe4786; k[18] = 0x0fc19dc6; k[19] = 0x240ca1cc;
+    k[20] = 0x2de92c6f; k[21] = 0x4a7484aa; k[22] = 0x5cb0a9dc; k[23] = 0x76f988da;
+    k[24] = 0x983e5152; k[25] = 0xa831c66d; k[26] = 0xb00327c8; k[27] = 0xbf597fc7;
+    k[28] = 0xc6e00bf3; k[29] = 0xd5a79147; k[30] = 0x06ca6351; k[31] = 0x14292967;
+    k[32] = 0x27b70a85; k[33] = 0x2e1b2138; k[34] = 0x4d2c6dfc; k[35] = 0x53380d13;
+    k[36] = 0x650a7354; k[37] = 0x766a0abb; k[38] = 0x81c2c92e; k[39] = 0x92722c85;
+    k[40] = 0xa2bfe8a1; k[41] = 0xa81a664b; k[42] = 0xc24b8b70; k[43] = 0xc76c51a3;
+    k[44] = 0xd192e819; k[45] = 0xd6990624; k[46] = 0xf40e3585; k[47] = 0x106aa070;
+    k[48] = 0x19a4c116; k[49] = 0x1e376c08; k[50] = 0x2748774c; k[51] = 0x34b0bcb5;
+    k[52] = 0x391c0cb3; k[53] = 0x4ed8aa4a; k[54] = 0x5b9cca4f; k[55] = 0x682e6ff3;
+    k[56] = 0x748f82ee; k[57] = 0x78a5636f; k[58] = 0x84c87814; k[59] = 0x8cc70208;
+    k[60] = 0x90befffa; k[61] = 0xa4506ceb; k[62] = 0xbef9a3f7; k[63] = 0xc67178f2;
+
+    return new MachoSha256Ctx {
+        tbl_xor: tbl_xor,
+        tbl_and: tbl_and,
+        pow2: pow2,
+        k: k,
+        w: alloc_mem(64 * 8),
+        state: alloc_mem(8 * 8),
+        block: alloc_mem(64)
+    };
+}
+
+fn macho_sha256_free_ctx(ctx: MachoSha256Ctx) {
+    free_mem(ctx.tbl_xor);
+    free_mem(ctx.tbl_and);
+    free_mem(ctx.pow2);
+    free_mem(ctx.k);
+    free_mem(ctx.w);
+    free_mem(ctx.state);
+    free_mem(ctx.block);
+}
+
+fn macho_xor32(tbl_xor: raw i64, a: i64, b: i64) -> i64 {
+    let a0 = a % 256;
+    let a1 = (a / 256) % 256;
+    let a2 = (a / 65536) % 256;
+    let a3 = a / 16777216;
+    let b0 = b % 256;
+    let b1 = (b / 256) % 256;
+    let b2 = (b / 65536) % 256;
+    let b3 = b / 16777216;
+    return tbl_xor[a0 * 256 + b0] +
+           tbl_xor[a1 * 256 + b1] * 256 +
+           tbl_xor[a2 * 256 + b2] * 65536 +
+           tbl_xor[a3 * 256 + b3] * 16777216;
+}
+
+fn macho_and32(tbl_and: raw i64, a: i64, b: i64) -> i64 {
+    let a0 = a % 256;
+    let a1 = (a / 256) % 256;
+    let a2 = (a / 65536) % 256;
+    let a3 = a / 16777216;
+    let b0 = b % 256;
+    let b1 = (b / 256) % 256;
+    let b2 = (b / 65536) % 256;
+    let b3 = b / 16777216;
+    return tbl_and[a0 * 256 + b0] +
+           tbl_and[a1 * 256 + b1] * 256 +
+           tbl_and[a2 * 256 + b2] * 65536 +
+           tbl_and[a3 * 256 + b3] * 16777216;
+}
+
+fn macho_rotr32(pow2: raw i64, x: i64, n: i64) -> i64 {
+    let p = pow2[n];
+    let q = pow2[32 - n];
+    return (x / p) + ((x % p) * q);
+}
+
+fn macho_sha256_compress(ctx: MachoSha256Ctx, blk: raw i8, blk_off: i64) {
+    let w = ctx.w;
+    let k = ctx.k;
+    let tbl_xor = ctx.tbl_xor;
+    let tbl_and = ctx.tbl_and;
+    let pow2 = ctx.pow2;
+    let state = ctx.state;
+
+    let i: i64 = 0;
+    while i < 16 {
+        let base = blk_off + i * 4;
+        let b0: i64 = blk[base + 0]; if b0 < 0 { b0 = b0 + 256; }
+        let b1: i64 = blk[base + 1]; if b1 < 0 { b1 = b1 + 256; }
+        let b2: i64 = blk[base + 2]; if b2 < 0 { b2 = b2 + 256; }
+        let b3: i64 = blk[base + 3]; if b3 < 0 { b3 = b3 + 256; }
+        w[i] = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3;
+        i = i + 1;
+    }
+
+    while i < 64 {
+        let wm15 = w[i - 15];
+        let s0 = macho_xor32(tbl_xor,
+                             macho_xor32(tbl_xor, macho_rotr32(pow2, wm15, 7), macho_rotr32(pow2, wm15, 18)),
+                             wm15 / 8);
+        let wm2 = w[i - 2];
+        let s1 = macho_xor32(tbl_xor,
+                             macho_xor32(tbl_xor, macho_rotr32(pow2, wm2, 17), macho_rotr32(pow2, wm2, 19)),
+                             wm2 / 1024);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) % 4294967296;
+        i = i + 1;
+    }
+
+    let a = state[0];
+    let b = state[1];
+    let c = state[2];
+    let d = state[3];
+    let e = state[4];
+    let f = state[5];
+    let g = state[6];
+    let h = state[7];
+
+    i = 0;
+    while i < 64 {
+        let big_s1 = macho_xor32(tbl_xor,
+                                 macho_xor32(tbl_xor, macho_rotr32(pow2, e, 6), macho_rotr32(pow2, e, 11)),
+                                 macho_rotr32(pow2, e, 25));
+        let ch = macho_xor32(tbl_xor,
+                             macho_and32(tbl_and, e, f),
+                             macho_and32(tbl_and, 4294967295 - e, g));
+        let temp1 = (h + big_s1 + ch + k[i] + w[i]) % 4294967296;
+
+        let big_s0 = macho_xor32(tbl_xor,
+                                 macho_xor32(tbl_xor, macho_rotr32(pow2, a, 2), macho_rotr32(pow2, a, 13)),
+                                 macho_rotr32(pow2, a, 22));
+        let maj = macho_xor32(tbl_xor,
+                              macho_xor32(tbl_xor, macho_and32(tbl_and, a, b), macho_and32(tbl_and, a, c)),
+                              macho_and32(tbl_and, b, c));
+        let temp2 = (big_s0 + maj) % 4294967296;
+
+        h = g;
+        g = f;
+        f = e;
+        e = (d + temp1) % 4294967296;
+        d = c;
+        c = b;
+        b = a;
+        a = (temp1 + temp2) % 4294967296;
+        i = i + 1;
+    }
+
+    state[0] = (state[0] + a) % 4294967296;
+    state[1] = (state[1] + b) % 4294967296;
+    state[2] = (state[2] + c) % 4294967296;
+    state[3] = (state[3] + d) % 4294967296;
+    state[4] = (state[4] + e) % 4294967296;
+    state[5] = (state[5] + f) % 4294967296;
+    state[6] = (state[6] + g) % 4294967296;
+    state[7] = (state[7] + h) % 4294967296;
+}
+
+fn macho_sha256_hash(ctx: MachoSha256Ctx, msg: raw i8, offset: i64, len: i64, out_buf: ByteBuffer) {
+    let state = ctx.state;
+    state[0] = 0x6a09e667;
+    state[1] = 0xbb67ae85;
+    state[2] = 0x3c6ef372;
+    state[3] = 0xa54ff53a;
+    state[4] = 0x510e527f;
+    state[5] = 0x9b05688c;
+    state[6] = 0x1f83d9ab;
+    state[7] = 0x5be0cd19;
+
+    let pos: i64 = 0;
+    while pos + 64 <= len {
+        macho_sha256_compress(ctx, msg, offset + pos);
+        pos = pos + 64;
+    }
+
+    let blk = ctx.block;
+    let rem = len - pos;
+    let i: i64 = 0;
+    while i < rem {
+        blk[i] = msg[offset + pos + i];
+        i = i + 1;
+    }
+    blk[rem] = 128; // 0x80
+    i = rem + 1;
+    while i < 64 {
+        blk[i] = 0;
+        i = i + 1;
+    }
+
+    if rem >= 56 {
+        macho_sha256_compress(ctx, blk, 0);
+        i = 0;
+        while i < 56 {
+            blk[i] = 0;
+            i = i + 1;
+        }
+    }
+
+    let bit_len = len * 8;
+    let lo = bit_len % 4294967296;
+    let hi = (bit_len - lo) / 4294967296;
+    blk[56] = (hi / 16777216) % 256;
+    blk[57] = (hi / 65536) % 256;
+    blk[58] = (hi / 256) % 256;
+    blk[59] = hi % 256;
+    blk[60] = (lo / 16777216) % 256;
+    blk[61] = (lo / 65536) % 256;
+    blk[62] = (lo / 256) % 256;
+    blk[63] = lo % 256;
+
+    macho_sha256_compress(ctx, blk, 0);
+
+    i = 0;
+    while i < 8 {
+        bb_write_u32_be(out_buf, state[i]);
+        i = i + 1;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// DWARF v4 __debug_line Emitter
+// ----------------------------------------------------------------------------
+fn macho_build_debug_line(cg: CodeGen, code_vaddr: i64, code_size: i64) -> ByteBuffer {
+    let buf = bb_new(1024);
+    // unit_length (u32, patched at end)
+    bb_write_u32(buf, 0);
+    // version = 4 (u16)
+    bb_write_u16(buf, 4);
+    // header_length (u32, patched after header)
+    let hdr_len_pos = buf.size;
+    bb_write_u32(buf, 0);
+
+    let hdr_start = buf.size;
+    bb_write_u8(buf, 4);   // minimum_instruction_length = 4
+    bb_write_u8(buf, 1);   // maximum_operations_per_instruction = 1
+    bb_write_u8(buf, 1);   // default_is_stmt = 1
+    bb_write_u8(buf, 251); // line_base = -5 (s8)
+    bb_write_u8(buf, 14);  // line_range = 14
+    bb_write_u8(buf, 13);  // opcode_base = 13
+
+    // standard_opcode_lengths[1..12] = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
+    bb_write_u8(buf, 0);
+    bb_write_u8(buf, 1);
+    bb_write_u8(buf, 1);
+    bb_write_u8(buf, 1);
+    bb_write_u8(buf, 1);
+    bb_write_u8(buf, 0);
+    bb_write_u8(buf, 0);
+    bb_write_u8(buf, 0);
+    bb_write_u8(buf, 1);
+    bb_write_u8(buf, 0);
+    bb_write_u8(buf, 0);
+    bb_write_u8(buf, 1);
+
+    // include_directories = empty (0x00)
+    bb_write_u8(buf, 0);
+
+    // file_names = "main.gat\0" + ULEB128 0, 0, 0 + trailing 0x00
+    bb_write_str(buf, "main.gat");
+    bb_write_u8(buf, 0);
+    macho_write_uleb128(buf, 0);
+    macho_write_uleb128(buf, 0);
+    macho_write_uleb128(buf, 0);
+    bb_write_u8(buf, 0);
+
+    let hdr_len = buf.size - hdr_start;
+    bb_patch_u32(buf, hdr_len_pos, hdr_len);
+
+    // Line Number Program opcodes
+    let cur_pc: i64 = 0;
+    let cur_line: i64 = 1;
+    let le = cg.lines_head;
+    if le != nil {
+        let first_off = le.code_offset;
+        // DW_LNE_set_address (0x00, 0x09, 0x02 + u64 addr)
+        bb_write_u8(buf, 0);
+        bb_write_u8(buf, 9);
+        bb_write_u8(buf, 2);
+        bb_write_u64(buf, code_vaddr + first_off);
+        cur_pc = first_off;
+
+        while le != nil {
+            let target_pc = le.code_offset;
+            if target_pc < cur_pc {
+                target_pc = cur_pc;
+            }
+            let delta_pc = target_pc - cur_pc;
+            if delta_pc > 0 {
+                bb_write_u8(buf, 2); // DW_LNS_advance_pc
+                macho_write_uleb128(buf, delta_pc / 4);
+                cur_pc = target_pc;
+            }
+            let delta_line = le.line - cur_line;
+            if delta_line != 0 {
+                bb_write_u8(buf, 3); // DW_LNS_advance_line
+                macho_write_sleb128(buf, delta_line);
+                cur_line = le.line;
+            }
+            bb_write_u8(buf, 1); // DW_LNS_copy
+            le = le.next;
+        }
+
+        let end_delta = code_size - cur_pc;
+        if end_delta > 0 {
+            bb_write_u8(buf, 2); // DW_LNS_advance_pc
+            macho_write_uleb128(buf, end_delta / 4);
+        }
+        // DW_LNE_end_sequence (0x00, 0x01, 0x01)
+        bb_write_u8(buf, 0);
+        bb_write_u8(buf, 1);
+        bb_write_u8(buf, 1);
+    } else {
+        bb_write_u8(buf, 0);
+        bb_write_u8(buf, 9);
+        bb_write_u8(buf, 2);
+        bb_write_u64(buf, code_vaddr);
+        bb_write_u8(buf, 1); // DW_LNS_copy
+        if code_size > 0 {
+            bb_write_u8(buf, 2); // DW_LNS_advance_pc
+            macho_write_uleb128(buf, code_size / 4);
+        }
+        bb_write_u8(buf, 0);
+        bb_write_u8(buf, 1);
+        bb_write_u8(buf, 1);
+    }
+
+    bb_patch_u32(buf, 0, buf.size - 4);
+    return buf;
+}
+
 // ----------------------------------------------------------------------------
 // Mach-O Object Generator (MH_OBJECT) for *.o outputs
 // ----------------------------------------------------------------------------
 fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool {
     let out_buf = bb_new(16384);
     let rdata = bb_new(4096);
+    let has_debug = (ir_ctx.debug_info != 0) || (cg.debug_info != 0);
 
     // 1. Build .rdata payload (string constants & static globals)
     let rdata_argc_off = rdata.size;
@@ -206,8 +676,8 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
     let rdata_size = rdata.size;
     let rdata_size_aligned = align_val(rdata_size, 8);
 
+    let symtab_buf = bb_new(4096);
     let nsyms: i64 = 7 + ir_ctx.string_count;
-    let symtab_buf = bb_new(nsyms * 16);
 
     // Sym 0: _main
     bb_write_u32(symtab_buf, strx_main);
@@ -272,21 +742,56 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
         sc_sym = sc_sym.next;
     }
 
+    // Defined function symbols from cg.syms_head (after relocation-indexed data syms)
+    let fn_sym = cg.syms_head;
+    while fn_sym != nil {
+        let fname = fn_sym.name;
+        if str_len(fname) > 0 && str_char(fname, 0) != 46 && !str_eq(fname, "_main") {
+            let f_strx = strtab.size;
+            bb_write_str(strtab, fname);
+            bb_write_u8(strtab, 0);
+            bb_write_u32(symtab_buf, f_strx);
+            bb_write_u8(symtab_buf, 15);
+            bb_write_u8(symtab_buf, 1);
+            bb_write_u16(symtab_buf, 0);
+            bb_write_u64(symtab_buf, fn_sym.offset);
+            nsyms = nsyms + 1;
+        }
+        fn_sym = fn_sym.next;
+    }
+
+    let dwarf_buf: ByteBuffer = nil;
+    let dwarf_size: i64 = 0;
+    let dwarf_size_aligned: i64 = 0;
+    let nsects: i64 = 2;
+    if has_debug {
+        dwarf_buf = macho_build_debug_line(cg, 0, text_size);
+        dwarf_size = dwarf_buf.size;
+        dwarf_size_aligned = align_val(dwarf_size, 8);
+        nsects = 3;
+    }
+
     // 6. Layout Calculations
     let header_size: i64 = 32;
-    let seg_cmd_size: i64 = 72 + (2 * 80); // 232
+    let seg_cmd_size: i64 = 72 + (nsects * 80);
     let bld_cmd_size: i64 = 24;
     let sym_cmd_size: i64 = 24;
-    let sizeofcmds = seg_cmd_size + bld_cmd_size + sym_cmd_size; // 280
+    let sizeofcmds = seg_cmd_size + bld_cmd_size + sym_cmd_size;
 
-    let text_file_off = header_size + sizeofcmds; // 312
+    let text_file_off = header_size + sizeofcmds;
     let rdata_file_off = text_file_off + text_size_aligned;
-    let reloc_file_off = rdata_file_off + rdata_size_aligned;
+    let dwarf_file_off = rdata_file_off + rdata_size_aligned;
+    let reloc_file_off = dwarf_file_off + dwarf_size_aligned;
     let reloc_size_aligned = align_val(reloc_buf.size, 8);
     let sym_file_off = reloc_file_off + reloc_size_aligned;
     let sym_size_aligned = align_val(symtab_buf.size, 8);
     let str_file_off = sym_file_off + sym_size_aligned;
     let str_size = strtab.size;
+
+    let seg_total_size = text_size_aligned + rdata_size;
+    if has_debug {
+        seg_total_size = text_size_aligned + rdata_size_aligned + dwarf_size;
+    }
 
     // 7. Write Mach-O Header (32 bytes)
     bb_write_u32(out_buf, 4277009103); // 0xfeedfacf (MH_MAGIC_64)
@@ -294,22 +799,22 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
     bb_write_u32(out_buf, 0);          // cpusubtype
     bb_write_u32(out_buf, 1);          // filetype: MH_OBJECT (1)
     bb_write_u32(out_buf, 3);          // ncmds: 3
-    bb_write_u32(out_buf, sizeofcmds); // sizeofcmds: 280
+    bb_write_u32(out_buf, sizeofcmds);
     bb_write_u32(out_buf, 0);          // flags
     bb_write_u32(out_buf, 0);          // reserved
 
-    // LC_SEGMENT_64 (232 bytes)
+    // LC_SEGMENT_64
     bb_write_u32(out_buf, 25);         // cmd: 0x19 (LC_SEGMENT_64)
     bb_write_u32(out_buf, seg_cmd_size);
     bb_write_u64(out_buf, 0);          // segname (16 bytes empty)
     bb_write_u64(out_buf, 0);
     bb_write_u64(out_buf, 0);          // vmaddr
-    bb_write_u64(out_buf, text_size_aligned + rdata_size); // vmsize
-    bb_write_u64(out_buf, text_file_off);                  // fileoff
-    bb_write_u64(out_buf, text_size_aligned + rdata_size); // filesize
+    bb_write_u64(out_buf, seg_total_size); // vmsize
+    bb_write_u64(out_buf, text_file_off);  // fileoff
+    bb_write_u64(out_buf, seg_total_size); // filesize
     bb_write_u32(out_buf, 7);          // maxprot (RWX)
     bb_write_u32(out_buf, 7);          // initprot (RWX)
-    bb_write_u32(out_buf, 2);          // nsects: 2
+    bb_write_u32(out_buf, nsects);     // nsects
     bb_write_u32(out_buf, 0);          // flags
 
     // Section 1: __text
@@ -321,10 +826,10 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
     bb_write_u32(out_buf, 2);          // align: 2^2 = 4
     bb_write_u32(out_buf, reloc_file_off); // reloff
     bb_write_u32(out_buf, nreloc);     // nreloc
-    bb_write_u32(out_buf, 2147484672); // flags: 0x80000400 (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)
-    bb_write_u32(out_buf, 0);          // reserved1
-    bb_write_u32(out_buf, 0);          // reserved2
-    bb_write_u32(out_buf, 0);          // reserved3
+    bb_write_u32(out_buf, 2147484672); // flags: 0x80000400
+    bb_write_u32(out_buf, 0);
+    bb_write_u32(out_buf, 0);
+    bb_write_u32(out_buf, 0);
 
     // Section 2: __data
     bb_write_fixed_str_16(out_buf, "__data");
@@ -333,18 +838,34 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
     bb_write_u64(out_buf, rdata_size);        // size
     bb_write_u32(out_buf, rdata_file_off);    // offset
     bb_write_u32(out_buf, 3);                 // align: 2^3 = 8
-    bb_write_u32(out_buf, 0);                 // reloff
-    bb_write_u32(out_buf, 0);                 // nreloc
-    bb_write_u32(out_buf, 0);                 // flags
-    bb_write_u32(out_buf, 0);                 // reserved1
-    bb_write_u32(out_buf, 0);                 // reserved2
-    bb_write_u32(out_buf, 0);                 // reserved3
+    bb_write_u32(out_buf, 0);
+    bb_write_u32(out_buf, 0);
+    bb_write_u32(out_buf, 0);
+    bb_write_u32(out_buf, 0);
+    bb_write_u32(out_buf, 0);
+    bb_write_u32(out_buf, 0);
+
+    if has_debug {
+        // Section 3: __debug_line
+        bb_write_fixed_str_16(out_buf, "__debug_line");
+        bb_write_fixed_str_16(out_buf, "__DWARF");
+        bb_write_u64(out_buf, text_size_aligned + rdata_size_aligned); // addr
+        bb_write_u64(out_buf, dwarf_size);        // size
+        bb_write_u32(out_buf, dwarf_file_off);    // offset
+        bb_write_u32(out_buf, 0);                 // align: 2^0 = 1
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 33554432);          // flags: 0x02000000 (S_ATTR_DEBUG)
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+    }
 
     // LC_BUILD_VERSION (24 bytes)
     bb_write_u32(out_buf, 50);         // cmd: 0x32 (LC_BUILD_VERSION)
     bb_write_u32(out_buf, bld_cmd_size);
     bb_write_u32(out_buf, 1);          // platform: 1 (PLATFORM_MACOS)
-    bb_write_u32(out_buf, 917504);     // minos: 14.0.0 (14 << 16)
+    bb_write_u32(out_buf, 917504);     // minos: 14.0.0
     bb_write_u32(out_buf, 917504);     // sdk: 14.0.0
     bb_write_u32(out_buf, 0);          // ntools: 0
 
@@ -363,6 +884,12 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
     }
 
     bb_write_bytes(out_buf, rdata.data, rdata.size);
+    if has_debug {
+        while out_buf.size < dwarf_file_off {
+            bb_write_u8(out_buf, 0);
+        }
+        bb_write_bytes(out_buf, dwarf_buf.data, dwarf_buf.size);
+    }
     while out_buf.size < reloc_file_off {
         bb_write_u8(out_buf, 0);
     }
@@ -412,6 +939,7 @@ fn macho_shell_quote(s: string) -> string {
 fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool {
     let out_buf = bb_new(32768);
     let rdata = bb_new(4096);
+    let has_debug = (ir_ctx.debug_info != 0) || (cg.debug_info != 0);
 
     // 1. Build .rdata payload (string constants & static globals)
     let rdata_argc_off = rdata.size;
@@ -455,10 +983,6 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     let data_file_off: i64 = text_raw_size;
     let rdata_size = rdata.size;
     let data_raw_size = align_val(rdata_size, page_size);
-
-    let linkedit_vaddr: i64 = data_vaddr + data_raw_size;
-    let linkedit_file_off: i64 = data_file_off + data_raw_size;
-    let linkedit_raw_size: i64 = page_size;
 
     // 3. Resolve all relocations in cg.code
     let p_code: raw i8 = cg.code.data;
@@ -604,28 +1128,105 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
         rel = rel.next;
     }
 
-    // 4. Header & Load Commands
-    let header_size: i64 = 32;
+    // 4. Optional DWARF __debug_line segment
+    let dwarf_buf: ByteBuffer = nil;
+    let dwarf_vaddr: i64 = data_vaddr + data_raw_size;
+    let dwarf_file_off: i64 = data_file_off + data_raw_size;
+    let dwarf_raw_size: i64 = 0;
+    if has_debug {
+        dwarf_buf = macho_build_debug_line(cg, code_vaddr, code_size);
+        dwarf_raw_size = align_val(dwarf_buf.size, page_size);
+    }
+
+    let linkedit_vaddr: i64 = dwarf_vaddr + dwarf_raw_size;
+    let linkedit_file_off: i64 = dwarf_file_off + dwarf_raw_size;
+
+    // 5. Build LC_SYMTAB (nlist_64 entries + string table)
+    let strtab = bb_new(4096);
+    bb_write_u8(strtab, 0); // initial null byte at offset 0
+
+    let symtab_buf = bb_new(4096);
+    let nsyms: i64 = 0;
+
+    // _main at code_vaddr + 0
+    let strx_main = strtab.size;
+    bb_write_str(strtab, "_main");
+    bb_write_u8(strtab, 0);
+    bb_write_u32(symtab_buf, strx_main);
+    bb_write_u8(symtab_buf, 15); // N_SECT (0x0e) | N_EXT (0x01)
+    bb_write_u8(symtab_buf, 1);  // section 1 (__TEXT,__text)
+    bb_write_u16(symtab_buf, 0); // n_desc
+    bb_write_u64(symtab_buf, code_vaddr);
+    nsyms = nsyms + 1;
+
+    // Defined symbols in cg.syms_head (filter out .L* labels and _main)
+    let sym_walk = cg.syms_head;
+    while sym_walk != nil {
+        let sname = sym_walk.name;
+        let slen = str_len(sname);
+        if slen > 0 && str_char(sname, 0) != 46 && !str_eq(sname, "_main") {
+            let strx = strtab.size;
+            bb_write_str(strtab, sname);
+            bb_write_u8(strtab, 0);
+            bb_write_u32(symtab_buf, strx);
+            bb_write_u8(symtab_buf, 15);
+            bb_write_u8(symtab_buf, 1);
+            bb_write_u16(symtab_buf, 0);
+            bb_write_u64(symtab_buf, code_vaddr + sym_walk.offset);
+            nsyms = nsyms + 1;
+        }
+        sym_walk = sym_walk.next;
+    }
+    bb_align_up(strtab, 8);
+
+    let sym_file_off = linkedit_file_off;
+    let sym_size_aligned = align_val(symtab_buf.size, 8);
+    let str_file_off = sym_file_off + sym_size_aligned;
+    let str_size = strtab.size;
+
+    // 6. Native LC_CODE_SIGNATURE sizing (16-byte aligned in __LINKEDIT)
+    let sig_file_off = align_val(str_file_off + str_size, 16);
+    let code_limit = sig_file_off;
+    let n_code_slots = (code_limit + page_size - 1) / page_size;
+    let cd_ident = "gat-out";
+    let cd_ident_offset: i64 = 88;
+    let cd_hash_offset: i64 = 88 + str_len(cd_ident) + 1; // 96
+    let cd_size: i64 = cd_hash_offset + (n_code_slots * 32);
+    let sig_size: i64 = 20 + cd_size;
+
+    let linkedit_filesize = (sig_file_off - linkedit_file_off) + sig_size;
+    let linkedit_vmsize = align_val(linkedit_filesize, page_size);
+
+    // 7. Header & Load Commands
     let seg_pagezero_size: i64 = 72;
     let seg_text_size: i64 = 72 + 80;     // 152
     let seg_data_size: i64 = 72 + 80;     // 152
+    let seg_dwarf_size: i64 = 72 + 80;    // 152
     let seg_linkedit_size: i64 = 72;
     let cmd_dyld_size: i64 = 32;
     let cmd_main_size: i64 = 24;
     let cmd_dylib_size: i64 = 56;
     let cmd_bld_size: i64 = 24;
     let cmd_uuid_size: i64 = 24;
+    let cmd_symtab_size: i64 = 24;
+    let cmd_codesig_size: i64 = 16;
 
+    let ncmds: i64 = 11;
     let sizeofcmds: i64 = seg_pagezero_size + seg_text_size + seg_data_size + seg_linkedit_size +
-                          cmd_dyld_size + cmd_main_size + cmd_dylib_size + cmd_bld_size + cmd_uuid_size; // 608
+                          cmd_dyld_size + cmd_main_size + cmd_dylib_size + cmd_bld_size +
+                          cmd_uuid_size + cmd_symtab_size + cmd_codesig_size;
+    if has_debug {
+        ncmds = ncmds + 1;
+        sizeofcmds = sizeofcmds + seg_dwarf_size;
+    }
 
     // Write Mach-O Header (32 bytes)
     bb_write_u32(out_buf, 4277009103); // 0xfeedfacf (MH_MAGIC_64)
     bb_write_u32(out_buf, 16777228);   // 0x0100000c (CPU_TYPE_ARM64)
     bb_write_u32(out_buf, 0);          // cpusubtype
     bb_write_u32(out_buf, 2);          // filetype: MH_EXECUTE (2)
-    bb_write_u32(out_buf, 9);          // ncmds: 9
-    bb_write_u32(out_buf, sizeofcmds); // sizeofcmds: 608
+    bb_write_u32(out_buf, ncmds);
+    bb_write_u32(out_buf, sizeofcmds);
     bb_write_u32(out_buf, 2097285);    // flags: 0x00200085 (MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE)
     bb_write_u32(out_buf, 0);          // reserved
 
@@ -664,7 +1265,7 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     bb_write_u32(out_buf, 2);          // align: 2^2 = 4
     bb_write_u32(out_buf, 0);          // reloff
     bb_write_u32(out_buf, 0);          // nreloc
-    bb_write_u32(out_buf, 2147484672); // flags: 0x80000400 (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)
+    bb_write_u32(out_buf, 2147484672); // flags: 0x80000400
     bb_write_u32(out_buf, 0);
     bb_write_u32(out_buf, 0);
     bb_write_u32(out_buf, 0);
@@ -682,7 +1283,7 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     bb_write_u32(out_buf, 1);          // nsects: 1
     bb_write_u32(out_buf, 0);
 
-    // Section 1: __data
+    // Section 2: __data
     bb_write_fixed_str(out_buf, "__data", 16);
     bb_write_fixed_str(out_buf, "__DATA", 16);
     bb_write_u64(out_buf, data_vaddr);
@@ -696,32 +1297,61 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     bb_write_u32(out_buf, 0);
     bb_write_u32(out_buf, 0);
 
-    // 4. LC_SEGMENT_64 (__LINKEDIT)
+    // Optional: LC_SEGMENT_64 (__DWARF) immediately before __LINKEDIT
+    if has_debug {
+        bb_write_u32(out_buf, 25);
+        bb_write_u32(out_buf, seg_dwarf_size);
+        bb_write_fixed_str(out_buf, "__DWARF", 16);
+        bb_write_u64(out_buf, dwarf_vaddr);
+        bb_write_u64(out_buf, dwarf_raw_size);
+        bb_write_u64(out_buf, dwarf_file_off);
+        bb_write_u64(out_buf, dwarf_raw_size);
+        bb_write_u32(out_buf, 1);      // maxprot (R)
+        bb_write_u32(out_buf, 1);      // initprot (R)
+        bb_write_u32(out_buf, 1);      // nsects: 1
+        bb_write_u32(out_buf, 0);
+
+        // Section 3: __debug_line
+        bb_write_fixed_str(out_buf, "__debug_line", 16);
+        bb_write_fixed_str(out_buf, "__DWARF", 16);
+        bb_write_u64(out_buf, dwarf_vaddr);
+        bb_write_u64(out_buf, dwarf_buf.size);
+        bb_write_u32(out_buf, dwarf_file_off);
+        bb_write_u32(out_buf, 0);      // align: 2^0 = 1
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+    }
+
+    // LC_SEGMENT_64 (__LINKEDIT)
     bb_write_u32(out_buf, 25);
     bb_write_u32(out_buf, seg_linkedit_size);
     bb_write_fixed_str(out_buf, "__LINKEDIT", 16);
     bb_write_u64(out_buf, linkedit_vaddr);
-    bb_write_u64(out_buf, linkedit_raw_size);
+    bb_write_u64(out_buf, linkedit_vmsize);
     bb_write_u64(out_buf, linkedit_file_off);
-    bb_write_u64(out_buf, 0);          // filesize
+    bb_write_u64(out_buf, linkedit_filesize);
     bb_write_u32(out_buf, 1);          // maxprot (R)
     bb_write_u32(out_buf, 1);          // initprot (R)
     bb_write_u32(out_buf, 0);
     bb_write_u32(out_buf, 0);
 
-    // 5. LC_LOAD_DYLINKER
+    // LC_LOAD_DYLINKER
     bb_write_u32(out_buf, 14);         // 0x0e
     bb_write_u32(out_buf, cmd_dyld_size);
     bb_write_u32(out_buf, 12);         // name offset
     bb_write_fixed_str(out_buf, "/usr/lib/dyld", 20);
 
-    // 6. LC_MAIN
+    // LC_MAIN
     bb_write_u32(out_buf, 2147483688); // 0x80000028
     bb_write_u32(out_buf, cmd_main_size);
     bb_write_u64(out_buf, text_file_off); // entryoff
     bb_write_u64(out_buf, 0);          // stacksize
 
-    // 7. LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
+    // LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
     bb_write_u32(out_buf, 12);         // 0x0c
     bb_write_u32(out_buf, cmd_dylib_size);
     bb_write_u32(out_buf, 24);         // offset
@@ -730,7 +1360,7 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     bb_write_u32(out_buf, 65536);      // compatibility_version: 0x00010000
     bb_write_fixed_str(out_buf, "/usr/lib/libSystem.B.dylib", 32);
 
-    // 8. LC_BUILD_VERSION
+    // LC_BUILD_VERSION
     bb_write_u32(out_buf, 50);         // 0x32
     bb_write_u32(out_buf, cmd_bld_size);
     bb_write_u32(out_buf, 1);          // platform: 1 (macOS)
@@ -738,20 +1368,94 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     bb_write_u32(out_buf, 917504);     // sdk: 14.0.0
     bb_write_u32(out_buf, 0);          // ntools: 0
 
-    // 9. LC_UUID
+    // LC_UUID
     bb_write_u32(out_buf, 27);         // 0x1b
     bb_write_u32(out_buf, cmd_uuid_size);
     bb_write_u64(out_buf, 80846443212345678);
     bb_write_u64(out_buf, 91827364512345678);
 
-    // 5. Payloads & Alignment
+    // LC_SYMTAB
+    bb_write_u32(out_buf, 2);          // cmd: 0x02 (LC_SYMTAB)
+    bb_write_u32(out_buf, cmd_symtab_size);
+    bb_write_u32(out_buf, sym_file_off);
+    bb_write_u32(out_buf, nsyms);
+    bb_write_u32(out_buf, str_file_off);
+    bb_write_u32(out_buf, str_size);
+
+    // LC_CODE_SIGNATURE (final load command)
+    bb_write_u32(out_buf, 29);         // cmd: 0x1d (LC_CODE_SIGNATURE)
+    bb_write_u32(out_buf, cmd_codesig_size);
+    bb_write_u32(out_buf, code_limit);
+    bb_write_u32(out_buf, sig_size);
+
+    // 8. Payloads & Alignment up to code_limit
     bb_write_zeros(out_buf, text_file_off - out_buf.size);
     bb_write_bytes(out_buf, cg.code.data, cg.code.size);
 
     bb_write_zeros(out_buf, data_file_off - out_buf.size);
     bb_write_bytes(out_buf, rdata.data, rdata.size);
 
-    bb_write_zeros(out_buf, linkedit_file_off - out_buf.size);
+    if has_debug {
+        bb_write_zeros(out_buf, dwarf_file_off - out_buf.size);
+        bb_write_bytes(out_buf, dwarf_buf.data, dwarf_buf.size);
+    }
+
+    bb_write_zeros(out_buf, sym_file_off - out_buf.size);
+    bb_write_bytes(out_buf, symtab_buf.data, symtab_buf.size);
+
+    bb_write_zeros(out_buf, str_file_off - out_buf.size);
+    bb_write_bytes(out_buf, strtab.data, strtab.size);
+
+    bb_write_zeros(out_buf, code_limit - out_buf.size);
+
+    // 9. Emit native CS_SuperBlob + CS_CodeDirectory (big-endian) + SHA-256 page hashes
+    // CS_SuperBlob (20 bytes)
+    bb_write_u32_be(out_buf, 0xFADE0CC0); // magic: CSMAGIC_EMBEDDED_SIGNATURE
+    bb_write_u32_be(out_buf, sig_size);   // length
+    bb_write_u32_be(out_buf, 1);          // count: 1
+    bb_write_u32_be(out_buf, 0);          // index[0].type = CSSLOT_CODEDIRECTORY (0)
+    bb_write_u32_be(out_buf, 20);         // index[0].offset = 20
+
+    // CS_CodeDirectory header (88 bytes)
+    bb_write_u32_be(out_buf, 0xFADE0C02);      // magic: CSMAGIC_CODEDIRECTORY
+    bb_write_u32_be(out_buf, cd_size);         // length
+    bb_write_u32_be(out_buf, 0x00020400);      // version: 0x20400
+    bb_write_u32_be(out_buf, 2);               // flags: 0x2 (CS_ADHOC)
+    bb_write_u32_be(out_buf, cd_hash_offset);  // hashOffset (96)
+    bb_write_u32_be(out_buf, cd_ident_offset); // identOffset (88)
+    bb_write_u32_be(out_buf, 0);               // nSpecialSlots
+    bb_write_u32_be(out_buf, n_code_slots);    // nCodeSlots
+    bb_write_u32_be(out_buf, code_limit);      // codeLimit
+    bb_write_u8(out_buf, 32);                  // hashSize
+    bb_write_u8(out_buf, 2);                   // hashType (CS_HASHTYPE_SHA256)
+    bb_write_u8(out_buf, 0);                   // platform
+    bb_write_u8(out_buf, 14);                  // pageSize (2^14 = 16384)
+    bb_write_u32_be(out_buf, 0);               // spare2
+    bb_write_u32_be(out_buf, 0);               // scatterOffset
+    bb_write_u32_be(out_buf, 0);               // teamOffset
+    bb_write_u32_be(out_buf, 0);               // spare3
+    bb_write_u64_be(out_buf, 0);               // codeLimit64
+    bb_write_u64_be(out_buf, 0);               // execSegBase
+    bb_write_u64_be(out_buf, text_raw_size);   // execSegLimit
+    bb_write_u64_be(out_buf, 1);               // execSegFlags (CS_EXECSEG_MAIN_BINARY)
+
+    // ident at offset 88 ("gat-out\0")
+    bb_write_str(out_buf, cd_ident);
+    bb_write_u8(out_buf, 0);
+
+    // Code slot SHA-256 digests over each 16KB page of [0 .. code_limit)
+    let sha_ctx = macho_sha256_new_ctx();
+    let slot: i64 = 0;
+    while slot < n_code_slots {
+        let slot_start = slot * page_size;
+        let slot_len = page_size;
+        if slot_start + slot_len > code_limit {
+            slot_len = code_limit - slot_start;
+        }
+        macho_sha256_hash(sha_ctx, out_buf.data, slot_start, slot_len, out_buf);
+        slot = slot + 1;
+    }
+    macho_sha256_free_ctx(sha_ctx);
 
     print("[macho] native executable: ", out_path, " size: ", out_buf.size, "\n");
     let written = write_file(out_path, out_buf.data, out_buf.size);
@@ -763,13 +1467,6 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     let quoted_out = macho_shell_quote(out_path);
     let chmod_cmd = str_concat("chmod -- +x ", quoted_out);
     exec_cmd(chmod_cmd);
-
-    let cs_cmd = str_concat("codesign -s - -f -- ", quoted_out);
-    let rc = exec_cmd(cs_cmd);
-    if rc != 0 {
-        let host_cs = str_concat("/usr/bin/codesign -s - -f -- ", quoted_out);
-        rc = exec_cmd(host_cs);
-    }
     return true;
 }
 
@@ -784,4 +1481,3 @@ fn macho_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> b
     }
     return macho_build_native_executable(ir_ctx, cg, out_path);
 }
-

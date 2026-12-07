@@ -1,0 +1,159 @@
+// Black-box acceptance test: Generic functions, nested generics, methods on generic types, Option/Result compatibility
+
+import "std/option.gat";
+import "std/result.gat";
+import "std/str.gat";
+
+class Box<T> {
+    val: T;
+
+    fn get(self) -> T {
+        return self.val;
+    }
+
+    fn set(this, next_val: T) {
+        this.val = next_val;
+    }
+
+    // Uncalled polymorphic method returning nested generic
+    fn wrap(self) -> Box<Box<T>> {
+        return new Box<Box<T>> { val: self };
+    }
+}
+
+struct Pair<A, B> {
+    first: A;
+    second: B;
+
+    fn get_first(self) -> A {
+        return self.first;
+    }
+
+    fn get_second(this) -> B {
+        return this.second;
+    }
+}
+
+class A<T> {
+    inner: T;
+    fn unwrap_a(self) -> T { return self.inner; }
+}
+
+class B<T> {
+    inner: T;
+    fn unwrap_b(self) -> T { return self.inner; }
+}
+
+class C<T> {
+    leaf: T;
+    fn unwrap_c(self) -> T { return self.leaf; }
+}
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn map<T, U>(box_val: Box<T>, f: fn(T) -> U) -> Box<U> {
+    let mapped: U = f(box_val.get());
+    return new Box<U> { val: mapped };
+}
+
+fn double_i64(x: i64) -> i64 {
+    return x * 2;
+}
+
+fn int_to_str(x: i64) -> string {
+    return str_from_int(x);
+}
+
+fn pair_sum_len(p: Pair<i64, string>) -> i64 {
+    return p.first + str_len(p.second);
+}
+
+fn main() -> i64 {
+    // 1. Generic function + explicit type args + inferred type args
+    let id1 = identity<i64>(77);
+    let id2 = identity("gat");
+    if id1 != 77 { print("FAIL identity<i64>\n"); return 1; }
+    if !str_eq(id2, "gat") { print("FAIL identity string\n"); return 1; }
+
+    // 2. Ensure `<` and `>` comparisons are NOT misparsed as generic calls
+    let cmp_a: i64 = 3;
+    let cmp_b: i64 = 5;
+    let cmp_c: i64 = 9;
+    let cmp_d: i64 = 2;
+    if !(cmp_a < cmp_b && cmp_c > (cmp_d)) {
+        print("FAIL comparison disambiguation\n");
+        return 1;
+    }
+
+    // 3. fn map<T, U>(...)
+    let b1 = new Box<i64> { val: 21 };
+    let b2 = map<i64, i64>(b1, double_i64);
+    if b2.get() != 42 { print("FAIL map<i64,i64>\n"); return 1; }
+
+    let b3 = map(b2, int_to_str);
+    if !str_eq(b3.get(), "42") { print("FAIL inferred map\n"); return 1; }
+
+    // 4. Nested generics: Box<Box<i64>>
+    let inner_box = new Box<i64> { val: 100 };
+    let outer_box = new Box<Box<i64>> { val: inner_box };
+    if outer_box.get().get() != 100 { print("FAIL Box<Box<i64>> get\n"); return 1; }
+    let inner_ref: Box<i64> = outer_box.val;
+    inner_ref.set(250);
+    if outer_box.get().get() != 250 { print("FAIL Box<Box<i64>> set\n"); return 1; }
+
+    // 5. Deeply nested generics: A<B<C<i64>>>
+    let c_obj = new C<i64> { leaf: 999 };
+    let b_obj = new B<C<i64>> { inner: c_obj };
+    let a_obj = new A<B<C<i64>>> { inner: b_obj };
+    if a_obj.unwrap_a().unwrap_b().unwrap_c() != 999 {
+        print("FAIL A<B<C<i64>>>\n");
+        return 1;
+    }
+
+    // 6. Generic struct methods with nested generics: Pair<Box<i64>, Box<string>>
+    let p = new Pair<Box<i64>, Box<string>> {
+        first: new Box<i64> { val: 7 },
+        second: new Box<string> { val: "ok" }
+    };
+    if p.get_first().get() != 7 { print("FAIL Pair first\n"); return 1; }
+    if !str_eq(p.get_second().get(), "ok") { print("FAIL Pair second\n"); return 1; }
+
+    // 7. Existing Option<T> & Result<T, E> compatibility (including 0-arg option_none<T>())
+    let opt_some: Option<i64> = option_some(15);
+    let opt_none: Option<i64> = option_none<i64>();
+    let opt_mapped: Option<i64> = option_map(opt_some, double_i64);
+    if !option_is_some(opt_mapped) || option_unwrap(opt_mapped) != 30 {
+        print("FAIL Option<i64>\n");
+        return 1;
+    }
+    if !option_is_none(opt_none) {
+        print("FAIL option_none<i64>\n");
+        return 1;
+    }
+
+    let res_ok: Result<i64, string> = result_ok(11);
+    let res_err: Result<i64, string> = result_err("err");
+    let res_mapped: Result<i64, string> = result_map(res_ok, double_i64);
+    if !result_is_ok(res_mapped) || result_unwrap(res_mapped) != 22 {
+        print("FAIL Result<i64, string> ok\n");
+        return 1;
+    }
+    if !result_is_err(res_err) {
+        print("FAIL Result<i64, string> err\n");
+        return 1;
+    }
+
+    // 8. Generic class wrapping fn(Pair<i64, string>) -> i64
+    let fn_box = new Box<fn(Pair<i64, string>) -> i64> { val: pair_sum_len };
+    let f_got = fn_box.get();
+    let p_arg = new Pair<i64, string> { first: 30, second: "hello" };
+    if f_got(p_arg) != 35 {
+        print("FAIL Box<fn(Pair<i64, string>) -> i64>\n");
+        return 1;
+    }
+
+    print("[PASS] test_generics\n");
+    return 0;
+}
