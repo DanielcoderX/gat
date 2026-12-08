@@ -3,12 +3,16 @@ $ErrorActionPreference = "Stop"
 
 Write-Host "=== Building & Verifying Gat Self-Hosting Compiler ===" -ForegroundColor Cyan
 
-# 1. Self-Host Verification (Stage 1 -> Stage 2 bitwise equality)
-Write-Host "[1/3] Compiling src/compiler.gat with bin/gatc.exe -> bin/gatc-stage2.exe..."
-& .\bin\gatc.exe src\compiler.gat -o bin\gatc-stage2.exe
+# 1. Self-Host Verification (3-Stage Bootstrap: Stage 2 == Stage 3 bitwise equality)
+Write-Host "[1/3] Compiling src/compiler.gat with bin/gatc.exe -> bin/gatc-stage1.exe..."
+& .\bin\gatc.exe src\compiler.gat -o bin\gatc-stage1.exe
+if ($LASTEXITCODE -ne 0) { Write-Error "Failed to compile stage1"; exit 1 }
+
+Write-Host "[2/3] Compiling src/compiler.gat with bin/gatc-stage1.exe -> bin/gatc-stage2.exe..."
+& .\bin\gatc-stage1.exe src\compiler.gat -o bin\gatc-stage2.exe
 if ($LASTEXITCODE -ne 0) { Write-Error "Failed to compile stage2"; exit 1 }
 
-Write-Host "[2/3] Compiling src/compiler.gat with bin/gatc-stage2.exe -> bin/gatc-stage3.exe..."
+Write-Host "[2b/3] Compiling src/compiler.gat with bin/gatc-stage2.exe -> bin/gatc-stage3.exe..."
 & .\bin\gatc-stage2.exe src\compiler.gat -o bin\gatc-stage3.exe
 if ($LASTEXITCODE -ne 0) { Write-Error "Failed to compile stage3"; exit 1 }
 
@@ -18,6 +22,11 @@ if (-not $fc.Contains("no differences encountered")) {
     exit 1
 }
 Write-Host "  -> Self-hosting bitwise identity verified: 100% exact match!" -ForegroundColor Green
+
+Copy-Item -Force bin\gatc-stage3.exe bin\gatc.exe
+& .\bin\gatc.exe cli\gat.gat -o bin\gat.exe
+if ($LASTEXITCODE -ne 0) { Write-Error "Failed to rebuild bin/gat.exe"; exit 1 }
+Remove-Item -Force bin\gatc-stage1.exe, bin\gatc-stage2.exe, bin\gatc-stage3.exe
 
 # 2. Example Test Suite
 Write-Host "[3/3] Running Language Feature Tests..." -ForegroundColor Cyan
