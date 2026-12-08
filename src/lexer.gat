@@ -454,6 +454,9 @@ fn lookup_keyword(ident: string) -> i64 {
     if str_eq(ident, "as") { return TOK_AS; }
     if str_eq(ident, "async") { return TOK_ASYNC; }
     if str_eq(ident, "await") { return TOK_AWAIT; }
+    if str_eq(ident, "trait") { return TOK_TRAIT; }
+    if str_eq(ident, "impl") { return TOK_IMPL; }
+    if str_eq(ident, "dyn") { return TOK_DYN; }
     return TOK_IDENT;
 }
 
@@ -560,11 +563,18 @@ fn lexer_next_token(l: Lexer) -> Token {
         tok.lit = "&&";
         return tok;
     }
-    if l.ch == 124 && lexer_peek_char(l) == 124 {
+    if l.ch == 63 { tok.kind = TOK_QUESTION; tok.lit = "?"; lexer_read_char(l); return tok; }
+    if l.ch == 124 {
+        if lexer_peek_char(l) == 124 {
+            lexer_read_char(l);
+            lexer_read_char(l);
+            tok.kind = TOK_OR;
+            tok.lit = "||";
+            return tok;
+        }
+        tok.kind = TOK_PIPE;
+        tok.lit = "|";
         lexer_read_char(l);
-        lexer_read_char(l);
-        tok.kind = TOK_OR;
-        tok.lit = "||";
         return tok;
     }
 
@@ -719,6 +729,13 @@ fn lexer_next_token(l: Lexer) -> Token {
         return tok;
     }
 
+    let bad_ch = l.ch;
+    tok.kind = TOK_ILLEGAL;
+    if l.pos < l.len {
+        tok.lit = str_sub(l.input, l.pos, 1);
+    } else {
+        tok.lit = str_from_int(bad_ch);
+    }
     lexer_read_char(l);
     return tok;
 }

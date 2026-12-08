@@ -22,6 +22,7 @@ import "src/wasm.gat";
 import "src/explain.gat";
 import "src/lint.gat";
 import "src/desugar.gat";
+import "src/ergonomics.gat";
 
 import "std/str.gat";
 import "std/fs.gat";
@@ -121,7 +122,7 @@ fn compile_to_binary(src_path: string, out_path: string) -> bool {
 }
 
 fn print_usage() {
-    print("Gat Toolchain CLI v1.2.0\n\n");
+    print("Gat Toolchain CLI v1.3.0\n\n");
     print("Usage: gat <command> [options]\n\n");
     print("Commands:\n");
     print("  init [module_name]               Initialize a new gat.mod manifest\n");
@@ -438,6 +439,9 @@ fn run_check() -> i64 {
         return 1;
     }
 
+    monomorphize_program(prog);
+    desugar_coroutines(prog);
+
     let tc = tc_new();
     let d = prog.child;
     while d != nil {
@@ -533,7 +537,7 @@ fn main() -> i64 {
     }
 
     if str_eq(cmd, "version") || str_eq(cmd, "--version") || str_eq(cmd, "-v") {
-        print("Gat v1.2.0 (Pure Self-Hosting Native Compiler)\n");
+        print("Gat v1.3.0 (Pure Self-Hosting Native Compiler)\n");
         return 0;
     }
 

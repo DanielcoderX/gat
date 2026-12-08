@@ -64,7 +64,7 @@ fn ra_is_call_op(op: i64) -> bool {
     if op == IR_OP_CALL || op == IR_OP_CALL_INDIRECT || op == IR_OP_PRINT ||
        op == IR_OP_ALLOC_HEAP || op == IR_OP_ALLOC_STACK ||
        op == IR_OP_RETAIN || op == IR_OP_RELEASE ||
-       op == IR_OP_WEAK_RETAIN || op == IR_OP_WEAK_RELEASE {
+       op == IR_OP_WEAK_RETAIN || op == IR_OP_WEAK_RELEASE || op == 28 {
         return true;
     }
     return false;

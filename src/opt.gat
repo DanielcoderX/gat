@@ -334,6 +334,13 @@ fn opt_copy_prop(fn_obj: IRFunc) {
                         k = k + 1;
                     }
                 }
+            } else if op == 28 { // IR_OP_MAKE_CLOSURE
+                if inst.src1 > 0 && inst.src1 < max_v {
+                    inst.src1 = opt_canonical_copy(copy_src, inst.src1, max_v);
+                }
+                if inst.src2 > 0 && inst.src2 < max_v {
+                    inst.src2 = opt_canonical_copy(copy_src, inst.src2, max_v);
+                }
             } else if op == IR_OP_CALL_INDIRECT {
                 if inst.src1 > 0 && inst.src1 < max_v {
                     inst.src1 = opt_canonical_copy(copy_src, inst.src1, max_v);
@@ -463,6 +470,9 @@ fn opt_dse_visit_reads(inst: IRInst, arr: raw i64, max_v: i64, mode: i64) {
                 k = k + 1;
             }
         }
+    } else if op == 28 { // IR_OP_MAKE_CLOSURE
+        opt_dse_mark_read(arr, inst.src1, max_v, mode);
+        opt_dse_mark_read(arr, inst.src2, max_v, mode);
     } else if op == IR_OP_CALL_INDIRECT {
         opt_dse_mark_read(arr, inst.src1, max_v, mode);
         if inst.arg_count >= 1 { opt_dse_mark_read(arr, inst.src2, max_v, mode); }

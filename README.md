@@ -18,12 +18,13 @@
 | Feature | Why It Matters |
 |---|---|
 | **Zero-Dependency Direct Syscalls** | On Linux, `gat` emits direct `syscall` (x86-64) or `svc #0` (ARM64) instructions (`sys_read`, `sys_write`, `sys_mmap`, `sys_clone` on x86-64, `sys_nanosleep`). **Zero libc, musl, or dynamic linker dependencies.** On macOS, emits native Mach-O 64-bit ARM64 objects with direct Darwin syscalls (`svc #0x80`). On Windows, it links directly to `kernel32.dll` with no C runtime (`MSVCRT`) requirement. |
-| **Dual Memory Model & Monomorphization** | Choose between stack-allocated value types (`struct`, zero heap/refcount overhead) and heap-allocated reference types (`class`, managed via deterministic non-atomic ARC). Generics are fully **monomorphized** into unboxed structs with zero pointer indirection. |
+| **Dual Memory Model, Generics & Traits** | Choose between stack-allocated value types (`struct`, zero heap/refcount overhead) and heap-allocated reference types (`class`, managed via deterministic atomic ARC). Supports `f64`/`f32`, full monomorphization (generic structs, functions, nested generics, methods), traits with default methods & `dyn Trait`, slices (`[]T`), capturing closures, `?` error propagation, and match guards/destructuring. |
 | **Deterministic RAII Destructors** | `deinit` blocks execute the exact instant an object's reference count hits zero. No stop-the-world garbage collection pauses. |
 | **Cycle Breaking via `weak T`** | Native non-owning `weak T` references prevent reference cycles from leaking memory. |
-| **Async / Await Syntax** | `async fn` and `await` syntax with eager synchronous lowering (resumable coroutine state machines and non-blocking `std/event.gat` dispatch planned). |
-| **SIMD Vector Intrinsics** | 128-bit SIMD intrinsics via `std/simd.gat` (`simd_add_i32`, `simd_mul_i32`, `simd_add_i64`) emitting ARM64 NEON and x86_64 SSE instructions directly. |
-| **Interactive REPL & LSP** | Includes an interactive REPL (`gat repl`), full CLI driver (`gat run`, `gat build`, `gat check`), package manager (`gat.mod`), and Language Server Protocol (LSP 3.17) implementation. |
+| **Resumable Async / Await & OS Event Loop** | `async fn` and `await` lower to resumable state-machine coroutines driven by native OS multiplexing (`kqueue` on macOS, `epoll` on Linux, `WSAPoll` on Windows) in `std/event.gat`. |
+| **Pure-Gat TLS 1.3 & HTTPS** | RFC 8446 TLS 1.3 (`X25519`, `ChaCha20-Poly1305`, `HKDF-SHA256`, Ed25519 X.509 verification, OS CSPRNG) and `https_get()` verified against OpenSSL 3.x with zero OpenSSL/C library linkage. |
+| **SIMD Vector Intrinsics** | 128-bit SIMD intrinsics via `std/simd.gat` (`simd_add_i32`, `simd_mul_i32`, `simd_add_i64`, `simd_add_f32`, `simd_add_f64`) emitting ARM64 NEON and x86_64 SSE instructions directly. |
+| **Zero-Node Interactive REPL & LSP** | Pure-Gat interactive REPL (`gat repl`), full CLI driver (`gat run`, `gat build`, `gat check`, `gat lint`, `gat test`), package manager (`gat.mod`), and native LSP 3.17 server (`gat lsp`). |
 | **100% Bitwise Self-Hosting** | `src/compiler.gat` compiles itself across stages (`stage2 == stage3`) with **100% exact bitwise identity** across Windows, Linux, and macOS. |
 
 ---
@@ -32,10 +33,10 @@
 
 ### 1. Download Pre-Built Binaries
 Download the latest release for your platform from [GitHub Releases](https://github.com/DanielcoderX/gat/releases/latest):
-- **Windows x86-64**: `gat-v1.2.0-windows-x64.zip`
-- **Linux x86-64**: `gat-v1.2.0-linux-x64.tar.gz`
-- **Linux ARM64**: `gat-v1.2.0-linux-arm64.tar.gz`
-- **macOS Apple Silicon (ARM64)**: `gat-v1.2.0-macos-arm64.tar.gz`
+- **Windows x86-64**: `gat-v1.3.0-windows-x64.zip`
+- **Linux x86-64**: `gat-v1.3.0-linux-x64.tar.gz`
+- **Linux ARM64**: `gat-v1.3.0-linux-arm64.tar.gz`
+- **macOS Apple Silicon (ARM64)**: `gat-v1.3.0-macos-arm64.tar.gz`
 
 ### 2. Run Hello World
 ```powershell
@@ -96,7 +97,7 @@ Explore our beginner-friendly tutorial gallery in [`examples/showcase/`](example
 
 - **macOS Apple Silicon (Mach-O ARM64)**:
   - Emits 64-bit Mach-O executables (`MH_EXECUTE`) directly with native linking, or relocatable object files (`MH_OBJECT`).
-  - Implements Darwin AArch64 ABI calling convention, direct syscalls via `SVC #0x80`, and ad-hoc code signing via macOS `codesign` without requiring external `clang` or `ld64`.
+  - Implements Darwin AArch64 ABI calling convention, direct syscalls via `SVC #0x80`, and native pure-Gat `LC_CODE_SIGNATURE` SHA-256 ad-hoc signing without requiring external `clang`, `ld64`, or `codesign`.
   - Zero external linker dependencies for executable production.
 
 - **Linux x86-64 & ARM64 (ELF64)**:

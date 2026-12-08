@@ -595,7 +595,7 @@ let decoded = base64_decode(encoded); // "Hello, Gat!"
  
 Import: `import "std/event.gat";`
  
-Single-threaded event loop abstraction for timer tasks and socket registration (Experimental: timers execute sequentially via `proc_sleep()`, and `event_add_read` currently marks readiness as a stub without OS `poll`/`kqueue`/`epoll` multiplexing).
+Single-threaded non-blocking event loop abstraction for timers, async coroutines, and socket readiness backed by native OS multiplexing (`kqueue` on macOS, `epoll` on Linux, `WSAPoll` on Windows).
  
 ```gat
 import "std/event.gat";
@@ -618,7 +618,7 @@ let total = event_loop_run(loop);
 
 Import: `import "std/tls.gat";`
 
-Provides TLS record layer encoding/decoding, ClientHello generation with Server Name Indication (SNI), and TLS record framing over TCP (Experimental / Framing-Only: cryptographic handshake key exchange, AEAD payload encryption/decryption, CSPRNG nonces, and X.509 certificate verification are not yet implemented; `tls_send`/`tls_recv` transfer unencrypted payloads inside TLS record framing).
+Pure-Gat TLS 1.3 (RFC 8446) client implementation over TCP featuring X25519 key exchange, HKDF-SHA256 key schedule, ChaCha20-Poly1305 AEAD encryption/decryption, OS CSPRNG (`crypto_random_bytes`), SNI, and X.509 Ed25519 certificate + SAN/CN verification (`tls_connect_with_ca`), powering `std/http.gat` `https_get()`.
 
 ```gat
 import "std/tls.gat";

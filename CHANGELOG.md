@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v1.3.0] - 2026-12-08
+
+### Added
+- **Floating-Point Types (`f64` & `f32`)**: Native IEEE 754 scalar math, comparisons, casts (`as`), and ABI calling convention across ARM64 (NEON `D0..D7`/`S0..S7`), x86-64 (SSE2 `XMM`), and WASM.
+- **Full Generics & Methods**: Generic functions with type inference, nested generics (`Box<Option<i64>>`), generic methods on structs/classes, and generic trait bounds (`<T: Trait1 + Trait2>`).
+- **Language Ergonomics**:
+  - **Traits & Dynamic Trait Objects**: `trait` declarations with optional default methods, `impl Trait for Type` & inherent `impl Type`, compile-time bound checking, and `dyn Trait` vtable dispatch.
+  - **Capturing Closures**: `|x: i64| expr`, `|| { ... }`, and `fn(...) -> ... { ... }` unified with `fn(...) -> ...` function pointers, including mutable shared captures across ARM64, x86-64, and WASM.
+  - **Error Propagation (`?`)**: Postfix `?` operator on `Result<T, E>` and `Option<T>`.
+  - **First-Class Slices (`[]T`)**: Heap-backed `[e1, e2, ...]` slice literals, `.len`/`.ptr`, `s[i]`/`s[i] = v`, zero-copy sub-slicing `s[lo..hi]` / `s[..hi]` / `s[lo..]` / `s[..]` (on `[]T`, `raw T`, and `string`), and `for x in s`.
+  - **Match Guards & Destructuring**: `if <guard>` arms, struct destructuring in `let` and `match`, literal/variable arms, enum literal sub-patterns, multi-field `_` wildcards, and single-statement arm bodies.
+- **Resumable `async`/`await` & OS Event Loop**: State-machine coroutine lowering with real `kqueue` (macOS), `epoll` (Linux), and `WSAPoll` (Windows) multiplexing in `std/event.gat`.
+- **Pure-Gat TLS 1.3 (RFC 8446) & X.509 Verification**: X25519 key exchange, HKDF-SHA256, ChaCha20-Poly1305 AEAD, Ed25519 X.509 certificate verification, and OS CSPRNG (`crypto_random_bytes`), verified end-to-end against OpenSSL 3.x `s_server` and `std/http.gat` `https_get()`.
+- **Complete WASM 1.0 + WASI Backend**: Branches, loops, heap bump allocator, indirect calls/closures, and WASI `fd_write` stdout verified via native-vs-WASM differential tests.
+- **Native Mach-O `LC_CODE_SIGNATURE` & `-g` DWARF Debug Info**: Pure-Gat SHA-256 ad-hoc code signing (zero external `codesign` tool dependency) and line-table debug metadata.
+- **Zero-Node Pure-Gat Tooling**: Native `cli/lsp.gat` (LSP 3.17) and `cli/repl.gat` compiled directly into `bin/gat`.
+- **Optimizer, Atomic ARC & Register Allocation**: Thread-safe atomic ARC (`LOCK XADD` / `LDADDAL`), copy propagation, dead store elimination (DSE), leaf inlining, and expanded ARM64 `x19..x28` register allocation.
+- **Compiler Hardening**: Parser/typechecker fuzzing harness (`examples/test_fuzz_parser_tc.sh`), WASM-vs-native differential test suite (`examples/test_diff_wasm_native.sh`), and live OpenSSL 3.x TLS 1.3 + HTTPS interop suite (`examples/test_tls_openssl_https.sh`).
+
+---
+
 ## [v1.2.0] - 2026-10-14
 
 ### Added

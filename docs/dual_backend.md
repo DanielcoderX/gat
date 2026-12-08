@@ -28,7 +28,7 @@ gat build main.gat -o main --target=macos-arm64
     - `sys_mmap` (197) and `sys_munmap` (73)
     - `sys_write` (4), `sys_read` (3), `sys_open` (5), `sys_close` (6), `sys_lseek` (199)
     - `sys_getpid` (20)
-- **Native Linker Integration**: The compiler driver natively links standalone Mach-O executables (`MH_EXECUTE`) directly in memory with internal symbol/relocation resolution and ad-hoc code signing via macOS `codesign`, removing external `clang`/`ld64` dependencies. Relocatable object files continue to be supported when `-o file.o` is specified.
+- **Native Linker & Code Signing**: The compiler driver natively links standalone Mach-O executables (`MH_EXECUTE`) directly in memory with internal symbol/relocation resolution and native pure-Gat `LC_CODE_SIGNATURE` SHA-256 ad-hoc code signing, removing all external `clang`, `ld64`, and `codesign` dependencies. Relocatable object files continue to be supported when `-o file.o` is specified.
 
 ---
 

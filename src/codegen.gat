@@ -3354,6 +3354,9 @@ fn cg_emit_call_args(cg: CodeGen, inst: IRInst, is_indirect: bool, ra_res: RegAl
 // Emit function machine instructions
 fn cg_emit_function(cg: CodeGen, fn_obj: IRFunc) {
     let ra_res = ra_allocate_function_target(fn_obj, false);
+    if (cg.code.size % 2) == 1 {
+        bb_write_u8(cg.code, 0x90);
+    }
     cg_define_sym(cg, fn_obj.name);
 
     // Prologue: push rbp; [push callee-saved regs]; mov rbp, rsp; sub rsp, frameSize
@@ -3839,11 +3842,41 @@ fn cg_emit_function(cg: CodeGen, fn_obj: IRFunc) {
             if inst.dest != 0 {
                 cg_mov_local_reg(cg, inst.dest, 0, ra_res);
             }
+        } else if inst.op == 27 /* IR_OP_CLOSURE_ENV */ {
+            // mov rax, r11
+            bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xD8);
+            if inst.dest != 0 {
+                cg_mov_local_reg(cg, inst.dest, 0, ra_res);
+            }
+        } else if inst.op == 28 /* IR_OP_MAKE_CLOSURE */ {
+            if cg_is_linux(cg) {
+                bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0xC7);
+            } else {
+                bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0xC1);
+            }
+            bb_write_u32(cg.code, 16);
+            cg_call_sym(cg, "__gat_alloc_mem");
+            // rcx = src1; [rax+0] = rcx; rcx = src2; [rax+8] = rcx; rax += 1
+            cg_mov_reg_local(cg, 1, inst.src1, ra_res);
+            bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x08);
+            cg_mov_reg_local(cg, 1, inst.src2, ra_res);
+            bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x08);
+            bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0xC0); bb_write_u8(cg.code, 0x01);
+            if inst.dest != 0 {
+                cg_mov_local_reg(cg, inst.dest, 0, ra_res);
+            }
         } else if inst.op == IR_OP_CALL_INDIRECT {
             cg_mov_reg_local(cg, 3, inst.src1, ra_res);
             let call_stk = cg_call_stack_bytes(cg, inst);
             cg_emit_sub_rsp(cg, call_stk);
             cg_emit_call_args(cg, inst, true, ra_res);
+            // xor r11d, r11d; test r10b, 1; jz +11; lea r11, [r10-1]; mov r10, [r11]; mov r11, [r11+8]
+            bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xDB);
+            bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xF6); bb_write_u8(cg.code, 0xC2); bb_write_u8(cg.code, 0x01);
+            bb_write_u8(cg.code, 0x74); bb_write_u8(cg.code, 0x0B);
+            bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x5A); bb_write_u8(cg.code, 0xFF);
+            bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x13);
+            bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x5B); bb_write_u8(cg.code, 0x08);
             bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
             cg_emit_add_rsp(cg, call_stk);
             if inst.dest != 0 {

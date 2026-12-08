@@ -18,6 +18,7 @@ class TypeChecker {
     silent_mode: i64;
     diags_head: DiagEntry;
     diags_tail: DiagEntry;
+    cur_ret_type: string;
 }
 
 fn tc_new() -> TypeChecker {
@@ -32,7 +33,8 @@ fn tc_new() -> TypeChecker {
         globals_head: nil,
         silent_mode: 0,
         diags_head: nil,
-        diags_tail: nil
+        diags_tail: nil,
+        cur_ret_type: ""
     };
 
     tc_add_primitive(tc, "void", TYPE_VOID, 0);
@@ -183,6 +185,68 @@ fn tc_is_thread_safe_arg_type(tc: TypeChecker, type_name: string) -> bool {
     return true;
 }
 
+fn tc_slice_elem_type(t_name: string) -> string {
+    if str_len(t_name) > 7 {
+        if str_eq(str_sub(t_name, 0, 7), "Slice__") {
+            return str_sub(t_name, 7, str_len(t_name) - 7);
+        }
+    }
+    return "";
+}
+
+fn tc_is_option_type(t_name: string) -> bool {
+    if str_len(t_name) > 8 {
+        return str_eq(str_sub(t_name, 0, 8), "Option__");
+    }
+    return false;
+}
+
+fn tc_is_result_type(t_name: string) -> bool {
+    if str_len(t_name) > 8 {
+        return str_eq(str_sub(t_name, 0, 8), "Result__");
+    }
+    return false;
+}
+
+fn tc_result_ok_type(t_name: string) -> string {
+    if !tc_is_result_type(t_name) { return "i64"; }
+    let len = str_len(t_name);
+    let i: i64 = 8;
+    while i < len - 1 {
+        if str_char(t_name, i) == 95 && str_char(t_name, i + 1) == 95 { // "__"
+            return str_sub(t_name, 8, i - 8);
+        }
+        i = i + 1;
+    }
+    return str_sub(t_name, 8, len - 8);
+}
+
+fn tc_split_nth_csv(s: string, target_idx: i64) -> string {
+    if target_idx < 0 { return ""; }
+    let len = str_len(s);
+    let i: i64 = 0;
+    let p_depth: i64 = 0;
+    let cur_idx: i64 = 0;
+    let start: i64 = 0;
+    while i < len {
+        let c = str_char(s, i);
+        if c == 40 { p_depth = p_depth + 1; }
+        else if c == 41 { p_depth = p_depth - 1; }
+        else if c == 44 && p_depth == 0 {
+            if cur_idx == target_idx {
+                return str_sub(s, start, i - start);
+            }
+            cur_idx = cur_idx + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if cur_idx == target_idx && start <= len {
+        return str_sub(s, start, len - start);
+    }
+    return "";
+}
+
 fn tc_find_type(tc: TypeChecker, name: string) -> TypeInfo {
     let t_name = name;
     if str_len(t_name) > 4 {
@@ -201,6 +265,47 @@ fn tc_find_type(tc: TypeChecker, name: string) -> TypeInfo {
             return cur;
         }
         cur = cur.next;
+    }
+    // Auto-register Slice__<T> type info (16B ref object: ptr at +0, len at +8)
+    let sl_elem = tc_slice_elem_type(t_name);
+    if str_len(sl_elem) > 0 {
+        let f_len = new Symbol {
+            name: "len",
+            type_name: "i64",
+            type_kind: TYPE_INT,
+            is_ref: 0,
+            size: 8,
+            offset: 8,
+            next: nil
+        };
+        let f_ptr = new Symbol {
+            name: "ptr",
+            type_name: str_concat("raw ", sl_elem),
+            type_kind: TYPE_RAW,
+            is_ref: 0,
+            size: 8,
+            offset: 0,
+            next: f_len
+        };
+        let ti = new TypeInfo {
+            name: t_name,
+            kind: TYPE_CLASS,
+            size: 16,
+            is_ref: 1,
+            type_id: tc.type_id_seq,
+            fields: f_ptr,
+            deinit_fn: "",
+            next: nil
+        };
+        tc.type_id_seq = tc.type_id_seq + 1;
+        if tc.types_head == nil {
+            tc.types_head = ti;
+            tc.types_tail = ti;
+        } else {
+            tc.types_tail.next = ti;
+            tc.types_tail = ti;
+        }
+        return ti;
     }
     return nil;
 }
@@ -272,7 +377,8 @@ fn tc_is_builtin(name: string) -> bool {
        str_eq(name, "__gat_fd_read") || str_eq(name, "__gat_fd_write") ||
        str_eq(name, "str_from_f64") || str_eq(name, "str_from_f32") ||
        str_eq(name, "__gat_str_from_f64") || str_eq(name, "__gat_str_from_f32") ||
-       str_eq(name, "time_now") || str_eq(name, "__gat_time_now") {
+       str_eq(name, "time_now") || str_eq(name, "__gat_time_now") ||
+       str_eq(name, "__gat_closure_env") || str_eq(name, "__gat_make_closure") {
         return true;
     }
     return false;
@@ -424,6 +530,9 @@ fn tc_register_decl(tc: TypeChecker, decl: ASTNode) {
     if decl.kind == AST_STRUCT_DECL || decl.kind == AST_CLASS_DECL {
         let existing_t = tc_find_type(tc, decl.str_val);
         if existing_t != nil {
+            if str_len(tc_slice_elem_type(decl.str_val)) > 0 {
+                return;
+            }
             let msg = str_concat("duplicate declaration of type '", decl.str_val);
             msg = str_concat(msg, "' across flat imports [E0008]");
             tc_report_error_node(tc, decl, msg);
@@ -506,11 +615,19 @@ fn tc_register_decl(tc: TypeChecker, decl: ASTNode) {
         let head_sym: Symbol = nil;
         let tail_sym: Symbol = nil;
         while v != nil {
-            let ptype = decl.str_val;
-            if v.left != nil {
-                if str_len(v.left.type_name) > 0 {
-                    ptype = v.left.type_name;
-                }
+            let ptype = "";
+            let vp = v.left;
+            let vp_idx: i64 = 0;
+            while vp != nil {
+                let vt = vp.type_name;
+                if str_len(vt) == 0 { vt = "i64"; }
+                if vp_idx > 0 { ptype = str_concat(ptype, ","); }
+                ptype = str_concat(ptype, vt);
+                vp_idx = vp_idx + 1;
+                vp = vp.next;
+            }
+            if str_len(ptype) == 0 {
+                ptype = decl.str_val;
             }
             let v_sym = new Symbol {
                 name: v.str_val,
@@ -617,6 +734,8 @@ fn tc_builtin_ret_type(name: string) -> string {
        str_eq(name, "strong_retain_if_nonzero") || str_eq(name, "__gat_strong_retain_if_nonzero") {
         return "bool";
     }
+    if str_eq(name, "__gat_closure_env") { return "raw i8"; }
+    if str_eq(name, "__gat_make_closure") { return "i64"; }
     return "i64";
 }
 
@@ -648,12 +767,67 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
     }
 
     if expr.kind == AST_ARRAY_LIT {
+        let hint_elem = tc_slice_elem_type(expr.type_name);
+        let elem_t = hint_elem;
         let e = expr.child;
         while e != nil {
-            tc_check_expr(tc, e, locals);
+            if str_len(hint_elem) > 0 {
+                tc_narrow_float_lit(e, hint_elem);
+            }
+            let et = tc_check_expr(tc, e, locals);
+            if str_len(elem_t) == 0 {
+                elem_t = et;
+            }
             e = e.next;
         }
-        return tc_set_expr_type(tc, expr, "array");
+        if str_len(elem_t) == 0 { elem_t = "i64"; }
+        return tc_set_expr_type(tc, expr, str_concat("Slice__", elem_t));
+    }
+
+    if expr.kind == AST_SLICE_EXPR {
+        let base_t = tc_check_expr(tc, expr.left, locals);
+        if expr.right != nil { tc_check_expr(tc, expr.right, locals); }
+        if expr.child != nil { tc_check_expr(tc, expr.child, locals); }
+        if str_eq(base_t, "string") {
+            return tc_set_expr_type(tc, expr, "string");
+        }
+        let sl_e = tc_slice_elem_type(base_t);
+        if str_len(sl_e) > 0 {
+            return tc_set_expr_type(tc, expr, base_t);
+        }
+        if str_len(base_t) > 4 {
+            if str_eq(str_sub(base_t, 0, 4), "raw ") {
+                let rt = str_sub(base_t, 4, str_len(base_t) - 4);
+                return tc_set_expr_type(tc, expr, str_concat("Slice__", rt));
+            }
+        }
+        return tc_set_expr_type(tc, expr, "Slice__i64");
+    }
+
+    if expr.kind == AST_TRY_EXPR {
+        let inner_t = tc_check_expr(tc, expr.left, locals);
+        if tc_is_option_type(inner_t) {
+            if !tc_is_option_type(tc.cur_ret_type) {
+                let msg = str_concat("'?' on Option requires enclosing function to return Option, got '", tc.cur_ret_type);
+                msg = str_concat(msg, "' [E0012]");
+                tc_report_error_node(tc, expr, msg);
+            }
+            let ok_t = str_sub(inner_t, 8, str_len(inner_t) - 8);
+            return tc_set_expr_type(tc, expr, ok_t);
+        }
+        if tc_is_result_type(inner_t) {
+            if !tc_is_result_type(tc.cur_ret_type) {
+                let msg = str_concat("'?' on Result requires enclosing function to return Result, got '", tc.cur_ret_type);
+                msg = str_concat(msg, "' [E0012]");
+                tc_report_error_node(tc, expr, msg);
+            }
+            let ok_t = tc_result_ok_type(inner_t);
+            return tc_set_expr_type(tc, expr, ok_t);
+        }
+        let msg = str_concat("'?' operator requires Option or Result, got '", inner_t);
+        msg = str_concat(msg, "' [E0012]");
+        tc_report_error_node(tc, expr, msg);
+        return tc_set_expr_type(tc, expr, "i64");
     }
 
     if expr.kind == AST_CAST {
@@ -694,6 +868,22 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
     }
 
     if expr.kind == AST_CALL {
+        if expr.left != nil && str_len(expr.str_val) == 0 {
+            let callee_t = tc_check_expr(tc, expr.left, locals);
+            let a = expr.child;
+            let idx: i64 = 0;
+            while a != nil {
+                let pt = tc_extract_param_type(callee_t, idx);
+                tc_narrow_float_lit(a, pt);
+                tc_check_expr(tc, a, locals);
+                idx = idx + 1;
+                a = a.next;
+            }
+            if tc_is_fn_type(callee_t) {
+                return tc_set_expr_type(tc, expr, tc_extract_fn_ret_type(callee_t));
+            }
+            return tc_set_expr_type(tc, expr, "i64");
+        }
         let fn_name = expr.str_val;
         let fn_sym = tc_find_func(tc, fn_name);
         if fn_sym == nil && !tc_is_builtin(fn_name) {
@@ -788,6 +978,9 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
                 }
             }
         }
+        if str_eq(fn_name, "__gat_make_closure") && tc_is_fn_type(expr.type_name) {
+            return tc_set_expr_type(tc, expr, expr.type_name);
+        }
         return tc_set_expr_type(tc, expr, tc_builtin_ret_type(fn_name));
     }
 
@@ -839,8 +1032,17 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
     }
 
     if expr.kind == AST_INDEX {
-        tc_check_expr(tc, expr.left, locals);
+        let base_t = tc_check_expr(tc, expr.left, locals);
         tc_check_expr(tc, expr.right, locals);
+        let sl_e = tc_slice_elem_type(base_t);
+        if str_len(sl_e) > 0 {
+            return tc_set_expr_type(tc, expr, sl_e);
+        }
+        if str_len(base_t) > 4 {
+            if str_eq(str_sub(base_t, 0, 4), "raw ") {
+                return tc_set_expr_type(tc, expr, str_sub(base_t, 4, str_len(base_t) - 4));
+            }
+        }
         return tc_set_expr_type(tc, expr, "i64");
     }
 
@@ -887,6 +1089,9 @@ fn tc_check_stmt(tc: TypeChecker, stmt: ASTNode, locals: Symbol, fn_name: string
     if stmt == nil { return locals; }
 
     if stmt.kind == AST_LET_STMT {
+        if stmt.left != nil && stmt.left.kind == AST_ARRAY_LIT && str_len(stmt.type_name) > 0 && str_len(stmt.left.type_name) == 0 {
+            stmt.left.type_name = stmt.type_name;
+        }
         tc_narrow_float_lit(stmt.left, stmt.type_name);
         let val_t = tc_check_expr(tc, stmt.left, locals);
         let var_t = stmt.type_name;
@@ -959,30 +1164,32 @@ fn tc_check_stmt(tc: TypeChecker, stmt: ASTNode, locals: Symbol, fn_name: string
             let arm_locals = locals;
             let b_var = arm.left;
             let arm_ti = tc_find_type(tc, arm.type_name);
-            let b_type = "i64";
-            let b_kind = TYPE_INT;
+            let all_ft = "";
             if arm_ti != nil {
-                let ft = tc_get_field_type(arm_ti, arm.str_val);
-                if str_len(ft) > 0 {
-                    let target_ti = tc_find_type(tc, ft);
-                    if target_ti != nil {
-                        b_type = ft;
-                        b_kind = target_ti.kind;
-                    }
-                }
+                all_ft = tc_get_field_type(arm_ti, arm.str_val);
             }
+            let b_idx: i64 = 0;
             while b_var != nil {
-                let sym = new Symbol {
-                    name: b_var.str_val,
-                    type_name: b_type,
-                    type_kind: b_kind,
-                    is_ref: 0,
-                    size: 8,
-                    offset: 0,
-                    next: arm_locals
-                };
-                arm_locals = sym;
+                if !str_eq(b_var.str_val, "_") {
+                    let b_type = tc_split_nth_csv(all_ft, b_idx);
+                    if str_len(b_type) == 0 { b_type = "i64"; }
+                    let b_kind = tc_type_kind_from_name(tc, b_type);
+                    let sym = new Symbol {
+                        name: b_var.str_val,
+                        type_name: b_type,
+                        type_kind: b_kind,
+                        is_ref: 0,
+                        size: 8,
+                        offset: 0,
+                        next: arm_locals
+                    };
+                    arm_locals = sym;
+                }
+                b_idx = b_idx + 1;
                 b_var = b_var.next;
+            }
+            if arm.child != nil {
+                tc_check_expr(tc, arm.child, arm_locals);
             }
             tc_check_block(tc, arm.right, arm_locals, fn_name, ret_type);
             arm = arm.next;
@@ -1049,7 +1256,10 @@ fn tc_check_function(tc: TypeChecker, fn_decl: ASTNode) {
         p = p.next;
     }
 
+    let prev_ret = tc.cur_ret_type;
+    tc.cur_ret_type = ret_type;
     tc_check_block(tc, fn_decl.right, locals, fn_name, ret_type);
+    tc.cur_ret_type = prev_ret;
 }
 
 fn tc_check_program(tc: TypeChecker, prog: ASTNode) {
@@ -1058,6 +1268,8 @@ fn tc_check_program(tc: TypeChecker, prog: ASTNode) {
     while d != nil {
         if d.kind == AST_FN_DECL {
             tc_check_function(tc, d);
+        } else if d.kind == AST_COMPILE_ERR {
+            tc_report_error_node(tc, d, d.str_val);
         }
         d = d.next;
     }

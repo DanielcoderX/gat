@@ -8,9 +8,9 @@ permalink: /LANGUAGE_SPEC.html
 
 # Gat Language Specification
 
-**Version:** 1.1.0  
-**Target:** Native 64-bit (Windows PE32+ x86-64, Linux ELF64 x86-64 & ARM64, macOS Mach-O Apple Silicon ARM64)  
-**Memory Model:** Automatic Reference Counting (ARC)  
+**Version:** 1.3.0  
+**Target:** Native 64-bit (Windows PE32+ x86-64, Linux ELF64 x86-64 & ARM64, macOS Mach-O Apple Silicon ARM64) & WebAssembly 1.0 (WASI)  
+**Memory Model:** Atomic Automatic Reference Counting (ARC)  
 **Stability Promise:** See [STABILITY.md](STABILITY.html) | [DIAGNOSTICS.md](DIAGNOSTICS.html)  
 
 ---
@@ -40,14 +40,16 @@ Identifiers start with an ASCII letter or underscore, followed by letters, digit
 `[a-zA-Z_][a-zA-Z0-9_]*`
 
 ### 2.2 Keywords
-`fn`, `let`, `if`, `else`, `while`, `for`, `in`, `return`, `match`, `struct`, `class`, `enum`, `import`, `new`, `nil`, `true`, `false`
+`fn`, `let`, `if`, `else`, `while`, `for`, `in`, `return`, `match`, `struct`, `class`, `enum`, `trait`, `impl`, `dyn`, `async`, `await`, `as`, `weak`, `raw`, `deinit`, `import`, `new`, `nil`, `true`, `false`
 
 ### 2.3 Literals
 - **Integer**: Decimal literals (`42`, `0`, `1000000`). Stored as 64-bit signed integers (`i64`).
+- **Floating-Point**: IEEE 754 decimal literals (`3.14`, `0.5`, `-2.25`). Default to `f64` and narrow to `f32` when typed.
 - **Boolean**: `true`, `false`.
 - **String**: Enclosed in double quotes (`"hello\n"`). Supports escape sequences `\n`, `\r`, `\t`, `\\`, `\"`.
 - **String Interpolation**: Expressions enclosed in `{}` within double quotes (`"count: {x + 1}"`).
-- **Array Literals**: Bracketed comma-separated items (`[10, 20, 30]`).
+- **Slice Literals**: Bracketed comma-separated items (`[10, 20, 30]`) producing heap-backed first-class slices `[]T` (`Slice<T>` with `.ptr`, `.len`, `s[i]`, zero-copy sub-slicing `s[lo..hi]`, and `for x in s`).
+- **Closures**: `|x: i64| x + 1`, `|| { ... }`, and `fn(x: i64) -> i64 { ... }` with environment capture and mutable shared capture cells.
 - **Nil**: `nil` represents null pointers for structs, classes, and references.
 
 ### 2.4 Comments
@@ -149,9 +151,9 @@ class Node {
 }
 ```
 
-### 4.4 Concurrency & Thread-Boundary Isolation
-Gat provides native OS threading via `std/thread.gat` (supported on Windows x86-64 and Linux x86-64; experimental on ARM64) while preserving non-atomic ARC performance and memory soundness through compile-time thread-boundary isolation:
-- **Thread-Local Heaps**: Each thread manages its own reference-counted heap. Reference counts (`strong_count`, `weak_count`) remain non-atomic and fast.
+### 4.4 Concurrency & Atomic ARC
+Gat provides native OS threading via `std/thread.gat` across Windows x86-64, Linux x86-64, Linux ARM64, and macOS ARM64, backed by atomic ARC (`LOCK XADD` on x86-64, `LDADDAL` on ARM64) and compile-time thread-boundary checks:
+- **Atomic Refcounts**: Strong and weak reference counts (`strong_count`, `weak_count`) use hardware atomic RMW operations with acquire/release ordering.
 - **Thread-Boundary Safety**: The compiler enforces at compile time that reference-counted types (`class`, `string`, `weak T`, or structs containing them) cannot be passed across thread boundaries in `thread_spawn`.
 - **Value & Raw Data Sharing**: Threads can receive primitive data (`i64`, `bool`), value `struct`s containing only plain data, and explicit `raw T` pointers.
 - **Synchronization (`Mutex`)**: `std/sync.gat` provides `Mutex` (Win32 Critical Sections on Windows, futex CAS on Linux x86-64) for safe, serialized mutation of shared `raw T` state across threads.

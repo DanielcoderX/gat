@@ -1076,7 +1076,38 @@ fn desugar_infer_expr_type_raw(prog: ASTNode, expr: ASTNode, locals: DesugarSym,
     }
     if expr.kind == AST_STR_LIT || expr.kind == AST_INTERP_EXPR { return "string"; }
     if expr.kind == AST_BOOL_LIT { return "bool"; }
-    if expr.kind == AST_ARRAY_LIT { return "array"; }
+    if expr.kind == AST_ARRAY_LIT {
+        if str_len(expr.type_name) > 0 { return expr.type_name; }
+        if expr.child != nil {
+            let et = desugar_infer_expr_type_raw(prog, expr.child, locals, allow_inst);
+            if str_len(et) > 0 { return str_concat("Slice__", et); }
+        }
+        return "Slice__i64";
+    }
+    if expr.kind == AST_INDEX {
+        let bt = desugar_infer_expr_type_raw(prog, expr.left, locals, allow_inst);
+        let se = tc_slice_elem_type(bt);
+        if str_len(se) > 0 { return se; }
+        if str_len(bt) > 4 && str_eq(str_sub(bt, 0, 4), "raw ") {
+            return str_sub(bt, 4, str_len(bt) - 4);
+        }
+        return "i64";
+    }
+    if expr.kind == AST_SLICE_EXPR {
+        let bt = desugar_infer_expr_type_raw(prog, expr.left, locals, allow_inst);
+        if str_eq(bt, "string") { return "string"; }
+        if str_len(tc_slice_elem_type(bt)) > 0 { return bt; }
+        if str_len(bt) > 4 && str_eq(str_sub(bt, 0, 4), "raw ") {
+            return str_concat("Slice__", str_sub(bt, 4, str_len(bt) - 4));
+        }
+        return "Slice__i64";
+    }
+    if expr.kind == AST_TRY_EXPR {
+        let it = desugar_infer_expr_type_raw(prog, expr.left, locals, allow_inst);
+        if tc_is_option_type(it) { return str_sub(it, 8, str_len(it) - 8); }
+        if tc_is_result_type(it) { return tc_result_ok_type(it); }
+        return "i64";
+    }
     if expr.kind == AST_PRINT { return "void"; }
     if expr.kind == AST_CAST { return expr.type_name; }
     if expr.kind == AST_NEW { return expr.type_name; }
@@ -1121,7 +1152,15 @@ fn desugar_infer_expr_type_raw(prog: ASTNode, expr: ASTNode, locals: DesugarSym,
     }
 
     if expr.kind == AST_CALL {
+        if expr.left != nil && str_len(expr.str_val) == 0 {
+            let ct = desugar_infer_expr_type_raw(prog, expr.left, locals, allow_inst);
+            if tc_is_fn_type(ct) { return tc_extract_fn_ret_type(ct); }
+            return "i64";
+        }
         let cname = expr.str_val;
+        if str_eq(cname, "__gat_make_closure") && tc_is_fn_type(expr.type_name) {
+            return expr.type_name;
+        }
         if tc_is_builtin(cname) {
             return tc_builtin_ret_type(cname);
         }
@@ -1463,6 +1502,8 @@ fn monomorph_try_call(prog: ASTNode, expr: ASTNode, locals: DesugarSym) -> bool 
         }
     }
 
+    erg_check_trait_bounds(prog, fn_tpl, tp_list, args_str, expr);
+
     let spec_name = str_concat(fn_tpl.str_val, str_concat("__", args_str));
     if desugar_type_depth(spec_name) > 12 { return false; }
     if !desugar_has_fn(prog, spec_name) {
@@ -1538,6 +1579,9 @@ fn monomorph_scan_expr(prog: ASTNode, expr: ASTNode, locals: DesugarSym) -> bool
     }
 
     if expr.kind == AST_CALL {
+        if expr.left != nil {
+            if monomorph_scan_expr(prog, expr.left, locals) { changed = true; }
+        }
         let a = expr.child;
         while a != nil {
             if monomorph_scan_expr(prog, a, locals) { changed = true; }
@@ -2008,6 +2052,8 @@ fn desugar_lower_remaining_methods(prog: ASTNode, node: ASTNode, locals: Desugar
 
 fn monomorphize_program(prog: ASTNode) {
     if prog == nil { return; }
+
+    desugar_ergonomics(prog);
 
     monomorph_lower_nongeneric_methods(prog);
 

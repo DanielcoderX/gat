@@ -21,4 +21,5 @@ import "src/macho.gat";
 import "src/wasm.gat";
 import "src/explain.gat";
 import "src/desugar.gat";
+import "src/ergonomics.gat";
 import "src/main.gat";

@@ -23,7 +23,7 @@ run_test() {
     echo "Running $file ..."
     ./bin/gat build "$file" -o /tmp/test_bin
     set +e
-    output=$(/tmp/test_bin hello world 2>&1)
+    output=$(python3 -c 'import subprocess,sys; p=subprocess.run(["/tmp/test_bin","hello","world"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30); sys.stdout.buffer.write(p.stdout); sys.exit(p.returncode)' 2>&1)
     code=$?
     set -e
     if [ "$code" -ne "$expected_code" ]; then
@@ -53,7 +53,23 @@ run_test "examples/test_event.gat" 0 "All event loop tests passed successfully!"
 run_test "examples/test_opt_inline.gat" 0 "All inlining and branch folding optimizations verified successfully!"
 run_test "examples/test_simd.gat" 0 "[PASS] SIMD NEON/SSE intrinsics (add, and, or, xor) passed!"
 
-echo "=== 4. WASM 1.0 & LSP Verification ==="
+echo "=== 4. v1.3 Core & Ergonomics Tests ==="
+run_test "examples/test_v13_float.gat" 0 ""
+run_test "examples/test_v13_generics.gat" 0 ""
+run_test "examples/test_v13_async_kqueue.gat" 0 ""
+run_test "examples/test_v13_tls_loopback.gat" 0 ""
+run_test "examples/test_v13_arc_threads.gat" 0 ""
+run_test "examples/test_v13_opt_regalloc.gat" 0 ""
+run_test "examples/test_v13_ergonomics.gat" 0 "ERGONOMICS PASS"
+bash examples/test_v13_debug_codesign.sh
+bash examples/test_v13_lsp_repl.sh
+
+echo "=== 5. Compiler Hardening (Fuzz, WASM Diff, OpenSSL TLS 1.3 / HTTPS) ==="
+./examples/test_fuzz_parser_tc.sh
+./examples/test_diff_wasm_native.sh
+./examples/test_tls_openssl_https.sh
+
+echo "=== 6. WASM 1.0 & LSP Verification ==="
 ./bin/gatc examples/test_wasm_src.gat --target=wasm -o /tmp/test_wasm_src.wasm
 node -e "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync('/tmp/test_wasm_src.wasm')).then(r=>{const v=r.instance.exports.main(); if(v!==42n){console.error('FAIL WASM:',v);process.exit(1);} console.log('  [PASS] WASM test_wasm_src.gat main() =', v.toString());});"
 node editors/vscode/test_lsp.js

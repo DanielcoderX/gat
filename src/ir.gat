@@ -19,6 +19,7 @@ class IRContext {
     locals: Symbol;
     debug_info: i64;
     cur_line: i64;
+    cur_fn_ret_type: string;
 }
 
 fn ir_new(tc: TypeChecker) -> IRContext {
@@ -34,7 +35,8 @@ fn ir_new(tc: TypeChecker) -> IRContext {
         string_count: 0,
         locals: nil,
         debug_info: 0,
-        cur_line: 0
+        cur_line: 0,
+        cur_fn_ret_type: ""
     };
 }
 
@@ -258,6 +260,15 @@ fn ir_get_expr_type(ctx: IRContext, expr: ASTNode) -> string {
     } else if expr.kind == AST_NEW {
         return expr.type_name;
     } else if expr.kind == AST_CALL {
+        if expr.left != nil && str_len(expr.str_val) == 0 {
+            let ct = ir_get_expr_type(ctx, expr.left);
+            if tc_is_fn_type(ct) {
+                return tc_extract_fn_ret_type(ct);
+            }
+            return "i64";
+        }
+        if str_eq(expr.str_val, "__gat_closure_env") { return "raw i8"; }
+        if str_eq(expr.str_val, "__gat_make_closure") { return "i64"; }
         let fs = tc_find_func(ctx.tc, expr.str_val);
         if fs != nil {
             return fs.type_name;
@@ -314,7 +325,28 @@ fn ir_get_expr_type(ctx: IRContext, expr: ASTNode) -> string {
     } else if expr.kind == AST_INTERP_EXPR {
         return "string";
     } else if expr.kind == AST_ARRAY_LIT {
-        return "array";
+        return "Slice__i64";
+    } else if expr.kind == AST_INDEX {
+        let bt = ir_get_expr_type(ctx, expr.left);
+        let se = tc_slice_elem_type(bt);
+        if str_len(se) > 0 { return se; }
+        if str_len(bt) > 4 && str_eq(str_sub(bt, 0, 4), "raw ") {
+            return str_sub(bt, 4, str_len(bt) - 4);
+        }
+        return "i64";
+    } else if expr.kind == AST_SLICE_EXPR {
+        let bt = ir_get_expr_type(ctx, expr.left);
+        if str_eq(bt, "string") { return "string"; }
+        if str_len(tc_slice_elem_type(bt)) > 0 { return bt; }
+        if str_len(bt) > 4 && str_eq(str_sub(bt, 0, 4), "raw ") {
+            return str_concat("Slice__", str_sub(bt, 4, str_len(bt) - 4));
+        }
+        return "Slice__i64";
+    } else if expr.kind == AST_TRY_EXPR {
+        let it = ir_get_expr_type(ctx, expr.left);
+        if tc_is_option_type(it) { return str_sub(it, 8, str_len(it) - 8); }
+        if tc_is_result_type(it) { return tc_result_ok_type(it); }
+        return "i64";
     } else if expr.kind == AST_STR_LIT {
         return "string";
     } else if expr.kind == AST_BOOL_LIT {
@@ -385,6 +417,12 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "TOK_AS") { return 63; }
     if str_eq(name, "TOK_ASYNC") { return 64; }
     if str_eq(name, "TOK_AWAIT") { return 65; }
+    if str_eq(name, "TOK_QUESTION") { return 66; }
+    if str_eq(name, "TOK_PIPE") { return 67; }
+    if str_eq(name, "TOK_TRAIT") { return 68; }
+    if str_eq(name, "TOK_IMPL") { return 69; }
+    if str_eq(name, "TOK_DYN") { return 70; }
+    if str_eq(name, "TOK_ILLEGAL") { return 71; }
 
     if str_eq(name, "AST_PROGRAM") { return 1; }
     if str_eq(name, "AST_FN_DECL") { return 2; }
@@ -423,6 +461,13 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "AST_FLOAT_LIT") { return 36; }
     if str_eq(name, "AST_CAST") { return 37; }
     if str_eq(name, "AST_METHOD_CALL") { return 38; }
+    if str_eq(name, "AST_TRY_EXPR") { return 39; }
+    if str_eq(name, "AST_SLICE_EXPR") { return 40; }
+    if str_eq(name, "AST_CLOSURE_EXPR") { return 41; }
+    if str_eq(name, "AST_TRAIT_DECL") { return 42; }
+    if str_eq(name, "AST_IMPL_DECL") { return 43; }
+    if str_eq(name, "AST_DESTRUCT_LET") { return 44; }
+    if str_eq(name, "AST_COMPILE_ERR") { return 45; }
 
     if str_eq(name, "IR_OP_ALLOC_HEAP") { return 1; }
     if str_eq(name, "IR_OP_ALLOC_STACK") { return 2; }
@@ -450,6 +495,8 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "IR_OP_WEAK_RELEASE") { return 24; }
     if str_eq(name, "IR_OP_CONST_FLOAT") { return 25; }
     if str_eq(name, "IR_OP_CAST") { return 26; }
+    if str_eq(name, "IR_OP_CLOSURE_ENV") { return 27; }
+    if str_eq(name, "IR_OP_MAKE_CLOSURE") { return 28; }
 
     if str_eq(name, "TYPE_VOID") { return 0; }
     if str_eq(name, "TYPE_INT") { return 1; }
@@ -726,6 +773,81 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
     }
 
     if expr.kind == AST_CALL {
+        if str_eq(expr.str_val, "__gat_closure_env") {
+            let dest = ir_alloc_val(ctx);
+            ir_emit(ctx, IR_OP_CLOSURE_ENV, dest, 0);
+            return dest;
+        }
+        if str_eq(expr.str_val, "__gat_make_closure") {
+            let fn_v: i64 = 0;
+            let env_v: i64 = 0;
+            if expr.child != nil {
+                fn_v = ir_build_expr(ctx, expr.child);
+                if expr.child.next != nil {
+                    env_v = ir_build_expr(ctx, expr.child.next);
+                }
+            }
+            let dest = ir_alloc_val(ctx);
+            let mc = ir_emit(ctx, IR_OP_MAKE_CLOSURE, dest, fn_v);
+            mc.src2 = env_v;
+            return dest;
+        }
+        if expr.left != nil && str_len(expr.str_val) == 0 {
+            let fn_ptr_val = ir_build_expr(ctx, expr.left);
+            let callee_t = ir_get_expr_type(ctx, expr.left);
+            let n_args: i64 = 0;
+            let tmp_a = expr.child;
+            while tmp_a != nil {
+                n_args = n_args + 1;
+                tmp_a = tmp_a.next;
+            }
+            let tmp_args: raw i64 = nil;
+            if n_args > 4 {
+                tmp_args = alloc_mem(n_args * 8);
+            }
+            let arg = expr.child;
+            let count: i64 = 0;
+            let a1: i64 = 0;
+            let a2: i64 = 0;
+            let a3: i64 = 0;
+            let a4: i64 = 0;
+            let fmask: i64 = 0;
+            let extra_fmask: i64 = 0;
+            while arg != nil {
+                let v = ir_build_expr(ctx, arg);
+                let arg_t = ir_get_expr_type(ctx, arg);
+                let arg_fc = ir_float_code(ir_type_kind(ctx, arg_t));
+                if count < 8 && arg_fc > 0 {
+                    fmask = fmask + arg_fc * ir_pow4(count);
+                } else if count >= 8 && count < 32 && arg_fc > 0 {
+                    extra_fmask = extra_fmask + arg_fc * ir_pow4(count - 8);
+                }
+                if count == 0 { a1 = v; }
+                else if count == 1 { a2 = v; }
+                else if count == 2 { a3 = v; }
+                else if count == 3 { a4 = v; }
+                if tmp_args != nil { tmp_args[count] = v; }
+                count = count + 1;
+                arg = arg.next;
+            }
+            let dest = ir_alloc_val(ctx);
+            let inst = ir_emit(ctx, IR_OP_CALL_INDIRECT, dest, fn_ptr_val);
+            inst.src2 = a1;
+            inst.offset = a2;
+            inst.int_val = a3;
+            inst.extra = a4;
+            inst.arg_count = count;
+            if count > 4 { inst.extra_args = tmp_args; }
+            inst.extra_float_mask = extra_fmask;
+            let ret_t = "i64";
+            if tc_is_fn_type(callee_t) {
+                ret_t = tc_extract_fn_ret_type(callee_t);
+            }
+            let ret_kind = ir_type_kind(ctx, ret_t);
+            inst.type_kind = ret_kind;
+            inst.float_mask = fmask + ir_float_code(ret_kind) * 65536;
+            return dest;
+        }
         if str_eq(expr.str_val, "print") {
             let arg = expr.child;
             while arg != nil {
@@ -905,33 +1027,300 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
     }
 
     if expr.kind == AST_ARRAY_LIT {
-        let dest = ir_alloc_val(ctx);
-        let alloc_inst = ir_emit(ctx, IR_OP_ALLOC_STACK, dest, 0);
-        alloc_inst.offset = 64;
+        let n_elems: i64 = 0;
+        let ec = expr.child;
+        while ec != nil {
+            n_elems = n_elems + 1;
+            ec = ec.next;
+        }
+        let buf_bytes = n_elems * 8;
+        if buf_bytes < 8 { buf_bytes = 8; }
+        let sz_val = ir_alloc_val(ctx);
+        let sz_c = ir_emit(ctx, IR_OP_CONST_INT, sz_val, 0);
+        sz_c.int_val = buf_bytes;
+        let buf_val = ir_alloc_val(ctx);
+        let alloc_call = ir_emit(ctx, IR_OP_CALL, buf_val, sz_val);
+        alloc_call.str_val = "alloc_mem";
+        alloc_call.arg_count = 1;
+
+        let sl_type = ir_get_expr_type(ctx, expr);
+        let elem_t = tc_slice_elem_type(sl_type);
+        if str_len(elem_t) == 0 { elem_t = "i64"; }
+        let elem_k = ir_type_kind(ctx, elem_t);
+
         let elem = expr.child;
         let elem_idx: i64 = 0;
         while elem != nil {
             let elem_val = ir_build_expr(ctx, elem);
-            let st = ir_emit(ctx, IR_OP_STORE, dest, elem_val);
+            let st = ir_emit(ctx, IR_OP_STORE, buf_val, elem_val);
             st.offset = elem_idx * 8;
+            st.type_kind = elem_k;
             elem_idx = elem_idx + 1;
             elem = elem.next;
         }
+
+        let ti = tc_find_type(ctx.tc, sl_type);
+        let dest = ir_alloc_val(ctx);
+        let hdr = ir_emit(ctx, IR_OP_ALLOC_HEAP, dest, 0);
+        hdr.offset = 16;
+        if ti != nil { hdr.int_val = ti.type_id; }
+        hdr.type_is_ref = 1;
+        let st_ptr = ir_emit(ctx, IR_OP_STORE, dest, buf_val);
+        st_ptr.offset = 0;
+        let len_val = ir_alloc_val(ctx);
+        let len_c = ir_emit(ctx, IR_OP_CONST_INT, len_val, 0);
+        len_c.int_val = n_elems;
+        let st_len = ir_emit(ctx, IR_OP_STORE, dest, len_val);
+        st_len.offset = 8;
         return dest;
     }
 
     if expr.kind == AST_INDEX {
         let base = ir_build_expr(ctx, expr.left);
         let idx = ir_build_expr(ctx, expr.right);
+        let base_type = ir_get_expr_type(ctx, expr.left);
+        let sl_elem = tc_slice_elem_type(base_type);
+        if str_len(sl_elem) > 0 {
+            let ptr_v = ir_alloc_val(ctx);
+            let ld_p = ir_emit(ctx, IR_OP_LOAD, ptr_v, base);
+            ld_p.offset = 0;
+            let c8 = ir_alloc_val(ctx);
+            let c8_i = ir_emit(ctx, IR_OP_CONST_INT, c8, 0);
+            c8_i.int_val = 8;
+            let off_v = ir_alloc_val(ctx);
+            let mul_i = ir_emit(ctx, IR_OP_BIN_OP, off_v, idx);
+            mul_i.src2 = c8;
+            mul_i.str_val = "*";
+            let addr_v = ir_alloc_val(ctx);
+            let add_i = ir_emit(ctx, IR_OP_BIN_OP, addr_v, ptr_v);
+            add_i.src2 = off_v;
+            add_i.str_val = "+";
+            let dest = ir_alloc_val(ctx);
+            let ld_e = ir_emit(ctx, IR_OP_LOAD, dest, addr_v);
+            ld_e.offset = 0;
+            ld_e.type_kind = ir_type_kind(ctx, sl_elem);
+            return dest;
+        }
         let dest = ir_alloc_val(ctx);
         let inst = ir_emit(ctx, IR_OP_LOAD_INDEX, dest, base);
         inst.src2 = idx;
-        let base_type = ir_get_expr_type(ctx, expr.left);
-        if str_eq(base_type, "array") || str_eq(base_type, "[i64]") || str_eq(base_type, "raw i64") {
+        if str_eq(base_type, "array") || str_eq(base_type, "[i64]") || str_eq(base_type, "raw i64") ||
+           str_eq(base_type, "raw f64") || str_eq(base_type, "raw f32") || str_eq(base_type, "raw string") {
             inst.int_val = 8;
         } else {
             inst.int_val = 1;
         }
+        return dest;
+    }
+
+    if expr.kind == AST_SLICE_EXPR {
+        let base_v = ir_build_expr(ctx, expr.left);
+        let base_t = ir_get_expr_type(ctx, expr.left);
+        let lo_v: i64 = 0;
+        if expr.right != nil {
+            lo_v = ir_build_expr(ctx, expr.right);
+        } else {
+            lo_v = ir_alloc_val(ctx);
+            ir_emit(ctx, IR_OP_CONST_INT, lo_v, 0);
+        }
+        if str_eq(base_t, "string") {
+            let hi_v: i64 = 0;
+            if expr.child != nil {
+                hi_v = ir_build_expr(ctx, expr.child);
+            } else {
+                hi_v = ir_alloc_val(ctx);
+                let lc = ir_emit(ctx, IR_OP_CALL, hi_v, base_v);
+                lc.str_val = "str_len";
+                lc.arg_count = 1;
+            }
+            let sl_len = ir_alloc_val(ctx);
+            let sub_i = ir_emit(ctx, IR_OP_BIN_OP, sl_len, hi_v);
+            sub_i.src2 = lo_v;
+            sub_i.str_val = "-";
+            let z0 = ir_alloc_val(ctx);
+            ir_emit(ctx, IR_OP_CONST_INT, z0, 0);
+            let lt_v = ir_alloc_val(ctx);
+            let lt_i = ir_emit(ctx, IR_OP_BIN_OP, lt_v, sl_len);
+            lt_i.src2 = z0;
+            lt_i.str_val = "<";
+            let ok_lbl = ir_new_label(ctx, ".L_sstr_ok_");
+            let br_i = ir_emit(ctx, IR_OP_BRANCH, 0, lt_v);
+            br_i.label = ok_lbl;
+            ir_emit(ctx, IR_OP_CONST_INT, sl_len, 0);
+            let ok_l = ir_emit(ctx, IR_OP_LABEL, 0, 0);
+            ok_l.label = ok_lbl;
+            let dest = ir_alloc_val(ctx);
+            let sc = ir_emit(ctx, IR_OP_CALL, dest, base_v);
+            sc.src2 = lo_v;
+            sc.offset = sl_len;
+            sc.str_val = "str_sub";
+            sc.arg_count = 3;
+            sc.type_kind = TYPE_STRING;
+            return dest;
+        }
+        let sl_elem = tc_slice_elem_type(base_t);
+        let base_ptr: i64 = base_v;
+        let hi_v: i64 = 0;
+        let res_type = base_t;
+        if str_len(sl_elem) > 0 {
+            base_ptr = ir_alloc_val(ctx);
+            let ld_p = ir_emit(ctx, IR_OP_LOAD, base_ptr, base_v);
+            ld_p.offset = 0;
+            if expr.child != nil {
+                hi_v = ir_build_expr(ctx, expr.child);
+            } else {
+                hi_v = ir_alloc_val(ctx);
+                let ld_l = ir_emit(ctx, IR_OP_LOAD, hi_v, base_v);
+                ld_l.offset = 8;
+            }
+        } else {
+            if str_len(base_t) > 4 && str_eq(str_sub(base_t, 0, 4), "raw ") {
+                res_type = str_concat("Slice__", str_sub(base_t, 4, str_len(base_t) - 4));
+            } else {
+                res_type = "Slice__i64";
+            }
+            if expr.child != nil {
+                hi_v = ir_build_expr(ctx, expr.child);
+            } else {
+                hi_v = lo_v;
+            }
+        }
+        let sl_len = ir_alloc_val(ctx);
+        let sub_i = ir_emit(ctx, IR_OP_BIN_OP, sl_len, hi_v);
+        sub_i.src2 = lo_v;
+        sub_i.str_val = "-";
+        let z0 = ir_alloc_val(ctx);
+        ir_emit(ctx, IR_OP_CONST_INT, z0, 0);
+        let lt_v = ir_alloc_val(ctx);
+        let lt_i = ir_emit(ctx, IR_OP_BIN_OP, lt_v, sl_len);
+        lt_i.src2 = z0;
+        lt_i.str_val = "<";
+        let ok_lbl = ir_new_label(ctx, ".L_sl_ok_");
+        let br_i = ir_emit(ctx, IR_OP_BRANCH, 0, lt_v);
+        br_i.label = ok_lbl;
+        ir_emit(ctx, IR_OP_CONST_INT, sl_len, 0);
+        let ok_l = ir_emit(ctx, IR_OP_LABEL, 0, 0);
+        ok_l.label = ok_lbl;
+
+        let c8 = ir_alloc_val(ctx);
+        let c8_i = ir_emit(ctx, IR_OP_CONST_INT, c8, 0);
+        c8_i.int_val = 8;
+        let byte_off = ir_alloc_val(ctx);
+        let mul_i = ir_emit(ctx, IR_OP_BIN_OP, byte_off, lo_v);
+        mul_i.src2 = c8;
+        mul_i.str_val = "*";
+        let new_ptr = ir_alloc_val(ctx);
+        let add_i = ir_emit(ctx, IR_OP_BIN_OP, new_ptr, base_ptr);
+        add_i.src2 = byte_off;
+        add_i.str_val = "+";
+
+        let ti = tc_find_type(ctx.tc, res_type);
+        let dest = ir_alloc_val(ctx);
+        let hdr = ir_emit(ctx, IR_OP_ALLOC_HEAP, dest, 0);
+        hdr.offset = 16;
+        if ti != nil { hdr.int_val = ti.type_id; }
+        hdr.type_is_ref = 1;
+        let st_p = ir_emit(ctx, IR_OP_STORE, dest, new_ptr);
+        st_p.offset = 0;
+        let st_l = ir_emit(ctx, IR_OP_STORE, dest, sl_len);
+        st_l.offset = 8;
+        return dest;
+    }
+
+    if expr.kind == AST_TRY_EXPR {
+        let val = ir_build_expr(ctx, expr.left);
+        let inner_t = ir_get_expr_type(ctx, expr.left);
+        let tag_v = ir_alloc_val(ctx);
+        let ld_t = ir_emit(ctx, IR_OP_LOAD, tag_v, val);
+        ld_t.offset = 0;
+
+        let ok_lbl = ir_new_label(ctx, ".L_try_ok_");
+        let ret_ti = tc_find_type(ctx.tc, ctx.cur_fn_ret_type);
+        if tc_is_option_type(inner_t) {
+            let some_tag: i64 = 1;
+            let none_tag: i64 = 0;
+            let in_ti = tc_find_type(ctx.tc, inner_t);
+            if in_ti != nil {
+                some_tag = tc_get_field_offset(in_ti, "Some");
+                none_tag = tc_get_field_offset(in_ti, "None");
+            }
+            let st_c = ir_alloc_val(ctx);
+            let st_ci = ir_emit(ctx, IR_OP_CONST_INT, st_c, 0);
+            st_ci.int_val = some_tag;
+            let is_none = ir_alloc_val(ctx);
+            let ne_i = ir_emit(ctx, IR_OP_BIN_OP, is_none, tag_v);
+            ne_i.src2 = st_c;
+            ne_i.str_val = "!=";
+            let br_ok = ir_emit(ctx, IR_OP_BRANCH, 0, is_none);
+            br_ok.label = ok_lbl;
+            // Early return Option.None of enclosing return type
+            let err_obj = ir_alloc_val(ctx);
+            let alloc_e = ir_emit(ctx, IR_OP_ALLOC_HEAP, err_obj, 0);
+            alloc_e.offset = 64;
+            if ret_ti != nil {
+                alloc_e.offset = ret_ti.size;
+                alloc_e.int_val = ret_ti.type_id;
+            }
+            let nt_c = ir_alloc_val(ctx);
+            let nt_ci = ir_emit(ctx, IR_OP_CONST_INT, nt_c, 0);
+            nt_ci.int_val = none_tag;
+            let st_nt = ir_emit(ctx, IR_OP_STORE, err_obj, nt_c);
+            st_nt.offset = 0;
+            let ret_i = ir_emit(ctx, IR_OP_RETURN, 0, err_obj);
+            if ctx.cur_fn != nil { ret_i.type_kind = ctx.cur_fn.ret_type_kind; }
+            let ok_l = ir_emit(ctx, IR_OP_LABEL, 0, 0);
+            ok_l.label = ok_lbl;
+            let ok_t = str_sub(inner_t, 8, str_len(inner_t) - 8);
+            let dest = ir_alloc_val(ctx);
+            let ld_v = ir_emit(ctx, IR_OP_LOAD, dest, val);
+            ld_v.offset = 8;
+            ld_v.type_kind = ir_type_kind(ctx, ok_t);
+            return dest;
+        }
+        // Result<T, E>
+        let ok_tag: i64 = 0;
+        let err_tag: i64 = 1;
+        let in_ti = tc_find_type(ctx.tc, inner_t);
+        if in_ti != nil {
+            ok_tag = tc_get_field_offset(in_ti, "Ok");
+            err_tag = tc_get_field_offset(in_ti, "Err");
+        }
+        let ot_c = ir_alloc_val(ctx);
+        let ot_ci = ir_emit(ctx, IR_OP_CONST_INT, ot_c, 0);
+        ot_ci.int_val = ok_tag;
+        let is_err = ir_alloc_val(ctx);
+        let ne_i = ir_emit(ctx, IR_OP_BIN_OP, is_err, tag_v);
+        ne_i.src2 = ot_c;
+        ne_i.str_val = "!=";
+        let br_ok = ir_emit(ctx, IR_OP_BRANCH, 0, is_err);
+        br_ok.label = ok_lbl;
+        // Early return Result.Err(err_payload)
+        let err_payload = ir_alloc_val(ctx);
+        let ld_ep = ir_emit(ctx, IR_OP_LOAD, err_payload, val);
+        ld_ep.offset = 8;
+        let err_obj = ir_alloc_val(ctx);
+        let alloc_e = ir_emit(ctx, IR_OP_ALLOC_HEAP, err_obj, 0);
+        alloc_e.offset = 64;
+        if ret_ti != nil {
+            alloc_e.offset = ret_ti.size;
+            alloc_e.int_val = ret_ti.type_id;
+        }
+        let et_c = ir_alloc_val(ctx);
+        let et_ci = ir_emit(ctx, IR_OP_CONST_INT, et_c, 0);
+        et_ci.int_val = err_tag;
+        let st_et = ir_emit(ctx, IR_OP_STORE, err_obj, et_c);
+        st_et.offset = 0;
+        let st_ep = ir_emit(ctx, IR_OP_STORE, err_obj, err_payload);
+        st_ep.offset = 8;
+        let ret_i = ir_emit(ctx, IR_OP_RETURN, 0, err_obj);
+        if ctx.cur_fn != nil { ret_i.type_kind = ctx.cur_fn.ret_type_kind; }
+        let ok_l = ir_emit(ctx, IR_OP_LABEL, 0, 0);
+        ok_l.label = ok_lbl;
+        let ok_t = tc_result_ok_type(inner_t);
+        let dest = ir_alloc_val(ctx);
+        let ld_v = ir_emit(ctx, IR_OP_LOAD, dest, val);
+        ld_v.offset = 8;
+        ld_v.type_kind = ir_type_kind(ctx, ok_t);
         return dest;
     }
 
@@ -1093,13 +1482,35 @@ fn ir_build_stmt_inner(ctx: IRContext, stmt: ASTNode) {
         } else if stmt.left.kind == AST_INDEX {
             let base = ir_build_expr(ctx, stmt.left.left);
             let idx = ir_build_expr(ctx, stmt.left.right);
-            let inst = ir_emit(ctx, IR_OP_STORE_INDEX, base, rhs);
-            inst.src2 = idx;
             let base_type = ir_get_expr_type(ctx, stmt.left.left);
-            if str_eq(base_type, "array") || str_eq(base_type, "[i64]") || str_eq(base_type, "raw i64") {
-                inst.int_val = 8;
+            let sl_elem = tc_slice_elem_type(base_type);
+            if str_len(sl_elem) > 0 {
+                let ptr_v = ir_alloc_val(ctx);
+                let ld_p = ir_emit(ctx, IR_OP_LOAD, ptr_v, base);
+                ld_p.offset = 0;
+                let c8 = ir_alloc_val(ctx);
+                let c8_i = ir_emit(ctx, IR_OP_CONST_INT, c8, 0);
+                c8_i.int_val = 8;
+                let off_v = ir_alloc_val(ctx);
+                let mul_i = ir_emit(ctx, IR_OP_BIN_OP, off_v, idx);
+                mul_i.src2 = c8;
+                mul_i.str_val = "*";
+                let addr_v = ir_alloc_val(ctx);
+                let add_i = ir_emit(ctx, IR_OP_BIN_OP, addr_v, ptr_v);
+                add_i.src2 = off_v;
+                add_i.str_val = "+";
+                let st_e = ir_emit(ctx, IR_OP_STORE, addr_v, rhs);
+                st_e.offset = 0;
+                st_e.type_kind = ir_type_kind(ctx, sl_elem);
             } else {
-                inst.int_val = 1;
+                let inst = ir_emit(ctx, IR_OP_STORE_INDEX, base, rhs);
+                inst.src2 = idx;
+                if str_eq(base_type, "array") || str_eq(base_type, "[i64]") || str_eq(base_type, "raw i64") ||
+                   str_eq(base_type, "raw f64") || str_eq(base_type, "raw f32") || str_eq(base_type, "raw string") {
+                    inst.int_val = 8;
+                } else {
+                    inst.int_val = 1;
+                }
             }
         }
         return;
@@ -1155,12 +1566,24 @@ fn ir_build_stmt_inner(ctx: IRContext, stmt: ASTNode) {
         let arm = stmt.child;
         while arm != nil {
             if arm.int_val == 1 { // wildcard
-                ir_build_block(ctx, arm.right);
-                let j_inst = ir_emit(ctx, IR_OP_JUMP, 0, 0);
-                j_inst.label = end_lbl;
-                arm = nil;
+                if arm.child != nil {
+                    let next_lbl = ir_new_label(ctx, ".L_nextarm_");
+                    let g_val = ir_build_expr(ctx, arm.child);
+                    let gb = ir_emit(ctx, IR_OP_BRANCH, 0, g_val);
+                    gb.label = next_lbl;
+                    ir_build_block(ctx, arm.right);
+                    let j_inst = ir_emit(ctx, IR_OP_JUMP, 0, 0);
+                    j_inst.label = end_lbl;
+                    let lbl_inst = ir_emit(ctx, IR_OP_LABEL, 0, 0);
+                    lbl_inst.label = next_lbl;
+                    arm = arm.next;
+                } else {
+                    ir_build_block(ctx, arm.right);
+                    let j_inst = ir_emit(ctx, IR_OP_JUMP, 0, 0);
+                    j_inst.label = end_lbl;
+                    arm = nil;
+                }
             } else {
-                let arm_lbl = ir_new_label(ctx, ".L_arm_");
                 let next_lbl = ir_new_label(ctx, ".L_nextarm_");
                 let exp_tag = ir_alloc_val(ctx);
                 let ti = tc_find_type(ctx.tc, arm.type_name);
@@ -1178,25 +1601,35 @@ fn ir_build_stmt_inner(ctx: IRContext, stmt: ASTNode) {
                 b_inst.label = next_lbl;
 
                 // Bindings
+                let saved_locals = ctx.locals;
                 let b_var = arm.left;
                 let b_idx: i64 = 0;
-                let b_type = "i64";
+                let all_ft = "";
                 if ti != nil {
-                    let ft = tc_get_field_type(ti, arm.str_val);
-                    if str_len(ft) > 0 {
-                        b_type = ft;
-                    }
+                    all_ft = tc_get_field_type(ti, arm.str_val);
                 }
                 while b_var != nil {
-                    let b_val = ir_alloc_val(ctx);
-                    let ld = ir_emit(ctx, IR_OP_LOAD, b_val, target_val);
-                    ld.offset = 8 + b_idx * 8;
-                    ir_set_local(ctx, b_var.str_val, b_val, 0, b_type);
+                    if !str_eq(b_var.str_val, "_") {
+                        let b_type = tc_split_nth_csv(all_ft, b_idx);
+                        if str_len(b_type) == 0 { b_type = "i64"; }
+                        let b_val = ir_alloc_val(ctx);
+                        let ld = ir_emit(ctx, IR_OP_LOAD, b_val, target_val);
+                        ld.offset = 8 + b_idx * 8;
+                        ld.type_kind = ir_type_kind(ctx, b_type);
+                        ir_set_local(ctx, b_var.str_val, b_val, 0, b_type);
+                    }
                     b_idx = b_idx + 1;
                     b_var = b_var.next;
                 }
 
+                if arm.child != nil {
+                    let g_val = ir_build_expr(ctx, arm.child);
+                    let gb = ir_emit(ctx, IR_OP_BRANCH, 0, g_val);
+                    gb.label = next_lbl;
+                }
+
                 ir_build_block(ctx, arm.right);
+                ctx.locals = saved_locals;
                 let j_inst = ir_emit(ctx, IR_OP_JUMP, 0, 0);
                 j_inst.label = end_lbl;
 
@@ -1254,6 +1687,7 @@ fn ir_build_function(ctx: IRContext, fn_decl: ASTNode) {
         param_extra_float_mask: 0
     };
     ctx.cur_fn = fn_obj;
+    ctx.cur_fn_ret_type = fn_decl.type_name;
     ctx.val_seq = 1;
     ctx.locals = nil;
 

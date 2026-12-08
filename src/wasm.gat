@@ -760,6 +760,29 @@ fn wasm_emit_single_inst(wctx: WasmCtx, bb: ByteBuffer, inst: IRInst) {
                 wasm_emit_set_dest(bb, inst.dest);
             }
         }
+    } else if op == 27 { // IR_OP_CLOSURE_ENV
+        bb_write_u8(bb, 0x23); // global.get 1 ($closure_env)
+        wasm_write_u32_leb(bb, 1);
+        wasm_emit_set_dest(bb, inst.dest);
+    } else if op == 28 { // IR_OP_MAKE_CLOSURE
+        bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 16);
+        bb_write_u8(bb, 0x10); wasm_write_u32_leb(bb, wctx.alloc_fn_idx);
+        wasm_emit_set_dest(bb, inst.dest);
+        // [dest + 0] = src1 (fn table idx)
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.dest));
+        bb_write_u8(bb, 0xA7);
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        bb_write_u8(bb, 0x37); wasm_write_u32_leb(bb, 3); wasm_write_u32_leb(bb, 0);
+        // [dest + 8] = src2 (env ptr)
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.dest));
+        bb_write_u8(bb, 0xA7);
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src2));
+        bb_write_u8(bb, 0x37); wasm_write_u32_leb(bb, 3); wasm_write_u32_leb(bb, 8);
+        // tag with +4294967296 (2^32)
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.dest));
+        bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 4294967296);
+        bb_write_u8(bb, 0x7C); // i64.add
+        wasm_emit_set_dest(bb, inst.dest);
     } else if op == 22 { // IR_OP_CALL_INDIRECT
         if inst.arg_count >= 1 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src2)); }
         if inst.arg_count >= 2 { bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.offset)); }
@@ -768,8 +791,27 @@ fn wasm_emit_single_inst(wctx: WasmCtx, bb: ByteBuffer, inst: IRInst) {
         let t_idx = inst.arg_count;
         if t_idx < 0 { t_idx = 0; }
         if t_idx > 4 { t_idx = 4; }
-        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1)); // fn index
-        bb_write_u8(bb, 0xA7); // i32.wrap_i64
+        // Check if tagged closure (>= 2^32)
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 4294967296);
+        bb_write_u8(bb, 0x5A); // i64.ge_u
+        bb_write_u8(bb, 0x04); bb_write_u8(bb, 0x7F); // if (result i32)
+        // global.set 1 = i64.load(i32.wrap_i64(src1), offset=8)
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        bb_write_u8(bb, 0xA7);
+        bb_write_u8(bb, 0x29); wasm_write_u32_leb(bb, 3); wasm_write_u32_leb(bb, 8);
+        bb_write_u8(bb, 0x24); wasm_write_u32_leb(bb, 1); // global.set 1
+        // result = i32.wrap_i64(i64.load(i32.wrap_i64(src1), offset=0))
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        bb_write_u8(bb, 0xA7);
+        bb_write_u8(bb, 0x29); wasm_write_u32_leb(bb, 3); wasm_write_u32_leb(bb, 0);
+        bb_write_u8(bb, 0xA7);
+        bb_write_u8(bb, 0x05); // else
+        bb_write_u8(bb, 0x42); wasm_write_i64_leb(bb, 0);
+        bb_write_u8(bb, 0x24); wasm_write_u32_leb(bb, 1); // global.set 1
+        bb_write_u8(bb, 0x20); wasm_write_u32_leb(bb, wasm_local_idx(inst.src1));
+        bb_write_u8(bb, 0xA7);
+        bb_write_u8(bb, 0x0B); // end
         bb_write_u8(bb, 0x11); // call_indirect
         wasm_write_u32_leb(bb, t_idx);
         wasm_write_u32_leb(bb, 0); // table 0
@@ -1351,6 +1393,9 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
                 has_alloc = true;
             } else if inst.op == 21 || inst.op == 22 { // IR_OP_CONST_FN / IR_OP_CALL_INDIRECT
                 has_indirect = true;
+            } else if inst.op == 28 { // IR_OP_MAKE_CLOSURE
+                has_alloc = true;
+                has_indirect = true;
             }
             inst = inst.next;
         }
@@ -1525,13 +1570,18 @@ fn wasm_build_module(ir_ctx: IRContext, out_path: string) -> bool {
     wasm_write_u32_leb(sec_mem, max_pages);
     wasm_write_section(out, 5, sec_mem);
 
-    // 7. Section 6: Global Section (mutable i32 global 0 = __heap_ptr)
+    // 7. Section 6: Global Section (global 0 = __heap_ptr i32, global 1 = __closure_env i64)
     let sec_global = bb_new(64);
-    wasm_write_u32_leb(sec_global, 1);
+    wasm_write_u32_leb(sec_global, 2);
     bb_write_u8(sec_global, 0x7F); // i32
     bb_write_u8(sec_global, 0x01); // mutable
     bb_write_u8(sec_global, 0x41); // i32.const
     wasm_write_i64_leb(sec_global, heap_init);
+    bb_write_u8(sec_global, 0x0B); // end
+    bb_write_u8(sec_global, 0x7E); // i64
+    bb_write_u8(sec_global, 0x01); // mutable
+    bb_write_u8(sec_global, 0x42); // i64.const 0
+    wasm_write_i64_leb(sec_global, 0);
     bb_write_u8(sec_global, 0x0B); // end
     wasm_write_section(out, 6, sec_global);
 

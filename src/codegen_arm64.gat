@@ -3205,9 +3205,30 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
             if inst.dest != 0 {
                 cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
             }
+        } else if inst.op == 27 { // IR_OP_CLOSURE_ENV
+            if inst.dest != 0 {
+                cg_a64_store_local_ra(cg, A64_X9, inst.dest, ra);
+            }
+        } else if inst.op == 28 { // IR_OP_MAKE_CLOSURE
+            a64_mov_imm(cg.code, A64_X0, 16);
+            cg_arm64_call_sym(cg, "__gat_alloc_mem");
+            cg_a64_load_local_ra(cg, A64_X9, inst.src1, ra);
+            a64_str_imm(cg.code, A64_X9, A64_X0, 0);
+            cg_a64_load_local_ra(cg, A64_X9, inst.src2, ra);
+            a64_str_imm(cg.code, A64_X9, A64_X0, 8);
+            a64_add_imm(cg.code, A64_X0, A64_X0, 1);
+            if inst.dest != 0 {
+                cg_a64_store_local_ra(cg, A64_X0, inst.dest, ra);
+            }
         } else if inst.op == IR_OP_CALL_INDIRECT {
             let ci_stk = cg_a64_emit_call_args(cg, inst, true, ra);
             cg_a64_load_local_ra(cg, A64_X8, inst.src1, ra);
+            a64_mov_imm(cg.code, A64_X9, 0);
+            // TBZ X8, #0, +4 insns (skip untag if plain fn ptr)
+            bb_write_u32(cg.code, 905969800);
+            a64_sub_imm(cg.code, A64_X9, A64_X8, 1);
+            a64_ldr_imm(cg.code, A64_X8, A64_X9, 0);
+            a64_ldr_imm(cg.code, A64_X9, A64_X9, 8);
             a64_blr(cg.code, A64_X8);
             if ci_stk > 0 {
                 if ci_stk <= 4095 {

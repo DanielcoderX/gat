@@ -1,0 +1,241 @@
+// ============================================================================
+// examples/test_v13_ergonomics.gat - Language Ergonomics Suite
+//   Traits, Capturing Closures, ? Error Prop, Slices ([]T), Match Guards & Destructuring
+// ============================================================================
+
+import "std/option.gat";
+import "std/result.gat";
+
+struct Point {
+    x: i64;
+    y: i64;
+}
+
+class Dog {
+    id: i64;
+}
+
+enum Shape {
+    Circle(i64),
+    Rect(i64, i64)
+}
+
+trait Describable {
+    fn tag(self) -> i64;
+    fn score(self, mult: i64) -> i64 {
+        return self.tag() * mult;
+    }
+}
+
+impl Point {
+    fn sum(self) -> i64 {
+        return self.x + self.y;
+    }
+}
+
+impl Describable for Point {
+    fn tag(self) -> i64 {
+        return self.x + self.y;
+    }
+}
+
+impl Describable for Dog {
+    fn tag(self) -> i64 {
+        return self.id * 10;
+    }
+}
+
+fn double_score<T: Describable>(item: T) -> i64 {
+    return item.score(2);
+}
+
+fn call_dyn(d: Describable) -> i64 {
+    return d.score(3);
+}
+
+fn sum_slice(xs: []i64) -> i64 {
+    let total: i64 = 0;
+    for v in xs {
+        total = total + v;
+    }
+    return total;
+}
+
+fn make_nums() -> []i64 {
+    let s: []i64 = [5, 10, 15, 20];
+    return s;
+}
+
+fn safe_div(a: i64, b: i64) -> Result<i64, string> {
+    if b == 0 {
+        return Result.Err("div0");
+    }
+    return Result.Ok(a / b);
+}
+
+fn compute_res(a: i64, b: i64, c: i64) -> Result<i64, string> {
+    let x = safe_div(a, b)?;
+    let y = safe_div(x, c)?;
+    return Result.Ok(y + 1);
+}
+
+fn compute_res_str(a: i64, b: i64) -> Result<string, string> {
+    let x = safe_div(a, b)?;
+    return Result.Ok(str_from_int(x));
+}
+
+fn opt_pos(v: i64) -> Option<i64> {
+    if v < 0 {
+        return Option.None;
+    }
+    return Option.Some(v);
+}
+
+fn compute_opt(a: i64, b: i64) -> Option<i64> {
+    let x = opt_pos(a)?;
+    let y = opt_pos(b)?;
+    return Option.Some(x * 10 + y);
+}
+
+fn make_adder(base: i64) -> fn(i64) -> i64 {
+    return |x: i64| -> i64 { return x + base; };
+}
+
+fn main() -> i64 {
+    let fails: i64 = 0;
+
+    // 1. Slices ([]T)
+    let nums = make_nums();
+    if nums.len != 4 { fails = fails + 1; }
+    if sum_slice(nums) != 50 { fails = fails + 1; }
+    let mid = nums[1..3];
+    if mid.len != 2 || mid[0] != 10 || mid[1] != 15 { fails = fails + 1; }
+    mid[0] = 99;
+    if nums[1] != 99 { fails = fails + 1; }
+    let head = nums[..2];
+    let tail = nums[2..];
+    if head.len != 2 || head[1] != 99 { fails = fails + 1; }
+    if tail.len != 2 || tail[1] != 20 { fails = fails + 1; }
+
+    let fs: []f64 = [1.5, 2.5, 3.0];
+    if fs[0] + fs[1] != 4.0 { fails = fails + 1; }
+
+    let greeting = "hello world";
+    if !str_eq(greeting[0..5], "hello") { fails = fails + 1; }
+    if !str_eq(greeting[6..], "world") { fails = fails + 1; }
+
+    // 2. Match guards & destructuring
+    let p = new Point { x: 3, y: 4 };
+    let Point { x, y: py } = p;
+    if x != 3 || py != 4 { fails = fails + 1; }
+
+    let m1: i64 = 0;
+    match p {
+        Point { x: 0, y } => m1 = 100,
+        Point { x: px, y: qy } if px + qy == 7 => { m1 = px * 10 + qy; },
+        _ => m1 = 999
+    }
+    if m1 != 34 { fails = fails + 1; }
+
+    let m2: i64 = 0;
+    let n: i64 = 15;
+    match n {
+        0 => m2 = 1,
+        v if v > 10 => m2 = v * 2,
+        _ => m2 = 3
+    }
+    if m2 != 30 { fails = fails + 1; }
+
+    let m3: i64 = 0;
+    let opt42: Option<i64> = Option.Some(42);
+    match opt42 {
+        Option.Some(42) => m3 = 777,
+        Option.Some(v) if v > 10 => m3 = v,
+        Option.None => m3 = 0
+    }
+    if m3 != 777 { fails = fails + 1; }
+
+    let m4: i64 = 0;
+    let opt20: Option<i64> = Option.Some(20);
+    match opt20 {
+        Option.Some(42) => m4 = 1,
+        Option.Some(v) if v > 10 => m4 = v + 5,
+        _ => m4 = 0
+    }
+    if m4 != 25 { fails = fails + 1; }
+
+    let m5: i64 = 0;
+    let sh = Shape.Rect(6, 7);
+    match sh {
+        Shape.Circle(r) => m5 = r,
+        Shape.Rect(w, _) if w == 6 => m5 = w * 10,
+        _ => m5 = 0
+    }
+    if m5 != 60 { fails = fails + 1; }
+
+    // 3. ? error propagation
+    let r_ok = compute_res(100, 5, 2);
+    if !result_is_ok(r_ok) || result_unwrap(r_ok) != 11 { fails = fails + 1; }
+    let r_err = compute_res(100, 0, 2);
+    if !result_is_err(r_err) { fails = fails + 1; }
+
+    let rs_ok = compute_res_str(42, 6);
+    if !result_is_ok(rs_ok) || !str_eq(result_unwrap(rs_ok), "7") { fails = fails + 1; }
+    let rs_err = compute_res_str(42, 0);
+    if !result_is_err(rs_err) { fails = fails + 1; }
+
+    let o_ok = compute_opt(4, 2);
+    if !option_is_some(o_ok) || option_unwrap(o_ok) != 42 { fails = fails + 1; }
+    let o_none = compute_opt(4, -1);
+    if !option_is_none(o_none) { fails = fails + 1; }
+
+    // 4. Traits, impls, default methods, generic bounds, dyn Trait
+    if p.sum() != 7 { fails = fails + 1; }
+    let dog = new Dog { id: 5 };
+    if double_score(p) != 14 { fails = fails + 1; }
+    if double_score(dog) != 100 { fails = fails + 1; }
+    let d1: Describable = dog;
+    let d2: dyn Describable = p;
+    if d1.tag() != 50 || d1.score(2) != 100 { fails = fails + 1; }
+    if d2.tag() != 7 || d2.score(4) != 28 { fails = fails + 1; }
+    if call_dyn(dog) != 150 || call_dyn(p) != 21 { fails = fails + 1; }
+    let items: []Describable = [dog, p];
+    let tsum: i64 = 0;
+    for item in items {
+        tsum = tsum + item.tag();
+    }
+    if tsum != 57 { fails = fails + 1; }
+
+    // 5. Capturing closures
+    let dbl = |v: i64| v * 2;
+    if dbl(21) != 42 { fails = fails + 1; }
+
+    let k: i64 = 10;
+    let add_k = |v: i64| v + k;
+    if add_k(32) != 42 { fails = fails + 1; }
+
+    let adder = make_adder(100);
+    if adder(23) != 123 { fails = fails + 1; }
+    if make_adder(10)(32) != 42 { fails = fails + 1; }
+
+    let count: i64 = 0;
+    let inc = || -> i64 {
+        count = count + 1;
+        return count;
+    };
+    let c1 = inc();
+    let c2 = inc();
+    let c3 = inc();
+    if c1 != 1 || c2 != 2 || c3 != 3 || count != 3 { fails = fails + 1; }
+
+    let bonus: i64 = 5;
+    let mapped = option_map(Option.Some(37), |v: i64| -> i64 { return v + bonus; });
+    if !option_is_some(mapped) || option_unwrap(mapped) != 42 { fails = fails + 1; }
+
+    if fails == 0 {
+        print("ERGONOMICS PASS\n");
+    } else {
+        print("ERGONOMICS FAIL: ", fails, "\n");
+    }
+    return fails;
+}

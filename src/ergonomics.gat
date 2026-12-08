@@ -1,0 +1,1615 @@
+// ============================================================================
+// src/ergonomics.gat - Language Ergonomics Desugaring
+//   - Slices ([]T -> Slice<T>)
+//   - Destructuring let (let Point { x, y: py } = p;)
+//   - Match guards & destructuring (enum literals, structs, literals, vars)
+//   - Traits, impls, default methods, trait objects (dyn Trait), trait bounds
+//   - Capturing closures (|x| expr, || {}, fn() {}, mutable shared captures)
+// ============================================================================
+
+class ErgCtx {
+    prog: ASTNode;
+    seq: i64;
+    trait_names: DesugarSym;
+    traits_head: ASTNode;
+}
+
+fn erg_new_ctx(prog: ASTNode) -> ErgCtx {
+    return new ErgCtx {
+        prog: prog,
+        seq: 1,
+        trait_names: nil,
+        traits_head: nil
+    };
+}
+
+fn erg_next_id(ctx: ErgCtx) -> string {
+    let id = ctx.seq;
+    ctx.seq = ctx.seq + 1;
+    return str_from_int(id);
+}
+
+fn erg_emit_err(prog: ASTNode, msg: string, line: i64, col: i64) {
+    let e = desugar_new_node(AST_COMPILE_ERR);
+    e.str_val = msg;
+    e.line = line;
+    e.col = col;
+    desugar_append_decl(prog, e);
+}
+
+fn erg_is_builtin_or_global(prog: ASTNode, name: string) -> bool {
+    if str_eq(name, "nil") || str_eq(name, "true") || str_eq(name, "false") || str_eq(name, "_") {
+        return true;
+    }
+    if tc_is_builtin(name) { return true; }
+    if get_const_val(name) != (0 - 999999) { return true; }
+    if desugar_find_fn(prog, name) != nil { return true; }
+    if desugar_find_global(prog, name) != nil { return true; }
+    if desugar_find_template(prog, name) != nil { return true; }
+    if desugar_is_enum(prog, name) { return true; }
+    return false;
+}
+
+fn erg_is_ref_type(prog: ASTNode, t_name: string) -> bool {
+    if str_len(tc_slice_elem_type(t_name)) > 0 { return true; }
+    if str_starts_with_prefix(t_name, "__TraitObj_") { return true; }
+    if str_starts_with_prefix(t_name, "__Cell_") { return true; }
+    if str_starts_with_prefix(t_name, "__Boxed_") { return true; }
+    let d = prog.child;
+    while d != nil {
+        if str_eq(d.str_val, t_name) {
+            if d.kind == AST_CLASS_DECL || d.kind == AST_ENUM_DECL {
+                return true;
+            }
+            return false;
+        }
+        d = d.next;
+    }
+    return false;
+}
+
+// ----------------------------------------------------------------------------
+// 1. Slice<T> Template Injection
+// ----------------------------------------------------------------------------
+
+fn erg_inject_slice_template(prog: ASTNode) {
+    if desugar_has_decl(prog, "Slice") { return; }
+    let f_len = desugar_new_node(AST_FIELD_DECL);
+    f_len.str_val = "len";
+    f_len.type_name = "i64";
+    let f_ptr = desugar_new_node(AST_FIELD_DECL);
+    f_ptr.str_val = "ptr";
+    f_ptr.type_name = "raw T";
+    f_ptr.next = f_len;
+    let sl = desugar_new_node(AST_CLASS_DECL);
+    sl.str_val = "Slice";
+    sl.type_name = "T";
+    sl.left = f_ptr;
+    desugar_prepend_decl(prog, sl);
+}
+
+// ----------------------------------------------------------------------------
+// 2. Traits, Impls, Default Methods, Trait Objects, Trait Bounds
+// ----------------------------------------------------------------------------
+
+fn erg_find_trait(ctx: ErgCtx, name: string) -> ASTNode {
+    let cur = ctx.traits_head;
+    while cur != nil {
+        if str_eq(cur.str_val, name) { return cur; }
+        cur = cur.next;
+    }
+    return nil;
+}
+
+fn erg_is_trait_name(ctx: ErgCtx, name: string) -> bool {
+    return desugar_sym_has(ctx.trait_names, name);
+}
+
+fn erg_trait_obj_name(trait_name: string) -> string {
+    return str_concat("__TraitObj_", trait_name);
+}
+
+fn erg_trait_from_obj_name(t_name: string) -> string {
+    if str_len(t_name) > 11 {
+        if str_eq(str_sub(t_name, 0, 11), "__TraitObj_") {
+            return str_sub(t_name, 11, str_len(t_name) - 11);
+        }
+    }
+    return "";
+}
+
+fn erg_rewrite_type_for_traits(ctx: ErgCtx, t_name: string) -> string {
+    if str_len(t_name) == 0 { return t_name; }
+    if erg_is_trait_name(ctx, t_name) {
+        return erg_trait_obj_name(t_name);
+    }
+    let sl = tc_slice_elem_type(t_name);
+    if str_len(sl) > 0 {
+        let rsl = erg_rewrite_type_for_traits(ctx, sl);
+        if !str_eq(rsl, sl) {
+            return str_concat("Slice__", rsl);
+        }
+    }
+    if str_starts_with_prefix(t_name, "raw ") {
+        let inner = str_sub(t_name, 4, str_len(t_name) - 4);
+        let ri = erg_rewrite_type_for_traits(ctx, inner);
+        if !str_eq(ri, inner) { return str_concat("raw ", ri); }
+    }
+    if str_starts_with_prefix(t_name, "weak ") {
+        let inner = str_sub(t_name, 5, str_len(t_name) - 5);
+        let ri = erg_rewrite_type_for_traits(ctx, inner);
+        if !str_eq(ri, inner) { return str_concat("weak ", ri); }
+    }
+    return t_name;
+}
+
+fn erg_rewrite_ast_trait_types(ctx: ErgCtx, node: ASTNode) {
+    if node == nil { return; }
+    // Don't rewrite trait bounds stored in generic type param node
+    if node.kind != AST_PARAM || str_len(node.type_name) > 0 {
+        if str_len(node.type_name) > 0 {
+            node.type_name = erg_rewrite_type_for_traits(ctx, node.type_name);
+        }
+    }
+    // Skip rewriting node.child on AST_FN_DECL / AST_ASYNC_FN_DECL (generic tp_node holds trait bounds!)
+    if node.kind == AST_FN_DECL || node.kind == AST_ASYNC_FN_DECL {
+        erg_rewrite_ast_trait_types(ctx, node.left);
+        erg_rewrite_ast_trait_types(ctx, node.right);
+        return;
+    }
+    erg_rewrite_ast_trait_types(ctx, node.left);
+    erg_rewrite_ast_trait_types(ctx, node.right);
+    erg_rewrite_ast_trait_types(ctx, node.child);
+    erg_rewrite_ast_trait_types(ctx, node.next);
+}
+
+fn erg_method_vt_sig(m: ASTNode) -> string {
+    let sig = "fn(raw i8";
+    let p = m.left;
+    while p != nil {
+        if !str_eq(p.str_val, "self") {
+            let pt = p.type_name;
+            if str_len(pt) == 0 { pt = "i64"; }
+            sig = str_concat(sig, ",");
+            sig = str_concat(sig, pt);
+        }
+        p = p.next;
+    }
+    let rt = m.type_name;
+    if str_len(rt) == 0 { rt = "void"; }
+    sig = str_concat(sig, ")->");
+    sig = str_concat(sig, rt);
+    return sig;
+}
+
+fn erg_emit_trait_obj_class(ctx: ErgCtx, tr: ASTNode) {
+    let obj_name = erg_trait_obj_name(tr.str_val);
+    if desugar_has_decl(ctx.prog, obj_name) { return; }
+
+    let f_head = desugar_new_node(AST_FIELD_DECL);
+    f_head.str_val = "__data";
+    f_head.type_name = "raw i8";
+    let f_tail = f_head;
+
+    let m = tr.child;
+    while m != nil {
+        let vf = desugar_new_node(AST_FIELD_DECL);
+        vf.str_val = str_concat("__vt_", m.str_val);
+        vf.type_name = erg_method_vt_sig(m);
+        f_tail.next = vf;
+        f_tail = vf;
+        m = m.next;
+    }
+
+    let cls = desugar_new_node(AST_CLASS_DECL);
+    cls.str_val = obj_name;
+    cls.left = f_head;
+    desugar_append_decl(ctx.prog, cls);
+
+    // Emit dispatch methods: __TraitObj_<Tr>__method__<m>(self, ...)
+    m = tr.child;
+    while m != nil {
+        let m_fn_name = str_concat(obj_name, str_concat("__method__", m.str_val));
+        let p_self = desugar_new_node(AST_PARAM);
+        p_self.str_val = "self";
+        p_self.type_name = obj_name;
+        let p_tail = p_self;
+
+        // Build call args: self.__data, p1, p2, ...
+        let arg_data = desugar_make_member(desugar_make_ident("self"), "__data");
+        let arg_tail = arg_data;
+
+        let mp = m.left;
+        while mp != nil {
+            if !str_eq(mp.str_val, "self") {
+                let np = desugar_new_node(AST_PARAM);
+                np.str_val = mp.str_val;
+                np.type_name = mp.type_name;
+                p_tail.next = np;
+                p_tail = np;
+
+                let na = desugar_make_ident(mp.str_val);
+                arg_tail.next = na;
+                arg_tail = na;
+            }
+            mp = mp.next;
+        }
+
+        // let __f = self.__vt_<m>;
+        let let_f = desugar_make_let("__f", erg_method_vt_sig(m),
+            desugar_make_member(desugar_make_ident("self"), str_concat("__vt_", m.str_val)));
+        let call_f = desugar_new_node(AST_CALL);
+        call_f.str_val = "__f";
+        call_f.child = arg_data;
+
+        let rt = m.type_name;
+        if str_len(rt) == 0 { rt = "void"; }
+        let s2: ASTNode = nil;
+        if str_eq(rt, "void") {
+            s2 = desugar_new_node(AST_EXPR_STMT);
+            s2.left = call_f;
+        } else {
+            s2 = desugar_new_node(AST_RETURN_STMT);
+            s2.left = call_f;
+        }
+        let_f.next = s2;
+
+        let disp_fn = desugar_new_node(AST_FN_DECL);
+        disp_fn.str_val = m_fn_name;
+        disp_fn.type_name = rt;
+        disp_fn.left = p_self;
+        disp_fn.right = desugar_make_block(let_f);
+        desugar_append_decl(ctx.prog, disp_fn);
+
+        m = m.next;
+    }
+}
+
+fn erg_ensure_boxed_class(prog: ASTNode, t_name: string) -> string {
+    let box_name = str_concat("__Boxed_", t_name);
+    if desugar_has_decl(prog, box_name) { return box_name; }
+    let f = desugar_new_node(AST_FIELD_DECL);
+    f.str_val = "val";
+    f.type_name = t_name;
+    let cls = desugar_new_node(AST_CLASS_DECL);
+    cls.str_val = box_name;
+    cls.left = f;
+    desugar_append_decl(prog, cls);
+    return box_name;
+}
+
+fn erg_emit_trait_coercion(ctx: ErgCtx, tr: ASTNode, target_t: string) {
+    let tr_name = tr.str_val;
+    let obj_name = erg_trait_obj_name(tr_name);
+    let into_name = str_concat("__into_trait_", str_concat(tr_name, str_concat("__", target_t)));
+    if desugar_has_fn(ctx.prog, into_name) { return; }
+
+    let is_ref = erg_is_ref_type(ctx.prog, target_t);
+    let box_cls = "";
+    if !is_ref {
+        box_cls = erg_ensure_boxed_class(ctx.prog, target_t);
+    }
+
+    // Build field initializers for new __TraitObj_<Tr> { __data: __box, __vt_<m>: __thunk_... }
+    let fi_head = desugar_new_node(AST_FIELD_INIT);
+    fi_head.str_val = "__data";
+    fi_head.left = desugar_make_ident("__box");
+    let fi_tail = fi_head;
+
+    let m = tr.child;
+    while m != nil {
+        let thunk_name = str_concat("__thunk_", str_concat(tr_name, str_concat("__", str_concat(target_t, str_concat("__", m.str_val)))));
+        let impl_fn_name = str_concat(target_t, str_concat("__method__", m.str_val));
+
+        let p_raw = desugar_new_node(AST_PARAM);
+        p_raw.str_val = "__raw";
+        p_raw.type_name = "raw i8";
+        let p_tail = p_raw;
+
+        let call_args_head: ASTNode = nil;
+        if is_ref {
+            call_args_head = desugar_make_ident("__self");
+        } else {
+            call_args_head = desugar_make_member(desugar_make_ident("__b"), "val");
+        }
+        let call_args_tail = call_args_head;
+
+        let mp = m.left;
+        while mp != nil {
+            if !str_eq(mp.str_val, "self") {
+                let np = desugar_new_node(AST_PARAM);
+                np.str_val = mp.str_val;
+                np.type_name = mp.type_name;
+                p_tail.next = np;
+                p_tail = np;
+
+                let na = desugar_make_ident(mp.str_val);
+                call_args_tail.next = na;
+                call_args_tail = na;
+            }
+            mp = mp.next;
+        }
+
+        let s1: ASTNode = nil;
+        if is_ref {
+            let cast_n = desugar_new_node(AST_CAST);
+            cast_n.left = desugar_make_ident("__raw");
+            cast_n.type_name = target_t;
+            s1 = desugar_make_let("__self", target_t, cast_n);
+        } else {
+            let cast_n = desugar_new_node(AST_CAST);
+            cast_n.left = desugar_make_ident("__raw");
+            cast_n.type_name = box_cls;
+            s1 = desugar_make_let("__b", box_cls, cast_n);
+        }
+
+        let call_m = desugar_new_node(AST_CALL);
+        call_m.str_val = impl_fn_name;
+        call_m.child = call_args_head;
+
+        let rt = m.type_name;
+        if str_len(rt) == 0 { rt = "void"; }
+        let s2: ASTNode = nil;
+        if str_eq(rt, "void") {
+            s2 = desugar_new_node(AST_EXPR_STMT);
+            s2.left = call_m;
+        } else {
+            s2 = desugar_new_node(AST_RETURN_STMT);
+            s2.left = call_m;
+        }
+        s1.next = s2;
+
+        let thunk_fn = desugar_new_node(AST_FN_DECL);
+        thunk_fn.str_val = thunk_name;
+        thunk_fn.type_name = rt;
+        thunk_fn.left = p_raw;
+        thunk_fn.right = desugar_make_block(s1);
+        desugar_append_decl(ctx.prog, thunk_fn);
+
+        let fi = desugar_new_node(AST_FIELD_INIT);
+        fi.str_val = str_concat("__vt_", m.str_val);
+        fi.left = desugar_make_ident(thunk_name);
+        fi_tail.next = fi;
+        fi_tail = fi;
+
+        m = m.next;
+    }
+
+    // Build __into_trait_<Tr>__<T>(val: <T>) -> __TraitObj_<Tr>
+    let p_val = desugar_new_node(AST_PARAM);
+    p_val.str_val = "val";
+    p_val.type_name = target_t;
+
+    let body_head: ASTNode = nil;
+    let body_tail: ASTNode = nil;
+    if is_ref {
+        let c_raw = desugar_new_node(AST_CAST);
+        c_raw.left = desugar_make_ident("val");
+        c_raw.type_name = "raw i8";
+        body_head = desugar_make_let("__box", "raw i8", c_raw);
+        body_tail = body_head;
+    } else {
+        let fi_v = desugar_new_node(AST_FIELD_INIT);
+        fi_v.str_val = "val";
+        fi_v.left = desugar_make_ident("val");
+        let new_b = desugar_new_node(AST_NEW);
+        new_b.type_name = box_cls;
+        new_b.child = fi_v;
+        let let_b = desugar_make_let("__b", box_cls, new_b);
+        let c_raw = desugar_new_node(AST_CAST);
+        c_raw.left = desugar_make_ident("__b");
+        c_raw.type_name = "raw i8";
+        let let_box = desugar_make_let("__box", "raw i8", c_raw);
+        let_b.next = let_box;
+        body_head = let_b;
+        body_tail = let_box;
+    }
+
+    let new_obj = desugar_new_node(AST_NEW);
+    new_obj.type_name = obj_name;
+    new_obj.child = fi_head;
+    let ret_s = desugar_new_node(AST_RETURN_STMT);
+    ret_s.left = new_obj;
+    body_tail.next = ret_s;
+
+    let into_fn = desugar_new_node(AST_FN_DECL);
+    into_fn.str_val = into_name;
+    into_fn.type_name = obj_name;
+    into_fn.left = p_val;
+    into_fn.right = desugar_make_block(body_head);
+    desugar_append_decl(ctx.prog, into_fn);
+}
+
+fn erg_wrap_trait_coerce(ctx: ErgCtx, expr: ASTNode, expected_t: string, locals: DesugarSym) -> ASTNode {
+    if expr == nil { return expr; }
+    let tr_name = erg_trait_from_obj_name(expected_t);
+    if str_len(tr_name) == 0 { return expr; }
+    let actual_t = desugar_strip_mod(desugar_infer_expr_type_raw(ctx.prog, expr, locals, false));
+    if str_len(actual_t) == 0 || str_eq(actual_t, expected_t) { return expr; }
+    let into_name = str_concat("__into_trait_", str_concat(tr_name, str_concat("__", actual_t)));
+    if desugar_has_fn(ctx.prog, into_name) {
+        let saved_next = expr.next;
+        expr.next = nil;
+        let call = desugar_make_call1(into_name, expr);
+        call.type_name = expected_t;
+        call.next = saved_next;
+        return call;
+    }
+    return expr;
+}
+
+fn erg_insert_trait_coercions_expr(ctx: ErgCtx, expr: ASTNode, locals: DesugarSym) {
+    if expr == nil { return; }
+    if expr.kind == AST_CALL {
+        let fn_decl = desugar_find_fn(ctx.prog, expr.str_val);
+        let a = expr.child;
+        let prev_a: ASTNode = nil;
+        let p: ASTNode = nil;
+        if fn_decl != nil { p = fn_decl.left; }
+        while a != nil {
+            erg_insert_trait_coercions_expr(ctx, a, locals);
+            if p != nil {
+                let wrapped = erg_wrap_trait_coerce(ctx, a, p.type_name, locals);
+                if wrapped != a {
+                    if prev_a == nil { expr.child = wrapped; }
+                    else { prev_a.next = wrapped; }
+                    a = wrapped;
+                }
+                p = p.next;
+            }
+            prev_a = a;
+            a = a.next;
+        }
+        if expr.left != nil { erg_insert_trait_coercions_expr(ctx, expr.left, locals); }
+        return;
+    }
+    if expr.kind == AST_METHOD_CALL {
+        if expr.kind == AST_PRINT {
+        let e = expr.child;
+        while e != nil {
+            erg_insert_trait_coercions_expr(ctx, e, locals);
+            e = e.next;
+        }
+        return;
+    }
+    erg_insert_trait_coercions_expr(ctx, expr.left, locals);
+        let a = expr.child;
+        while a != nil {
+            erg_insert_trait_coercions_expr(ctx, a, locals);
+            a = a.next;
+        }
+        return;
+    }
+    if expr.kind == AST_NEW {
+        let fi = expr.child;
+        let td = desugar_find_template(ctx.prog, expr.type_name);
+        while fi != nil {
+            erg_insert_trait_coercions_expr(ctx, fi.left, locals);
+            if td != nil {
+                let ft = desugar_get_field_type(td, fi.str_val);
+                fi.left = erg_wrap_trait_coerce(ctx, fi.left, ft, locals);
+            }
+            fi = fi.next;
+        }
+        return;
+    }
+    if expr.kind == AST_ARRAY_LIT {
+        let sl_e = tc_slice_elem_type(expr.type_name);
+        let e = expr.child;
+        let prev_e: ASTNode = nil;
+        while e != nil {
+            erg_insert_trait_coercions_expr(ctx, e, locals);
+            if str_len(sl_e) > 0 {
+                let wrapped = erg_wrap_trait_coerce(ctx, e, sl_e, locals);
+                if wrapped != e {
+                    if prev_e == nil { expr.child = wrapped; }
+                    else { prev_e.next = wrapped; }
+                    e = wrapped;
+                }
+            }
+            prev_e = e;
+            e = e.next;
+        }
+        return;
+    }
+    if expr.kind == AST_PRINT {
+        let e = expr.child;
+        while e != nil {
+            erg_insert_trait_coercions_expr(ctx, e, locals);
+            e = e.next;
+        }
+        return;
+    }
+    erg_insert_trait_coercions_expr(ctx, expr.left, locals);
+    erg_insert_trait_coercions_expr(ctx, expr.right, locals);
+    erg_insert_trait_coercions_expr(ctx, expr.child, locals);
+}
+
+fn erg_insert_trait_coercions_block(ctx: ErgCtx, block: ASTNode, locals: DesugarSym, ret_t: string) {
+    if block == nil { return; }
+    let cur_locals = locals;
+    let s = block.child;
+    while s != nil {
+        if s.kind == AST_LET_STMT {
+            if s.left != nil && s.left.kind == AST_ARRAY_LIT && str_len(s.type_name) > 0 && str_len(s.left.type_name) == 0 {
+                s.left.type_name = s.type_name;
+            }
+            erg_insert_trait_coercions_expr(ctx, s.left, cur_locals);
+            if str_len(s.type_name) > 0 {
+                s.left = erg_wrap_trait_coerce(ctx, s.left, s.type_name, cur_locals);
+            }
+            let vt = s.type_name;
+            if str_len(vt) == 0 {
+                vt = desugar_infer_expr_type_raw(ctx.prog, s.left, cur_locals, false);
+            }
+            cur_locals = desugar_sym_push(cur_locals, s.str_val, vt);
+        } else if s.kind == AST_ASSIGN_STMT {
+            erg_insert_trait_coercions_expr(ctx, s.left, cur_locals);
+            erg_insert_trait_coercions_expr(ctx, s.right, cur_locals);
+            let lt = desugar_infer_expr_type_raw(ctx.prog, s.left, cur_locals, false);
+            if str_len(lt) > 0 {
+                s.right = erg_wrap_trait_coerce(ctx, s.right, lt, cur_locals);
+            }
+        } else if s.kind == AST_RETURN_STMT {
+            erg_insert_trait_coercions_expr(ctx, s.left, cur_locals);
+            if str_len(ret_t) > 0 {
+                s.left = erg_wrap_trait_coerce(ctx, s.left, ret_t, cur_locals);
+            }
+        } else if s.kind == AST_IF_STMT {
+            erg_insert_trait_coercions_expr(ctx, s.left, cur_locals);
+            erg_insert_trait_coercions_block(ctx, s.right, cur_locals, ret_t);
+            if s.child != nil {
+                if s.child.kind == AST_BLOCK {
+                    erg_insert_trait_coercions_block(ctx, s.child, cur_locals, ret_t);
+                } else {
+                    let w = desugar_make_block(s.child);
+                    erg_insert_trait_coercions_block(ctx, w, cur_locals, ret_t);
+                }
+            }
+        } else if s.kind == AST_WHILE_STMT {
+            erg_insert_trait_coercions_expr(ctx, s.left, cur_locals);
+            erg_insert_trait_coercions_block(ctx, s.right, cur_locals, ret_t);
+        } else if s.kind == AST_MATCH_STMT {
+            erg_insert_trait_coercions_expr(ctx, s.left, cur_locals);
+            let arm = s.child;
+            while arm != nil {
+                if arm.child != nil { erg_insert_trait_coercions_expr(ctx, arm.child, cur_locals); }
+                erg_insert_trait_coercions_block(ctx, arm.right, cur_locals, ret_t);
+                arm = arm.next;
+            }
+        } else if s.kind == AST_BLOCK {
+            erg_insert_trait_coercions_block(ctx, s, cur_locals, ret_t);
+        } else if s.kind == AST_EXPR_STMT {
+            erg_insert_trait_coercions_expr(ctx, s.left, cur_locals);
+        }
+        s = s.next;
+    }
+}
+
+fn erg_lower_traits_and_impls(ctx: ErgCtx) {
+    let prog = ctx.prog;
+    // Pass 1: collect all AST_TRAIT_DECL
+    let d = prog.child;
+    let prev: ASTNode = nil;
+    let traits_tail: ASTNode = nil;
+    while d != nil {
+        let nxt = d.next;
+        if d.kind == AST_TRAIT_DECL {
+            ctx.trait_names = desugar_sym_push(ctx.trait_names, d.str_val, d.str_val);
+            d.next = nil;
+            if ctx.traits_head == nil {
+                ctx.traits_head = d;
+                traits_tail = d;
+            } else {
+                traits_tail.next = d;
+                traits_tail = d;
+            }
+            // Remove from prog.child
+            if prev == nil { prog.child = nxt; }
+            else { prev.next = nxt; }
+        } else {
+            prev = d;
+        }
+        d = nxt;
+    }
+
+    // Emit __TraitObj_<Tr> classes & dispatch methods
+    let tr = ctx.traits_head;
+    while tr != nil {
+        erg_emit_trait_obj_class(ctx, tr);
+        tr = tr.next;
+    }
+
+    // Pass 2: lower all AST_IMPL_DECL
+    d = prog.child;
+    prev = nil;
+    while d != nil {
+        let nxt = d.next;
+        if d.kind == AST_IMPL_DECL {
+            let tr_name = d.str_val;
+            let target_t = d.type_name;
+
+            // Emit each method in impl block
+            let m = d.child;
+            while m != nil {
+                let m_next = m.next;
+                m.next = nil;
+                let m_name = str_concat(target_t, str_concat("__method__", m.str_val));
+                if !desugar_has_fn(prog, m_name) {
+                    let lowered = monomorph_instantiate_fn(m, m_name, "", "", target_t);
+                    desugar_append_decl(prog, lowered);
+                }
+                m = m_next;
+            }
+
+            if str_len(tr_name) > 0 {
+                let tr_decl = erg_find_trait(ctx, tr_name);
+                if tr_decl == nil {
+                    erg_emit_err(prog, str_concat("unknown trait '", str_concat(tr_name, "' in impl [E0013]")), d.line, d.col);
+                } else {
+                    // Check required methods & instantiate default methods
+                    let ok = true;
+                    let tm = tr_decl.child;
+                    while tm != nil {
+                        let req_name = str_concat(target_t, str_concat("__method__", tm.str_val));
+                        if !desugar_has_fn(prog, req_name) {
+                            if tm.right != nil {
+                                let def_m = monomorph_instantiate_fn(tm, req_name, "", "", target_t);
+                                desugar_append_decl(prog, def_m);
+                            } else {
+                                let msg = str_concat("type '", target_t);
+                                msg = str_concat(msg, "' does not implement required method '");
+                                msg = str_concat(msg, tm.str_val);
+                                msg = str_concat(msg, "' of trait '");
+                                msg = str_concat(msg, tr_name);
+                                msg = str_concat(msg, "' [E0013]");
+                                erg_emit_err(prog, msg, d.line, d.col);
+                                ok = false;
+                            }
+                        }
+                        tm = tm.next;
+                    }
+                    if ok {
+                        erg_emit_trait_coercion(ctx, tr_decl, target_t);
+                    }
+                }
+            }
+
+            // Remove AST_IMPL_DECL from prog.child
+            if prev == nil { prog.child = nxt; }
+            else { prev.next = nxt; }
+        } else {
+            prev = d;
+        }
+        d = nxt;
+    }
+
+    // Pass 3: if any traits existed, rewrite trait types -> __TraitObj_<Tr> and insert coercions
+    if ctx.traits_head != nil {
+        let cur = prog.child;
+        while cur != nil {
+            if cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL || cur.kind == AST_STRUCT_DECL || cur.kind == AST_CLASS_DECL {
+                erg_rewrite_ast_trait_types(ctx, cur);
+            }
+            cur = cur.next;
+        }
+
+        cur = prog.child;
+        while cur != nil {
+            if (cur.kind == AST_FN_DECL || cur.kind == AST_ASYNC_FN_DECL) && cur.child == nil {
+                let fn_locals: DesugarSym = nil;
+                let p = cur.left;
+                while p != nil {
+                    fn_locals = desugar_sym_push(fn_locals, p.str_val, p.type_name);
+                    p = p.next;
+                }
+                erg_insert_trait_coercions_block(ctx, cur.right, fn_locals, cur.type_name);
+            }
+            cur = cur.next;
+        }
+    }
+}
+
+// Check <T: Trait1 + Trait2;U: Trait3> bounds during monomorphization
+fn erg_check_trait_bounds(prog: ASTNode, fn_tpl: ASTNode, tp_list: string, args_str: string, call_node: ASTNode) {
+    if fn_tpl == nil || fn_tpl.child == nil { return; }
+    let bounds_str = fn_tpl.child.type_name;
+    if str_len(bounds_str) == 0 { return; }
+
+    let blen = str_len(bounds_str);
+    let i: i64 = 0;
+    let start: i64 = 0;
+    while i <= blen {
+        if i == blen || str_char(bounds_str, i) == 59 { // ';'
+            let entry = str_sub(bounds_str, start, i - start);
+            let elen = str_len(entry);
+            let colon: i64 = 0 - 1;
+            let k: i64 = 0;
+            while k < elen && colon < 0 {
+                if str_char(entry, k) == 58 { colon = k; }
+                k = k + 1;
+            }
+            if colon > 0 {
+                let tp_name = str_sub(entry, 0, colon);
+                let tr_list = str_sub(entry, colon + 1, elen - colon - 1);
+                let tp_idx = desugar_get_param_index(tp_list, tp_name);
+                if tp_idx >= 0 {
+                    let conc_t = desugar_unmangle(desugar_get_arg_at(args_str, tp_idx));
+                    let tlen = str_len(tr_list);
+                    let ti: i64 = 0;
+                    let ts: i64 = 0;
+                    while ti <= tlen {
+                        if ti == tlen || str_char(tr_list, ti) == 43 { // '+'
+                            let tr_name = str_sub(tr_list, ts, ti - ts);
+                            if str_len(tr_name) > 0 {
+                                let into_fn = str_concat("__into_trait_", str_concat(tr_name, str_concat("__", conc_t)));
+                                if !desugar_has_fn(prog, into_fn) {
+                                    let msg = str_concat("type '", conc_t);
+                                    msg = str_concat(msg, "' does not implement trait '");
+                                    msg = str_concat(msg, tr_name);
+                                    msg = str_concat(msg, "' required by '");
+                                    msg = str_concat(msg, fn_tpl.str_val);
+                                    msg = str_concat(msg, "' [E0014]");
+                                    let ln: i64 = 1;
+                                    let cl: i64 = 1;
+                                    if call_node != nil { ln = call_node.line; cl = call_node.col; }
+                                    erg_emit_err(prog, msg, ln, cl);
+                                }
+                            }
+                            ts = ti + 1;
+                        }
+                        ti = ti + 1;
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Destructuring `let` & General `match` (Guards, Structs, Literals, Vars)
+// ----------------------------------------------------------------------------
+
+fn erg_make_eq_cond(lhs: ASTNode, pat: ASTNode) -> ASTNode {
+    if pat != nil && pat.kind == AST_STR_LIT {
+        let c = desugar_new_node(AST_CALL);
+        c.str_val = "str_eq";
+        lhs.next = pat;
+        pat.next = nil;
+        c.child = lhs;
+        return c;
+    }
+    return desugar_make_binop("==", lhs, pat);
+}
+
+fn erg_lower_general_match(ctx: ErgCtx, stmt: ASTNode) -> ASTNode {
+    let id = erg_next_id(ctx);
+    let tmp_name = str_concat("__m_", id);
+    let flag_name = str_concat("__matched_", id);
+
+    let let_tmp = desugar_make_let(tmp_name, "", stmt.left);
+    let false_n = desugar_new_node(AST_BOOL_LIT);
+    false_n.int_val = 0;
+    let let_flag = desugar_make_let(flag_name, "bool", false_n);
+    let_tmp.next = let_flag;
+    let tail = let_flag;
+
+    let arm = stmt.child;
+    while arm != nil {
+        let arm_next = arm.next;
+        let inner_body = arm.right;
+        if inner_body == nil { inner_body = desugar_make_block(nil); }
+
+        // Prepend `__matched_N = true;` to arm body
+        let true_n = desugar_new_node(AST_BOOL_LIT);
+        true_n.int_val = 1;
+        let set_matched = desugar_make_assign(desugar_make_ident(flag_name), true_n);
+        set_matched.next = inner_body.child;
+        inner_body.child = set_matched;
+
+        // Wrap body in guard `if (guard) { body }` if arm.child != nil
+        let guarded_stmt: ASTNode = nil;
+        if arm.child != nil {
+            let gif = desugar_new_node(AST_IF_STMT);
+            gif.left = arm.child;
+            gif.right = inner_body;
+            guarded_stmt = gif;
+        } else {
+            guarded_stmt = inner_body;
+        }
+
+        let pat_cond: ASTNode = nil;
+        let bind_head: ASTNode = nil;
+        let bind_tail: ASTNode = nil;
+
+        if arm.int_val == 1 {
+            // wildcard `_`
+        } else if arm.int_val == 4 {
+            // variable catch-all `n`
+            bind_head = desugar_make_let(arm.str_val, "", desugar_make_ident(tmp_name));
+            bind_tail = bind_head;
+        } else if arm.int_val == 3 {
+            // literal pattern in arm.left
+            pat_cond = erg_make_eq_cond(desugar_make_ident(tmp_name), arm.left);
+        } else if arm.int_val == 2 {
+            // struct pattern: arm.left is list of AST_FIELD_INIT (str_val = field, type_name = bname, left = literal or nil)
+            let fi = arm.left;
+            while fi != nil {
+                if fi.left != nil {
+                    let eq_c = erg_make_eq_cond(
+                        desugar_make_member(desugar_make_ident(tmp_name), fi.str_val),
+                        fi.left
+                    );
+                    if pat_cond == nil { pat_cond = eq_c; }
+                    else { pat_cond = desugar_make_binop("&&", pat_cond, eq_c); }
+                } else if str_len(fi.type_name) > 0 && !str_eq(fi.type_name, "_") {
+                    let b = desugar_make_let(fi.type_name, "",
+                        desugar_make_member(desugar_make_ident(tmp_name), fi.str_val));
+                    if bind_head == nil { bind_head = b; bind_tail = b; }
+                    else { bind_tail.next = b; bind_tail = b; }
+                }
+                fi = fi.next;
+            }
+        }
+
+        let step_block: ASTNode = nil;
+        if bind_head != nil {
+            if guarded_stmt.kind == AST_BLOCK {
+                bind_tail.next = guarded_stmt.child;
+            } else {
+                bind_tail.next = guarded_stmt;
+            }
+            step_block = desugar_make_block(bind_head);
+        } else {
+            if guarded_stmt.kind == AST_BLOCK {
+                step_block = guarded_stmt;
+            } else {
+                step_block = desugar_make_block(guarded_stmt);
+            }
+        }
+
+        let arm_check: ASTNode = nil;
+        if pat_cond != nil {
+            let pif = desugar_new_node(AST_IF_STMT);
+            pif.left = pat_cond;
+            pif.right = step_block;
+            arm_check = desugar_make_block(pif);
+        } else {
+            arm_check = step_block;
+        }
+
+        let not_m = desugar_new_node(AST_UN_OP);
+        not_m.str_val = "!";
+        not_m.left = desugar_make_ident(flag_name);
+        let outer_if = desugar_new_node(AST_IF_STMT);
+        outer_if.left = not_m;
+        outer_if.right = arm_check;
+
+        tail.next = outer_if;
+        tail = outer_if;
+        arm = arm_next;
+    }
+
+    return desugar_make_block(let_tmp);
+}
+
+fn erg_rewrite_enum_match_lit_subpats(ctx: ErgCtx, stmt: ASTNode) {
+    let arm = stmt.child;
+    while arm != nil {
+        if arm.int_val == 0 {
+            let bv = arm.left;
+            let extra_cond: ASTNode = nil;
+            while bv != nil {
+                if bv.kind != AST_IDENT {
+                    let tmp_n = str_concat("__mp_", erg_next_id(ctx));
+                    let lit_clone = desugar_new_node(bv.kind);
+                    lit_clone.str_val = bv.str_val;
+                    lit_clone.int_val = bv.int_val;
+                    lit_clone.left = bv.left;
+                    lit_clone.right = bv.right;
+                    let eq_c = erg_make_eq_cond(desugar_make_ident(tmp_n), lit_clone);
+                    if extra_cond == nil { extra_cond = eq_c; }
+                    else { extra_cond = desugar_make_binop("&&", extra_cond, eq_c); }
+                    bv.kind = AST_IDENT;
+                    bv.str_val = tmp_n;
+                    bv.left = nil;
+                    bv.right = nil;
+                }
+                bv = bv.next;
+            }
+            if extra_cond != nil {
+                if arm.child == nil { arm.child = extra_cond; }
+                else { arm.child = desugar_make_binop("&&", extra_cond, arm.child); }
+            }
+        }
+        arm = arm.next;
+    }
+}
+
+fn erg_lower_destruct_and_match_block(ctx: ErgCtx, block: ASTNode) {
+    if block == nil { return; }
+    let s = block.child;
+    let prev: ASTNode = nil;
+    while s != nil {
+        let nxt = s.next;
+        if s.kind == AST_DESTRUCT_LET {
+            let tmp_name = str_concat("__dl_", erg_next_id(ctx));
+            let let_tmp = desugar_make_let(tmp_name, s.type_name, s.left);
+            let tail = let_tmp;
+            let fi = s.child;
+            while fi != nil {
+                if str_len(fi.type_name) > 0 && !str_eq(fi.type_name, "_") {
+                    let b = desugar_make_let(fi.type_name, "",
+                        desugar_make_member(desugar_make_ident(tmp_name), fi.str_val));
+                    tail.next = b;
+                    tail = b;
+                }
+                fi = fi.next;
+            }
+            tail.next = nxt;
+            if prev == nil { block.child = let_tmp; }
+            else { prev.next = let_tmp; }
+            prev = tail;
+            s = nxt;
+        } else if s.kind == AST_MATCH_STMT {
+            let arm = s.child;
+            let is_general = false;
+            while arm != nil {
+                erg_lower_destruct_and_match_block(ctx, arm.right);
+                if arm.int_val == 2 || arm.int_val == 3 || arm.int_val == 4 {
+                    is_general = true;
+                }
+                arm = arm.next;
+            }
+            if is_general {
+                let lowered = erg_lower_general_match(ctx, s);
+                lowered.next = nxt;
+                if prev == nil { block.child = lowered; }
+                else { prev.next = lowered; }
+                prev = lowered;
+            } else {
+                erg_rewrite_enum_match_lit_subpats(ctx, s);
+                prev = s;
+            }
+            s = nxt;
+        } else if s.kind == AST_IF_STMT {
+            erg_lower_destruct_and_match_block(ctx, s.right);
+            if s.child != nil {
+                if s.child.kind == AST_BLOCK {
+                    erg_lower_destruct_and_match_block(ctx, s.child);
+                } else {
+                    let w = desugar_make_block(s.child);
+                    erg_lower_destruct_and_match_block(ctx, w);
+                    s.child = w.child;
+                }
+            }
+            prev = s;
+            s = nxt;
+        } else if s.kind == AST_WHILE_STMT {
+            erg_lower_destruct_and_match_block(ctx, s.right);
+            prev = s;
+            s = nxt;
+        } else if s.kind == AST_BLOCK {
+            erg_lower_destruct_and_match_block(ctx, s);
+            prev = s;
+            s = nxt;
+        } else {
+            prev = s;
+            s = nxt;
+        }
+    }
+}
+
+fn erg_lower_destruct_and_match(ctx: ErgCtx) {
+    let d = ctx.prog.child;
+    while d != nil {
+        if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL {
+            erg_lower_destruct_and_match_block(ctx, d.right);
+        } else if d.kind == AST_STRUCT_DECL || d.kind == AST_CLASS_DECL {
+            let m = d.child;
+            while m != nil {
+                erg_lower_destruct_and_match_block(ctx, m.right);
+                m = m.next;
+            }
+            if d.right != nil {
+                erg_lower_destruct_and_match_block(ctx, d.right);
+            }
+        }
+        d = d.next;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Capturing Closures (Free-Var Analysis + Mutable Shared Cell Lifting)
+// ----------------------------------------------------------------------------
+
+fn erg_collect_free_vars(prog: ASTNode, node: ASTNode, bound: DesugarSym, outer: DesugarSym, out_free: DesugarSym) -> DesugarSym {
+    if node == nil { return out_free; }
+    if node.kind == AST_IDENT {
+        let nm = node.str_val;
+        if !desugar_sym_has(bound, nm) && desugar_sym_has(outer, nm) && !desugar_sym_has(out_free, nm) {
+            let vt = desugar_sym_find(outer, nm);
+            if str_len(vt) == 0 { vt = "i64"; }
+            return desugar_sym_push(out_free, nm, vt);
+        }
+        return out_free;
+    }
+    if node.kind == AST_BLOCK {
+        let cur_b = bound;
+        let s = node.child;
+        while s != nil {
+            if s.kind == AST_LET_STMT {
+                out_free = erg_collect_free_vars(prog, s.left, cur_b, outer, out_free);
+                cur_b = desugar_sym_push(cur_b, s.str_val, s.type_name);
+            } else {
+                out_free = erg_collect_free_vars(prog, s, cur_b, outer, out_free);
+            }
+            s = s.next;
+        }
+        return out_free;
+    }
+    if node.kind == AST_MATCH_STMT {
+        out_free = erg_collect_free_vars(prog, node.left, bound, outer, out_free);
+        let arm = node.child;
+        while arm != nil {
+            let ab = bound;
+            let bv = arm.left;
+            while bv != nil {
+                if bv.kind == AST_IDENT && !str_eq(bv.str_val, "_") {
+                    ab = desugar_sym_push(ab, bv.str_val, "i64");
+                }
+                bv = bv.next;
+            }
+            if arm.child != nil { out_free = erg_collect_free_vars(prog, arm.child, ab, outer, out_free); }
+            out_free = erg_collect_free_vars(prog, arm.right, ab, outer, out_free);
+            arm = arm.next;
+        }
+        return out_free;
+    }
+    if node.kind == AST_CLOSURE_EXPR {
+        let cb = bound;
+        let p = node.left;
+        while p != nil {
+            cb = desugar_sym_push(cb, p.str_val, p.type_name);
+            p = p.next;
+        }
+        return erg_collect_free_vars(prog, node.right, cb, outer, out_free);
+    }
+    if node.kind == AST_CALL {
+        // Also check if callee name is a captured local fn variable!
+        if str_len(node.str_val) > 0 {
+            let nm = node.str_val;
+            if !desugar_sym_has(bound, nm) && desugar_sym_has(outer, nm) && !desugar_sym_has(out_free, nm) {
+                let vt = desugar_sym_find(outer, nm);
+                if str_len(vt) == 0 { vt = "i64"; }
+                out_free = desugar_sym_push(out_free, nm, vt);
+            }
+        }
+        if node.left != nil { out_free = erg_collect_free_vars(prog, node.left, bound, outer, out_free); }
+        let a = node.child;
+        while a != nil {
+            out_free = erg_collect_free_vars(prog, a, bound, outer, out_free);
+            a = a.next;
+        }
+        return out_free;
+    }
+    if node.kind == AST_METHOD_CALL {
+        out_free = erg_collect_free_vars(prog, node.left, bound, outer, out_free);
+        let a = node.child;
+        while a != nil {
+            out_free = erg_collect_free_vars(prog, a, bound, outer, out_free);
+            a = a.next;
+        }
+        return out_free;
+    }
+    if node.kind == AST_NEW {
+        let fi = node.child;
+        while fi != nil {
+            out_free = erg_collect_free_vars(prog, fi.left, bound, outer, out_free);
+            fi = fi.next;
+        }
+        return out_free;
+    }
+    if node.kind == AST_ARRAY_LIT || node.kind == AST_PRINT {
+        let e = node.child;
+        while e != nil {
+            out_free = erg_collect_free_vars(prog, e, bound, outer, out_free);
+            e = e.next;
+        }
+        return out_free;
+    }
+    out_free = erg_collect_free_vars(prog, node.left, bound, outer, out_free);
+    out_free = erg_collect_free_vars(prog, node.right, bound, outer, out_free);
+    out_free = erg_collect_free_vars(prog, node.child, bound, outer, out_free);
+    return out_free;
+}
+
+fn erg_collect_assigned_idents(node: ASTNode, out_mut: DesugarSym) -> DesugarSym {
+    if node == nil { return out_mut; }
+    if node.kind == AST_ASSIGN_STMT && node.left != nil && node.left.kind == AST_IDENT {
+        if !desugar_sym_has(out_mut, node.left.str_val) {
+            out_mut = desugar_sym_push(out_mut, node.left.str_val, "1");
+        }
+    }
+    out_mut = erg_collect_assigned_idents(node.left, out_mut);
+    out_mut = erg_collect_assigned_idents(node.right, out_mut);
+    out_mut = erg_collect_assigned_idents(node.child, out_mut);
+    out_mut = erg_collect_assigned_idents(node.next, out_mut);
+    return out_mut;
+}
+
+fn erg_collect_all_closure_captures(prog: ASTNode, node: ASTNode, locals: DesugarSym, out_cap: DesugarSym) -> DesugarSym {
+    if node == nil { return out_cap; }
+    if node.kind == AST_BLOCK {
+        let cur_l = locals;
+        let s = node.child;
+        while s != nil {
+            if s.kind == AST_LET_STMT {
+                out_cap = erg_collect_all_closure_captures(prog, s.left, cur_l, out_cap);
+                let vt = s.type_name;
+                if str_len(vt) == 0 { vt = desugar_infer_expr_type_raw(prog, s.left, cur_l, false); }
+                if str_len(vt) == 0 { vt = "i64"; }
+                cur_l = desugar_sym_push(cur_l, s.str_val, vt);
+            } else {
+                out_cap = erg_collect_all_closure_captures(prog, s, cur_l, out_cap);
+            }
+            s = s.next;
+        }
+        return out_cap;
+    }
+    if node.kind == AST_CLOSURE_EXPR {
+        let cb: DesugarSym = nil;
+        let p = node.left;
+        while p != nil {
+            cb = desugar_sym_push(cb, p.str_val, p.type_name);
+            p = p.next;
+        }
+        out_cap = erg_collect_free_vars(prog, node.right, cb, locals, out_cap);
+        return out_cap;
+    }
+    if node.kind == AST_CALL || node.kind == AST_METHOD_CALL || node.kind == AST_ARRAY_LIT || node.kind == AST_PRINT {
+        if node.left != nil { out_cap = erg_collect_all_closure_captures(prog, node.left, locals, out_cap); }
+        let a = node.child;
+        while a != nil {
+            out_cap = erg_collect_all_closure_captures(prog, a, locals, out_cap);
+            a = a.next;
+        }
+        return out_cap;
+    }
+    if node.kind == AST_NEW {
+        let fi = node.child;
+        while fi != nil {
+            out_cap = erg_collect_all_closure_captures(prog, fi.left, locals, out_cap);
+            fi = fi.next;
+        }
+        return out_cap;
+    }
+    out_cap = erg_collect_all_closure_captures(prog, node.left, locals, out_cap);
+    out_cap = erg_collect_all_closure_captures(prog, node.right, locals, out_cap);
+    out_cap = erg_collect_all_closure_captures(prog, node.child, locals, out_cap);
+    return out_cap;
+}
+
+fn erg_ensure_cell_class(prog: ASTNode, t_name: string) -> string {
+    let cell_name = str_concat("__Cell_", t_name);
+    if desugar_has_decl(prog, cell_name) { return cell_name; }
+    let f = desugar_new_node(AST_FIELD_DECL);
+    f.str_val = "val";
+    f.type_name = t_name;
+    let cls = desugar_new_node(AST_CLASS_DECL);
+    cls.str_val = cell_name;
+    cls.left = f;
+    desugar_append_decl(prog, cls);
+    return cell_name;
+}
+
+fn erg_rewrite_cell_uses(node: ASTNode, cells: DesugarSym, shadowed: DesugarSym) {
+    if node == nil { return; }
+    if node.kind == AST_BLOCK {
+        let cur_sh = shadowed;
+        let s = node.child;
+        while s != nil {
+            if s.kind == AST_LET_STMT {
+                erg_rewrite_cell_uses(s.left, cells, cur_sh);
+                if desugar_sym_has(cells, s.str_val) && !desugar_sym_has(cur_sh, s.str_val) {
+                    let cell_t = desugar_sym_find(cells, s.str_val);
+                    let fi = desugar_new_node(AST_FIELD_INIT);
+                    fi.str_val = "val";
+                    fi.left = s.left;
+                    let new_c = desugar_new_node(AST_NEW);
+                    new_c.type_name = cell_t;
+                    new_c.child = fi;
+                    s.left = new_c;
+                    s.type_name = cell_t;
+                } else {
+                    cur_sh = desugar_sym_push(cur_sh, s.str_val, "1");
+                }
+            } else {
+                erg_rewrite_cell_uses(s, cells, cur_sh);
+            }
+            s = s.next;
+        }
+        return;
+    }
+    if node.kind == AST_CLOSURE_EXPR {
+        let csh = shadowed;
+        let p = node.left;
+        while p != nil {
+            csh = desugar_sym_push(csh, p.str_val, "1");
+            p = p.next;
+        }
+        erg_rewrite_cell_uses(node.right, cells, csh);
+        return;
+    }
+    if node.kind == AST_IDENT {
+        if desugar_sym_has(cells, node.str_val) && !desugar_sym_has(shadowed, node.str_val) {
+            let inner = desugar_make_ident(node.str_val);
+            node.kind = AST_MEMBER;
+            node.str_val = "val";
+            node.left = inner;
+        }
+        return;
+    }
+    if node.kind == AST_CALL || node.kind == AST_METHOD_CALL || node.kind == AST_ARRAY_LIT || node.kind == AST_PRINT {
+        if node.left != nil { erg_rewrite_cell_uses(node.left, cells, shadowed); }
+        let a = node.child;
+        while a != nil {
+            erg_rewrite_cell_uses(a, cells, shadowed);
+            a = a.next;
+        }
+        return;
+    }
+    if node.kind == AST_NEW {
+        let fi = node.child;
+        while fi != nil {
+            erg_rewrite_cell_uses(fi.left, cells, shadowed);
+            fi = fi.next;
+        }
+        return;
+    }
+    erg_rewrite_cell_uses(node.left, cells, shadowed);
+    erg_rewrite_cell_uses(node.right, cells, shadowed);
+    erg_rewrite_cell_uses(node.child, cells, shadowed);
+}
+
+fn erg_infer_closure_ret_type(prog: ASTNode, node: ASTNode, locals: DesugarSym) -> string {
+    if node == nil { return ""; }
+    if node.kind == AST_RETURN_STMT {
+        if node.left != nil {
+            return desugar_infer_expr_type_raw(prog, node.left, locals, false);
+        }
+        return "void";
+    }
+    if node.kind == AST_BLOCK {
+        let cur_l = locals;
+        let s = node.child;
+        while s != nil {
+            if s.kind == AST_LET_STMT {
+                let vt = s.type_name;
+                if str_len(vt) == 0 { vt = desugar_infer_expr_type_raw(prog, s.left, cur_l, false); }
+                cur_l = desugar_sym_push(cur_l, s.str_val, vt);
+            } else {
+                let r = erg_infer_closure_ret_type(prog, s, cur_l);
+                if str_len(r) > 0 { return r; }
+            }
+            s = s.next;
+        }
+        return "";
+    }
+    if node.kind == AST_IF_STMT {
+        let r = erg_infer_closure_ret_type(prog, node.right, locals);
+        if str_len(r) > 0 { return r; }
+        return erg_infer_closure_ret_type(prog, node.child, locals);
+    }
+    if node.kind == AST_WHILE_STMT {
+        return erg_infer_closure_ret_type(prog, node.right, locals);
+    }
+    return "";
+}
+
+fn erg_lower_closures_expr(ctx: ErgCtx, expr: ASTNode, locals: DesugarSym, hint_sig: string) {
+    if expr == nil { return; }
+
+    if expr.kind == AST_CLOSURE_EXPR {
+        // Fill missing param types from hint_sig if provided
+        let p = expr.left;
+        let p_idx: i64 = 0;
+        let c_locals = locals;
+        while p != nil {
+            if str_len(p.type_name) == 0 {
+                let hp = tc_extract_param_type(hint_sig, p_idx);
+                if str_len(hp) > 0 { p.type_name = hp; }
+                else { p.type_name = "i64"; }
+            }
+            c_locals = desugar_sym_push(c_locals, p.str_val, p.type_name);
+            p_idx = p_idx + 1;
+            p = p.next;
+        }
+
+        // Recursively lower any nested closures inside body first
+        erg_lower_closures_block(ctx, expr.right, c_locals);
+
+        // Determine return type
+        let ret_t = expr.type_name;
+        if str_len(ret_t) == 0 {
+            if tc_is_fn_type(hint_sig) {
+                ret_t = tc_extract_fn_ret_type(hint_sig);
+            }
+        }
+        if str_len(ret_t) == 0 {
+            ret_t = erg_infer_closure_ret_type(ctx.prog, expr.right, c_locals);
+        }
+        if str_len(ret_t) == 0 { ret_t = "void"; }
+
+        // Build canonical fn(...) -> ret signature
+        let sig = "fn(";
+        p = expr.left;
+        let first = true;
+        while p != nil {
+            if !first { sig = str_concat(sig, ","); }
+            sig = str_concat(sig, p.type_name);
+            first = false;
+            p = p.next;
+        }
+        sig = str_concat(sig, ")->");
+        sig = str_concat(sig, ret_t);
+
+        // Free variable analysis
+        let bound: DesugarSym = nil;
+        p = expr.left;
+        while p != nil {
+            bound = desugar_sym_push(bound, p.str_val, p.type_name);
+            p = p.next;
+        }
+        let free_vars = erg_collect_free_vars(ctx.prog, expr.right, bound, locals, nil);
+
+        let cid = erg_next_id(ctx);
+        let fn_name = str_concat("__closure_", cid);
+
+        if free_vars == nil {
+            // 0 captures: lift to plain top-level fn
+            let cfn = desugar_new_node(AST_FN_DECL);
+            cfn.str_val = fn_name;
+            cfn.type_name = ret_t;
+            cfn.left = expr.left;
+            cfn.right = expr.right;
+            desugar_append_decl(ctx.prog, cfn);
+
+            expr.kind = AST_IDENT;
+            expr.str_val = fn_name;
+            expr.type_name = sig;
+            expr.left = nil;
+            expr.right = nil;
+            expr.child = nil;
+            return;
+        }
+
+        // Capturing closure: emit class __ClosureEnv_N { fv1: T1; ... }
+        let env_cls_name = str_concat("__ClosureEnv_", cid);
+        let f_head: ASTNode = nil;
+        let f_tail: ASTNode = nil;
+        let fi_head: ASTNode = nil;
+        let fi_tail: ASTNode = nil;
+        let unpack_head: ASTNode = nil;
+        let unpack_tail: ASTNode = nil;
+
+        let fv = free_vars;
+        while fv != nil {
+            let fd = desugar_new_node(AST_FIELD_DECL);
+            fd.str_val = fv.name;
+            fd.type_name = fv.type_name;
+            if f_head == nil { f_head = fd; f_tail = fd; }
+            else { f_tail.next = fd; f_tail = fd; }
+
+            let fi = desugar_new_node(AST_FIELD_INIT);
+            fi.str_val = fv.name;
+            fi.left = desugar_make_ident(fv.name);
+            if fi_head == nil { fi_head = fi; fi_tail = fi; }
+            else { fi_tail.next = fi; fi_tail = fi; }
+
+            let unp = desugar_make_let(fv.name, fv.type_name,
+                desugar_make_member(desugar_make_ident("__env"), fv.name));
+            if unpack_head == nil { unpack_head = unp; unpack_tail = unp; }
+            else { unpack_tail.next = unp; unpack_tail = unp; }
+
+            fv = fv.next;
+        }
+
+        let env_cls = desugar_new_node(AST_CLASS_DECL);
+        env_cls.str_val = env_cls_name;
+        env_cls.left = f_head;
+        desugar_append_decl(ctx.prog, env_cls);
+
+        // Prepend `let __env: __ClosureEnv_N = __gat_closure_env() as __ClosureEnv_N;` + field unpacks
+        let env_call = desugar_new_node(AST_CALL);
+        env_call.str_val = "__gat_closure_env";
+        let env_cast = desugar_new_node(AST_CAST);
+        env_cast.left = env_call;
+        env_cast.type_name = env_cls_name;
+        let let_env = desugar_make_let("__env", env_cls_name, env_cast);
+        let_env.next = unpack_head;
+        unpack_tail.next = expr.right.child;
+        expr.right.child = let_env;
+
+        let cfn = desugar_new_node(AST_FN_DECL);
+        cfn.str_val = fn_name;
+        cfn.type_name = ret_t;
+        cfn.left = expr.left;
+        cfn.right = expr.right;
+        desugar_append_decl(ctx.prog, cfn);
+
+        // Replace AST_CLOSURE_EXPR with __gat_make_closure(__closure_N, new __ClosureEnv_N { ... })
+        let arg_fn = desugar_make_ident(fn_name);
+        let arg_env = desugar_new_node(AST_NEW);
+        arg_env.type_name = env_cls_name;
+        arg_env.child = fi_head;
+        arg_fn.next = arg_env;
+
+        expr.kind = AST_CALL;
+        expr.str_val = "__gat_make_closure";
+        expr.type_name = sig;
+        expr.left = nil;
+        expr.right = nil;
+        expr.child = arg_fn;
+        return;
+    }
+
+    if expr.kind == AST_CALL {
+        if expr.left != nil { erg_lower_closures_expr(ctx, expr.left, locals, ""); }
+        let fn_decl = desugar_find_fn(ctx.prog, expr.str_val);
+        let p: ASTNode = nil;
+        if fn_decl != nil { p = fn_decl.left; }
+        let a = expr.child;
+        while a != nil {
+            let hs = "";
+            if p != nil { hs = p.type_name; p = p.next; }
+            erg_lower_closures_expr(ctx, a, locals, hs);
+            a = a.next;
+        }
+        return;
+    }
+    if expr.kind == AST_METHOD_CALL {
+        erg_lower_closures_expr(ctx, expr.left, locals, "");
+        let a = expr.child;
+        while a != nil {
+            erg_lower_closures_expr(ctx, a, locals, "");
+            a = a.next;
+        }
+        return;
+    }
+    if expr.kind == AST_NEW {
+        let fi = expr.child;
+        while fi != nil {
+            erg_lower_closures_expr(ctx, fi.left, locals, "");
+            fi = fi.next;
+        }
+        return;
+    }
+    if expr.kind == AST_ARRAY_LIT || expr.kind == AST_PRINT {
+        let e = expr.child;
+        while e != nil {
+            erg_lower_closures_expr(ctx, e, locals, "");
+            e = e.next;
+        }
+        return;
+    }
+    erg_lower_closures_expr(ctx, expr.left, locals, "");
+    erg_lower_closures_expr(ctx, expr.right, locals, "");
+    erg_lower_closures_expr(ctx, expr.child, locals, "");
+}
+
+fn erg_lower_closures_block(ctx: ErgCtx, block: ASTNode, locals: DesugarSym) {
+    if block == nil { return; }
+    let cur_l = locals;
+    let s = block.child;
+    while s != nil {
+        if s.kind == AST_LET_STMT {
+            erg_lower_closures_expr(ctx, s.left, cur_l, s.type_name);
+            let vt = s.type_name;
+            if str_len(vt) == 0 {
+                vt = desugar_infer_expr_type_raw(ctx.prog, s.left, cur_l, false);
+            }
+            if str_len(vt) == 0 { vt = "i64"; }
+            cur_l = desugar_sym_push(cur_l, s.str_val, vt);
+        } else if s.kind == AST_ASSIGN_STMT {
+            erg_lower_closures_expr(ctx, s.left, cur_l, "");
+            erg_lower_closures_expr(ctx, s.right, cur_l, "");
+        } else if s.kind == AST_RETURN_STMT || s.kind == AST_EXPR_STMT {
+            erg_lower_closures_expr(ctx, s.left, cur_l, "");
+        } else if s.kind == AST_IF_STMT {
+            erg_lower_closures_expr(ctx, s.left, cur_l, "");
+            erg_lower_closures_block(ctx, s.right, cur_l);
+            if s.child != nil {
+                if s.child.kind == AST_BLOCK { erg_lower_closures_block(ctx, s.child, cur_l); }
+                else {
+                    let w = desugar_make_block(s.child);
+                    erg_lower_closures_block(ctx, w, cur_l);
+                }
+            }
+        } else if s.kind == AST_WHILE_STMT {
+            erg_lower_closures_expr(ctx, s.left, cur_l, "");
+            erg_lower_closures_block(ctx, s.right, cur_l);
+        } else if s.kind == AST_MATCH_STMT {
+            erg_lower_closures_expr(ctx, s.left, cur_l, "");
+            let arm = s.child;
+            while arm != nil {
+                let al = cur_l;
+                let bv = arm.left;
+                while bv != nil {
+                    if bv.kind == AST_IDENT && !str_eq(bv.str_val, "_") {
+                        al = desugar_sym_push(al, bv.str_val, "i64");
+                    }
+                    bv = bv.next;
+                }
+                if arm.child != nil { erg_lower_closures_expr(ctx, arm.child, al, ""); }
+                erg_lower_closures_block(ctx, arm.right, al);
+                arm = arm.next;
+            }
+        } else if s.kind == AST_BLOCK {
+            erg_lower_closures_block(ctx, s, cur_l);
+        }
+        s = s.next;
+    }
+}
+
+fn erg_lower_closures_in_fn(ctx: ErgCtx, fn_decl: ASTNode) {
+    if fn_decl == nil || fn_decl.right == nil { return; }
+    let fn_locals: DesugarSym = nil;
+    let p = fn_decl.left;
+    while p != nil {
+        fn_locals = desugar_sym_push(fn_locals, p.str_val, p.type_name);
+        p = p.next;
+    }
+    // Check if any captured locals are mutated -> lift to __Cell_<T>
+    let all_caps = erg_collect_all_closure_captures(ctx.prog, fn_decl.right, fn_locals, nil);
+    if all_caps != nil {
+        let all_muts = erg_collect_assigned_idents(fn_decl.right, nil);
+        let cells: DesugarSym = nil;
+        let c = all_caps;
+        while c != nil {
+            if desugar_sym_has(all_muts, c.name) {
+                let cell_t = erg_ensure_cell_class(ctx.prog, c.type_name);
+                cells = desugar_sym_push(cells, c.name, cell_t);
+            }
+            c = c.next;
+        }
+        if cells != nil {
+            // If any parameter is a cell, prepend `let p = new __Cell_<T> { val: p };`?
+            // Usually mutated captures are local `let`s; handle both!
+            erg_rewrite_cell_uses(fn_decl.right, cells, nil);
+            // Update param types in fn_locals if a param was boxed (not common, locals handled in block)
+        }
+    }
+    erg_lower_closures_block(ctx, fn_decl.right, fn_locals);
+}
+
+fn erg_lower_closures(ctx: ErgCtx) {
+    let d = ctx.prog.child;
+    while d != nil {
+        if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL {
+            erg_lower_closures_in_fn(ctx, d);
+        } else if d.kind == AST_STRUCT_DECL || d.kind == AST_CLASS_DECL {
+            let m = d.child;
+            while m != nil {
+                erg_lower_closures_in_fn(ctx, m);
+                m = m.next;
+            }
+        }
+        d = d.next;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Entrypoint: desugar_ergonomics(prog)
+// ----------------------------------------------------------------------------
+
+fn desugar_ergonomics(prog: ASTNode) {
+    if prog == nil { return; }
+    let ctx = erg_new_ctx(prog);
+    erg_inject_slice_template(prog);
+    erg_lower_destruct_and_match(ctx);
+    erg_lower_traits_and_impls(ctx);
+    erg_lower_closures(ctx);
+}

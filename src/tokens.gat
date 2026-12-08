@@ -64,6 +64,12 @@ let TOK_WEAK: i64 = 62;
 let TOK_AS: i64 = 63;
 let TOK_ASYNC: i64 = 64;
 let TOK_AWAIT: i64 = 65;
+let TOK_QUESTION: i64 = 66;
+let TOK_PIPE: i64 = 67;
+let TOK_TRAIT: i64 = 68;
+let TOK_IMPL: i64 = 69;
+let TOK_DYN: i64 = 70;
+let TOK_ILLEGAL: i64 = 71;
 
 fn token_kind_name(kind: i64) -> string {
     if kind == TOK_EOF { return "end of file"; }
@@ -95,6 +101,12 @@ fn token_kind_name(kind: i64) -> string {
     if kind == TOK_AS { return "as"; }
     if kind == TOK_ASYNC { return "async"; }
     if kind == TOK_AWAIT { return "await"; }
+    if kind == TOK_QUESTION { return "?"; }
+    if kind == TOK_PIPE { return "|"; }
+    if kind == TOK_TRAIT { return "trait"; }
+    if kind == TOK_IMPL { return "impl"; }
+    if kind == TOK_DYN { return "dyn"; }
+    if kind == TOK_ILLEGAL { return "illegal character"; }
     if kind == TOK_DOTDOT { return ".."; }
     if kind == TOK_PLUS { return "+"; }
     if kind == TOK_MINUS { return "-"; }
@@ -164,6 +176,13 @@ let AST_ASYNC_FN_DECL: i64 = 35;
 let AST_FLOAT_LIT: i64 = 36;
 let AST_CAST: i64 = 37;
 let AST_METHOD_CALL: i64 = 38;
+let AST_TRY_EXPR: i64 = 39;
+let AST_SLICE_EXPR: i64 = 40;
+let AST_CLOSURE_EXPR: i64 = 41;
+let AST_TRAIT_DECL: i64 = 42;
+let AST_IMPL_DECL: i64 = 43;
+let AST_DESTRUCT_LET: i64 = 44;
+let AST_COMPILE_ERR: i64 = 45;
 
 // IR Opcode Kinds
 let IR_OP_ALLOC_HEAP: i64 = 1;
@@ -192,6 +211,8 @@ let IR_OP_WEAK_RETAIN: i64 = 23;
 let IR_OP_WEAK_RELEASE: i64 = 24;
 let IR_OP_CONST_FLOAT: i64 = 25;
 let IR_OP_CAST: i64 = 26;
+let IR_OP_CLOSURE_ENV: i64 = 27;
+let IR_OP_MAKE_CLOSURE: i64 = 28;
 
 // Type Kinds
 let TYPE_VOID: i64 = 0;
