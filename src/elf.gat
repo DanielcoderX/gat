@@ -39,10 +39,13 @@ fn elf_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> boo
     let page_size: i64 = 4096;
     let text_vaddr: i64 = 4194304; // 0x400000
     let code_vaddr: i64 = text_vaddr + page_size; // 0x401000
-    let data_vaddr: i64 = 6291456; // 0x600000
-
     let code_size = cg.code.size;
     let text_raw_size = align_val(code_size, page_size);
+    let data_vaddr: i64 = 6291456; // 0x600000
+    if code_vaddr + text_raw_size >= data_vaddr {
+        data_vaddr = align_val(code_vaddr + text_raw_size + page_size, 1048576);
+    }
+
     let rdata_size = rdata.size;
     let rdata_raw_size = align_val(rdata_size, page_size);
 

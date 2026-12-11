@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_DIR="${1:-/Users/dx/Desktop/gat}"
+REPO_DIR="${1:-$(pwd)}"
 TMP_SRC="/tmp/gat_debug_sample.gat"
 OUT_BIN="/tmp/gat_debug_sample_bin"
 TRAP_DIR="/tmp/gat_codesign_trap_bin"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_DIR="${1:-/Users/dx/Desktop/gat}"
+REPO_DIR="${1:-$(pwd)}"
 cd "$REPO_DIR"
 
 GAT_BIN="${GAT_BIN:-$REPO_DIR/bin/gat}"

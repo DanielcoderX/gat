@@ -2083,14 +2083,15 @@ fn cg_emit_runtime_linux(cg: CodeGen) {
     bb_write_u8(cg.code, 0x53);                                     // push rbx
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x54);         // push r12
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x55);         // push r13
-    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x10); // sub rsp, 16
+    bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x56);         // push r14
     // sys_open(rdi, 0, 0)
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xF6); // xor rsi, rsi
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xD2); // xor rdx, rdx
     bb_write_u8(cg.code, 0xB8); bb_write_u32(cg.code, 2);          // mov eax, 2 (sys_open)
     bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x05);         // syscall
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x85); bb_write_u8(cg.code, 0xC0); // test rax, rax
-    bb_write_u8(cg.code, 0x78); bb_write_u8(cg.code, 99);          // js +99 (.Lrf_fail)
+    let rf_js_fail = cg.code.size;
+    bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x88); bb_write_u32(cg.code, 0); // js rel32 .Lrf_fail
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xC3); // mov rbx, rax (fd)
     // sys_lseek(fd, 0, SEEK_END (2))
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xDF); // mov rdi, rbx
@@ -2099,6 +2100,39 @@ fn cg_emit_runtime_linux(cg: CodeGen) {
     bb_write_u8(cg.code, 0xB8); bb_write_u32(cg.code, 8);          // mov eax, 8 (sys_lseek)
     bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x05);         // syscall
     bb_write_u8(cg.code, 0x49); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xC4); // mov r12, rax (size)
+    bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x85); bb_write_u8(cg.code, 0xE4); // test r12, r12
+    let rf_jg_seek = cg.code.size;
+    bb_write_u8(cg.code, 0x7F); bb_write_u8(cg.code, 0x00);         // jg rel8 .Lrf_seek_ok
+    // Virtual / procfs / seq_file fallback when lseek(SEEK_END) <= 0
+    bb_write_u8(cg.code, 0x49); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0xC4); bb_write_u32(cg.code, 65536); // mov r12, 65536
+    bb_write_u8(cg.code, 0xBF); bb_write_u32(cg.code, 65537);      // mov edi, 65537
+    cg_call_sym(cg, "__gat_alloc_mem");
+    bb_write_u8(cg.code, 0x49); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xC5); // mov r13, rax (buf)
+    bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xF6); // xor r14d, r14d (total = 0)
+    let rf_virt_loop = cg.code.size;
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xE2); // mov rdx, r12
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x29); bb_write_u8(cg.code, 0xF2); // sub rdx, r14
+    let rf_jle_vdone1 = cg.code.size;
+    bb_write_u8(cg.code, 0x7E); bb_write_u8(cg.code, 0x00);         // jle rel8 .Lrf_virt_done
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xDF); // mov rdi, rbx (fd)
+    bb_write_u8(cg.code, 0x4B); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x74); bb_write_u8(cg.code, 0x35); bb_write_u8(cg.code, 0x00); // lea rsi, [r13+r14+0]
+    bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC0);         // xor eax, eax (sys_read = 0)
+    bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x05);         // syscall
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x85); bb_write_u8(cg.code, 0xC0); // test rax, rax
+    let rf_jle_vdone2 = cg.code.size;
+    bb_write_u8(cg.code, 0x7E); bb_write_u8(cg.code, 0x00);         // jle rel8 .Lrf_virt_done
+    bb_write_u8(cg.code, 0x49); bb_write_u8(cg.code, 0x01); bb_write_u8(cg.code, 0xC6); // add r14, rax
+    let rf_jmp_vloop = cg.code.size;
+    bb_write_u8(cg.code, 0xEB); bb_write_u8(cg.code, 0x00);         // jmp rel8 .Lrf_virt_loop
+    cg_patch_rel8(cg, rf_jmp_vloop, rf_virt_loop);
+    let rf_virt_done = cg.code.size;
+    cg_patch_rel8(cg, rf_jle_vdone1, rf_virt_done);
+    cg_patch_rel8(cg, rf_jle_vdone2, rf_virt_done);
+    bb_write_u8(cg.code, 0x43); bb_write_u8(cg.code, 0xC6); bb_write_u8(cg.code, 0x44); bb_write_u8(cg.code, 0x35); bb_write_u8(cg.code, 0x00); bb_write_u8(cg.code, 0x00); // mov byte ptr [r13+r14+0], 0
+    let rf_jmp_close = cg.code.size;
+    bb_write_u8(cg.code, 0xEB); bb_write_u8(cg.code, 0x00);         // jmp rel8 .Lrf_close
+    // .Lrf_seek_ok:
+    cg_patch_rel8(cg, rf_jg_seek, cg.code.size);
     // sys_lseek(fd, 0, SEEK_SET (0))
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xDF); // mov rdi, rbx
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xF6); // xor rsi, rsi
@@ -2116,21 +2150,23 @@ fn cg_emit_runtime_linux(cg: CodeGen) {
     bb_write_u8(cg.code, 0xB8); bb_write_u32(cg.code, 0);          // mov eax, 0 (sys_read)
     bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x05);         // syscall
     bb_write_u8(cg.code, 0x43); bb_write_u8(cg.code, 0xC6); bb_write_u8(cg.code, 0x44); bb_write_u8(cg.code, 0x25); bb_write_u8(cg.code, 0x00); bb_write_u8(cg.code, 0x00); // mov byte ptr [r13+r12+0], 0
-    // sys_close(fd)
+    // .Lrf_close:
+    cg_patch_rel8(cg, rf_jmp_close, cg.code.size);
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xDF); // mov rdi, rbx
     bb_write_u8(cg.code, 0xB8); bb_write_u32(cg.code, 3);          // mov eax, 3 (sys_close)
     bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x05);         // syscall
     bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xE8); // mov rax, r13
-    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0xC4); bb_write_u8(cg.code, 0x10); // add rsp, 16
+    bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x5E);         // pop r14
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x5D);         // pop r13
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x5C);         // pop r12
     bb_write_u8(cg.code, 0x5B);                                     // pop rbx
     bb_write_u8(cg.code, 0x5D);                                     // pop rbp
     bb_write_u8(cg.code, 0xC3);                                     // ret
     // .Lrf_fail:
+    cg_patch_rel32(cg, rf_js_fail + 2, cg.code.size);
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x05); // lea rax, [rip + str_empty_const]
     cg_reloc(cg, "str_empty_const", 1);
-    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0xC4); bb_write_u8(cg.code, 0x10); // add rsp, 16
+    bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x5E);         // pop r14
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x5D);         // pop r13
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x5C);         // pop r12
     bb_write_u8(cg.code, 0x5B);                                     // pop rbx
