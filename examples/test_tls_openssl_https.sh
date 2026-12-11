@@ -4,12 +4,18 @@
 # ============================================================================
 set -e
 
-OPENSSL_BIN="/opt/homebrew/bin/openssl"
-if [ ! -x "$OPENSSL_BIN" ]; then
-    OPENSSL_BIN=$(command -v openssl || true)
-fi
+OPENSSL_BIN=""
+SYS_OPENSSL=$(command -v openssl || true)
+for cand in "/opt/homebrew/opt/openssl@3/bin/openssl" "/opt/homebrew/bin/openssl" "/usr/local/opt/openssl@3/bin/openssl" "$SYS_OPENSSL"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        if "$cand" version 2>/dev/null | grep -qi "OpenSSL 3"; then
+            OPENSSL_BIN="$cand"
+            break
+        fi
+    fi
+done
 if [ -z "$OPENSSL_BIN" ]; then
-    echo "SKIP: openssl not found"
+    echo "SKIP: OpenSSL 3 not found"
     exit 0
 fi
 

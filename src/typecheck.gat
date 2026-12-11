@@ -40,8 +40,8 @@ fn tc_new() -> TypeChecker {
     tc_add_primitive(tc, "void", TYPE_VOID, 0);
     tc_add_primitive(tc, "i8", TYPE_INT, 1);
     tc_add_primitive(tc, "i64", TYPE_INT, 8);
-    tc_add_primitive(tc, "f64", TYPE_F64, 8);
-    tc_add_primitive(tc, "f32", TYPE_F32, 4);
+    tc_add_primitive(tc, "f64", 9 /* TYPE_F64 */, 8);
+    tc_add_primitive(tc, "f32", 10 /* TYPE_F32 */, 4);
     tc_add_primitive(tc, "bool", TYPE_BOOL, 8);
     tc_add_primitive(tc, "string", TYPE_STRING, 8);
     tc_add_primitive(tc, "array", TYPE_INT, 8);
@@ -388,8 +388,8 @@ fn tc_type_kind_from_name(tc: TypeChecker, t_name: string) -> i64 {
     if str_len(t_name) == 0 { return TYPE_INT; }
     if str_eq(t_name, "void") { return TYPE_VOID; }
     if str_eq(t_name, "i64") || str_eq(t_name, "i8") || str_eq(t_name, "array") { return TYPE_INT; }
-    if str_eq(t_name, "f64") { return TYPE_F64; }
-    if str_eq(t_name, "f32") { return TYPE_F32; }
+    if str_eq(t_name, "f64") { return 9 /* TYPE_F64 */; }
+    if str_eq(t_name, "f32") { return 10 /* TYPE_F32 */; }
     if str_eq(t_name, "bool") { return TYPE_BOOL; }
     if str_eq(t_name, "string") { return TYPE_STRING; }
     if str_len(t_name) >= 4 {
@@ -452,13 +452,13 @@ fn tc_narrow_float_lit(node: ASTNode, target_type: string) {
     if !str_eq(target_type, "f32") { return; }
     if node.kind == AST_FLOAT_LIT {
         node.type_name = "f32";
-        node.type_kind = TYPE_F32;
+        node.type_kind = 10 /* TYPE_F32 */;
     } else if node.kind == AST_UN_OP && str_eq(node.str_val, "-") {
         if node.left != nil {
             tc_narrow_float_lit(node.left, "f32");
             if str_eq(node.left.type_name, "f32") {
                 node.type_name = "f32";
-                node.type_kind = TYPE_F32;
+                node.type_kind = 10 /* TYPE_F32 */;
             }
         }
     } else if node.kind == AST_BIN_OP && (str_eq(node.str_val, "+") || str_eq(node.str_val, "-") || str_eq(node.str_val, "*") || str_eq(node.str_val, "/")) {

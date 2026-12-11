@@ -2579,7 +2579,7 @@ fn cg_emit_net_linux(cg: CodeGen) {
 
     // 5. __gat_net_send(rdi: fd, rsi: data, rdx: len) -> rax
     cg_define_sym(cg, "__gat_net_send");
-    bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xD2); // xor r10, r10 (flags = 0)
+    bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xBA); bb_write_u32(cg.code, 16384); // mov r10d, 0x4000 (MSG_NOSIGNAL)
     bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC0); // xor r8, r8
     bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC9); // xor r9, r9
     bb_write_u8(cg.code, 0xB8); bb_write_u32(cg.code, 44); // mov eax, 44 (sys_sendto)
@@ -2631,6 +2631,15 @@ fn cg_emit_net_linux(cg: CodeGen) {
     bb_write_u8(cg.code, 0x66); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xF2);
     // ip_u32 in rsi
     bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x75); bb_write_u8(cg.code, 0xF4); // mov [rbp-12], esi
+
+    // setsockopt(rdi=fd, rsi=1 SOL_SOCKET, rdx=2 SO_REUSEADDR, r10=&one, r8=4) -> syscall 54
+    bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xEC); bb_write_u32(cg.code, 1); // mov dword [rbp-20], 1
+    bb_write_u8(cg.code, 0xBE); bb_write_u32(cg.code, 1);     // mov esi, 1
+    bb_write_u8(cg.code, 0xBA); bb_write_u32(cg.code, 2);     // mov edx, 2
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xEC); // lea r10, [rbp-20]
+    bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xB8); bb_write_u32(cg.code, 4); // mov r8d, 4
+    bb_write_u8(cg.code, 0xB8); bb_write_u32(cg.code, 54);    // mov eax, 54 (sys_setsockopt)
+    bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x05);    // syscall
 
     // sys_bind(rdi: fd, rsi: &sockaddr_in, rdx: 16)
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x75); bb_write_u8(cg.code, 0xF0); // lea rsi, [rbp-16]

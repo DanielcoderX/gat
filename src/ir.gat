@@ -115,8 +115,8 @@ fn ir_type_kind(ctx: IRContext, type_name: string) -> i64 {
     if str_len(type_name) == 0 { return TYPE_INT; }
     if str_eq(type_name, "void") { return TYPE_VOID; }
     if str_eq(type_name, "i64") || str_eq(type_name, "i8") || str_eq(type_name, "array") { return TYPE_INT; }
-    if str_eq(type_name, "f64") { return TYPE_F64; }
-    if str_eq(type_name, "f32") { return TYPE_F32; }
+    if str_eq(type_name, "f64") { return 9 /* TYPE_F64 */; }
+    if str_eq(type_name, "f32") { return 10 /* TYPE_F32 */; }
     if str_eq(type_name, "bool") { return TYPE_BOOL; }
     if str_eq(type_name, "string") { return TYPE_STRING; }
     if str_len(type_name) >= 4 {
@@ -136,8 +136,8 @@ fn ir_type_kind(ctx: IRContext, type_name: string) -> i64 {
 }
 
 fn ir_float_code(type_kind: i64) -> i64 {
-    if type_kind == TYPE_F64 { return 1; }
-    if type_kind == TYPE_F32 { return 2; }
+    if type_kind == 9 /* TYPE_F64 */ { return 1; }
+    if type_kind == 10 /* TYPE_F32 */ { return 2; }
     return 0;
 }
 
@@ -610,12 +610,12 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
 
     if expr.kind == AST_FLOAT_LIT {
         let dest = ir_alloc_val(ctx);
-        let inst = ir_emit(ctx, IR_OP_CONST_FLOAT, dest, 0);
-        if expr.type_kind == TYPE_F32 || str_eq(expr.type_name, "f32") {
-            inst.type_kind = TYPE_F32;
+        let inst = ir_emit(ctx, 25 /* IR_OP_CONST_FLOAT */, dest, 0);
+        if expr.type_kind == 10 /* TYPE_F32 */ || str_eq(expr.type_name, "f32") {
+            inst.type_kind = 10 /* TYPE_F32 */;
             inst.int_val = ir_f64_bits_to_f32_bits(expr.int_val);
         } else {
-            inst.type_kind = TYPE_F64;
+            inst.type_kind = 9 /* TYPE_F64 */;
             inst.int_val = expr.int_val;
         }
         return dest;
@@ -627,7 +627,7 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
         let src_kind = ir_type_kind(ctx, src_t);
         let dst_kind = ir_type_kind(ctx, expr.type_name);
         let dest = ir_alloc_val(ctx);
-        let inst = ir_emit(ctx, IR_OP_CAST, dest, src_val);
+        let inst = ir_emit(ctx, 26 /* IR_OP_CAST */, dest, src_val);
         inst.type_kind = dst_kind;
         inst.extra = src_kind;
         return dest;
@@ -733,15 +733,15 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
         let rt = ir_get_expr_type(ctx, expr.right);
         if str_eq(lt, "f64") && str_eq(rt, "f32") {
             let widened_r = ir_alloc_val(ctx);
-            let cast_inst = ir_emit(ctx, IR_OP_CAST, widened_r, right);
-            cast_inst.type_kind = TYPE_F64;
-            cast_inst.extra = TYPE_F32;
+            let cast_inst = ir_emit(ctx, 26 /* IR_OP_CAST */, widened_r, right);
+            cast_inst.type_kind = 9 /* TYPE_F64 */;
+            cast_inst.extra = 10 /* TYPE_F32 */;
             right = widened_r;
         } else if str_eq(lt, "f32") && str_eq(rt, "f64") {
             let widened_l = ir_alloc_val(ctx);
-            let cast_inst = ir_emit(ctx, IR_OP_CAST, widened_l, left);
-            cast_inst.type_kind = TYPE_F64;
-            cast_inst.extra = TYPE_F32;
+            let cast_inst = ir_emit(ctx, 26 /* IR_OP_CAST */, widened_l, left);
+            cast_inst.type_kind = 9 /* TYPE_F64 */;
+            cast_inst.extra = 10 /* TYPE_F32 */;
             left = widened_l;
         }
         let dest = ir_alloc_val(ctx);
@@ -749,9 +749,9 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
         inst.src2 = right;
         inst.str_val = expr.str_val;
         if str_eq(lt, "f64") || str_eq(rt, "f64") {
-            inst.type_kind = TYPE_F64;
+            inst.type_kind = 9 /* TYPE_F64 */;
         } else if str_eq(lt, "f32") || str_eq(rt, "f32") {
-            inst.type_kind = TYPE_F32;
+            inst.type_kind = 10 /* TYPE_F32 */;
         }
         return dest;
     }
@@ -764,9 +764,9 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
         if str_eq(expr.str_val, "-") {
             let lt = ir_get_expr_type(ctx, expr.left);
             if str_eq(lt, "f64") {
-                inst.type_kind = TYPE_F64;
+                inst.type_kind = 9 /* TYPE_F64 */;
             } else if str_eq(lt, "f32") {
-                inst.type_kind = TYPE_F32;
+                inst.type_kind = 10 /* TYPE_F32 */;
             }
         }
         return dest;
@@ -775,7 +775,7 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
     if expr.kind == AST_CALL {
         if str_eq(expr.str_val, "__gat_closure_env") {
             let dest = ir_alloc_val(ctx);
-            ir_emit(ctx, IR_OP_CLOSURE_ENV, dest, 0);
+            ir_emit(ctx, 27 /* IR_OP_CLOSURE_ENV */, dest, 0);
             return dest;
         }
         if str_eq(expr.str_val, "__gat_make_closure") {
@@ -788,7 +788,7 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
                 }
             }
             let dest = ir_alloc_val(ctx);
-            let mc = ir_emit(ctx, IR_OP_MAKE_CLOSURE, dest, fn_v);
+            let mc = ir_emit(ctx, 28 /* IR_OP_MAKE_CLOSURE */, dest, fn_v);
             mc.src2 = env_v;
             return dest;
         }
@@ -865,11 +865,11 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
                     } else if str_eq(t_name, "bool") {
                         t_kind = TYPE_BOOL;
                     } else if str_eq(t_name, "f64") {
-                        t_kind = TYPE_F64;
+                        t_kind = 9 /* TYPE_F64 */;
                     } else if str_eq(t_name, "f32") {
-                        t_kind = TYPE_F32;
+                        t_kind = 10 /* TYPE_F32 */;
                     } else if arg.kind == AST_FLOAT_LIT {
-                        t_kind = TYPE_F64;
+                        t_kind = 9 /* TYPE_F64 */;
                     }
                 }
                 inst.type_kind = t_kind;
@@ -1368,11 +1368,11 @@ fn ir_build_expr_inner(ctx: IRContext, expr: ASTNode) -> i64 {
             } else if arg.kind == AST_BOOL_LIT || str_eq(type_n, "bool") {
                 inst.type_kind = TYPE_BOOL;
             } else if str_eq(type_n, "f64") {
-                inst.type_kind = TYPE_F64;
+                inst.type_kind = 9 /* TYPE_F64 */;
             } else if str_eq(type_n, "f32") {
-                inst.type_kind = TYPE_F32;
+                inst.type_kind = 10 /* TYPE_F32 */;
             } else if arg.kind == AST_FLOAT_LIT {
-                inst.type_kind = TYPE_F64;
+                inst.type_kind = 9 /* TYPE_F64 */;
             } else {
                 inst.type_kind = TYPE_INT;
             }

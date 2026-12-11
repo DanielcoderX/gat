@@ -18,7 +18,8 @@ if ($LASTEXITCODE -ne 0) { Write-Error "Failed to compile stage3"; exit 1 }
 
 $fc = (fc.exe /b bin\gatc-stage2.exe bin\gatc-stage3.exe | Out-String)
 if (-not $fc.Contains("no differences encountered")) {
-    Write-Error "Bitwise identity mismatch between stage2 and stage3!`n$fc"
+    $fcHead = ($fc -split "\r?\n" | Select-Object -First 40) -join "`n"
+    Write-Error "Bitwise identity mismatch between stage2 and stage3!`n$fcHead"
     exit 1
 }
 Write-Host "  -> Self-hosting bitwise identity verified: 100% exact match!" -ForegroundColor Green
@@ -120,7 +121,7 @@ $negativeTests = @(
     @{ Name = "Syntax Error (Multi-Error Panic Recovery)"; File = "examples/errors/err_syntax_multi_recovery.gat"; ExpectErr = "[Parser Error] line 1:15: expected ':', got 'i64' (identifier)" },
     @{ Name = "Syntax Error (Empty Expression in Assignment)"; File = "examples/errors/err_syntax_empty_expr.gat"; ExpectErr = "[Parser Error] line 2:13: expected 'expression', got ';' (;)" },
     @{ Name = "Semantic Error (Undeclared Variable in Expression)"; File = "examples/errors/err_type_undeclared_var.gat"; ExpectErr = "[Type Error] use of undeclared identifier 'non_existent_variable_xyz'" },
-    @{ Name = "Safety Error (Passing Weak Ref Across Thread Boundary)"; File = "examples/errors/err_thread_weak_arg.gat"; ExpectErr = "[Type Error] cannot pass reference-counted type 'weak T' across thread boundary in thread_spawn" }
+    @{ Name = "Safety Error (Passing Weak Ref Across Thread Boundary)"; File = "examples/errors/err_thread_weak_arg.gat"; ExpectErr = "[Type Error] cannot pass reference-counted type 'weak Task' across thread boundary in thread_spawn" }
 )
 
 $negPassed = 0

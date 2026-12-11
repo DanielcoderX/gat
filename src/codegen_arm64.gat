@@ -1403,15 +1403,38 @@ fn cg_arm64_emit_net_runtime(cg: CodeGen) {
     // 1. __gat_net_socket(x0: family, x1: type, x2: proto) -> x0
     cg_define_sym(cg, "__gat_net_socket");
     if target_is_macos(cg.target) {
+        a64_sub_imm(cg.code, A64_SP, A64_SP, 32);
+        a64_str_imm(cg.code, A64_FP, A64_SP, 0);
+        a64_str_imm(cg.code, A64_LR, A64_SP, 8);
+        a64_add_imm(cg.code, A64_FP, A64_SP, 0);
         a64_mov_imm(cg.code, A64_X16, 97); // sys_socket = 97 (Darwin)
         a64_svc_darwin(cg.code);
-        a64_b_cond(cg.code, A64_COND_CC, 2);
+        let p_sock_err = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_CS, 0);
+        a64_str_imm(cg.code, A64_X0, A64_FP, 16);
+        a64_mov_imm(cg.code, A64_X9, 1);
+        a64_str_w_imm(cg.code, A64_X9, A64_FP, 24);
+        a64_mov_imm(cg.code, A64_X1, 65535); // SOL_SOCKET = 0xffff
+        a64_mov_imm(cg.code, A64_X2, 4130);  // SO_NOSIGPIPE = 0x1022
+        a64_add_imm(cg.code, A64_X3, A64_FP, 24);
+        a64_mov_imm(cg.code, A64_X4, 4);
+        a64_mov_imm(cg.code, A64_X16, 105);  // sys_setsockopt = 105
+        a64_svc_darwin(cg.code);
+        a64_ldr_imm(cg.code, A64_X0, A64_FP, 16);
+        let p_sock_done = cg.code.size;
+        a64_b(cg.code, 0);
+        cg_a64_patch_b_cond(cg.code, p_sock_err, A64_COND_CS);
         a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
+        cg_a64_patch_b(cg.code, p_sock_done);
+        a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+        a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+        a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+        a64_ret(cg.code, A64_LR);
     } else {
         a64_mov_imm(cg.code, A64_X8, 198); // sys_socket = 198 (Linux AArch64)
         a64_svc(cg.code);
+        a64_ret(cg.code, A64_LR);
     }
-    a64_ret(cg.code, A64_LR);
 
     // 2. __gat_net_close(x0: fd) -> x0
     cg_define_sym(cg, "__gat_net_close");
@@ -1441,30 +1464,56 @@ fn cg_arm64_emit_net_runtime(cg: CodeGen) {
 
     // 4. __gat_net_accept(x0: fd) -> x0
     cg_define_sym(cg, "__gat_net_accept");
-    a64_mov_imm(cg.code, A64_X1, 0); // addr = NULL
-    a64_mov_imm(cg.code, A64_X2, 0); // addrlen = NULL
     if target_is_macos(cg.target) {
+        a64_sub_imm(cg.code, A64_SP, A64_SP, 32);
+        a64_str_imm(cg.code, A64_FP, A64_SP, 0);
+        a64_str_imm(cg.code, A64_LR, A64_SP, 8);
+        a64_add_imm(cg.code, A64_FP, A64_SP, 0);
+        a64_mov_imm(cg.code, A64_X1, 0); // addr = NULL
+        a64_mov_imm(cg.code, A64_X2, 0); // addrlen = NULL
         a64_mov_imm(cg.code, A64_X16, 30); // sys_accept = 30 (Darwin)
         a64_svc_darwin(cg.code);
-        a64_b_cond(cg.code, A64_COND_CC, 2);
+        let p_acc_err = cg.code.size;
+        a64_b_cond(cg.code, A64_COND_CS, 0);
+        a64_str_imm(cg.code, A64_X0, A64_FP, 16);
+        a64_mov_imm(cg.code, A64_X9, 1);
+        a64_str_w_imm(cg.code, A64_X9, A64_FP, 24);
+        a64_mov_imm(cg.code, A64_X1, 65535); // SOL_SOCKET = 0xffff
+        a64_mov_imm(cg.code, A64_X2, 4130);  // SO_NOSIGPIPE = 0x1022
+        a64_add_imm(cg.code, A64_X3, A64_FP, 24);
+        a64_mov_imm(cg.code, A64_X4, 4);
+        a64_mov_imm(cg.code, A64_X16, 105);  // sys_setsockopt = 105
+        a64_svc_darwin(cg.code);
+        a64_ldr_imm(cg.code, A64_X0, A64_FP, 16);
+        let p_acc_done = cg.code.size;
+        a64_b(cg.code, 0);
+        cg_a64_patch_b_cond(cg.code, p_acc_err, A64_COND_CS);
         a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
+        cg_a64_patch_b(cg.code, p_acc_done);
+        a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
+        a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
+        a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+        a64_ret(cg.code, A64_LR);
     } else {
+        a64_mov_imm(cg.code, A64_X1, 0); // addr = NULL
+        a64_mov_imm(cg.code, A64_X2, 0); // addrlen = NULL
         a64_mov_imm(cg.code, A64_X8, 202); // sys_accept = 202 (Linux AArch64)
         a64_svc(cg.code);
+        a64_ret(cg.code, A64_LR);
     }
-    a64_ret(cg.code, A64_LR);
 
     // 5. __gat_net_send(x0: fd, x1: data, x2: len) -> x0
     cg_define_sym(cg, "__gat_net_send");
-    a64_mov_imm(cg.code, A64_X3, 0); // flags = 0
     a64_mov_imm(cg.code, A64_X4, 0); // dest_addr = NULL
     a64_mov_imm(cg.code, A64_X5, 0); // addrlen = 0
     if target_is_macos(cg.target) {
+        a64_mov_imm(cg.code, A64_X3, 0); // flags = 0 (SO_NOSIGPIPE set on fd)
         a64_mov_imm(cg.code, A64_X16, 133); // sys_sendto = 133 (Darwin)
         a64_svc_darwin(cg.code);
         a64_b_cond(cg.code, A64_COND_CC, 2);
         a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
     } else {
+        a64_mov_imm(cg.code, A64_X3, 16384); // MSG_NOSIGNAL = 0x4000
         a64_mov_imm(cg.code, A64_X8, 206); // sys_sendto = 206 (Linux AArch64)
         a64_svc(cg.code);
     }
@@ -1541,7 +1590,7 @@ fn cg_arm64_emit_net_runtime(cg: CodeGen) {
 
     // 8. __gat_net_bind(x0: fd, x1: ip_u32, x2: port) -> x0
     cg_define_sym(cg, "__gat_net_bind");
-    a64_sub_imm(cg.code, A64_SP, A64_SP, 32);
+    a64_sub_imm(cg.code, A64_SP, A64_SP, 48);
     a64_str_imm(cg.code, A64_FP, A64_SP, 0);
     a64_str_imm(cg.code, A64_LR, A64_SP, 8);
     a64_add_imm(cg.code, A64_FP, A64_SP, 0);
@@ -1572,6 +1621,25 @@ fn cg_arm64_emit_net_runtime(cg: CodeGen) {
     // IPv4 address in x1 (ip_u32)
     a64_str_w_imm(cg.code, A64_X1, A64_FP, 20);
 
+    // Enable SO_REUSEADDR before bind
+    a64_str_imm(cg.code, A64_X0, A64_FP, 32);
+    a64_mov_imm(cg.code, A64_X9, 1);
+    a64_str_w_imm(cg.code, A64_X9, A64_FP, 40);
+    a64_add_imm(cg.code, A64_X3, A64_FP, 40);
+    a64_mov_imm(cg.code, A64_X4, 4);
+    if target_is_macos(cg.target) {
+        a64_mov_imm(cg.code, A64_X1, 65535); // SOL_SOCKET = 0xffff
+        a64_mov_imm(cg.code, A64_X2, 4);     // SO_REUSEADDR = 4
+        a64_mov_imm(cg.code, A64_X16, 105);  // sys_setsockopt = 105
+        a64_svc_darwin(cg.code);
+    } else {
+        a64_mov_imm(cg.code, A64_X1, 1);     // SOL_SOCKET = 1
+        a64_mov_imm(cg.code, A64_X2, 2);     // SO_REUSEADDR = 2
+        a64_mov_imm(cg.code, A64_X8, 208);   // sys_setsockopt = 208
+        a64_svc(cg.code);
+    }
+    a64_ldr_imm(cg.code, A64_X0, A64_FP, 32);
+
     // sys_bind(fd: x0, addr: FP+16, addrlen: 16)
     a64_add_imm(cg.code, A64_X1, A64_FP, 16);
     a64_mov_imm(cg.code, A64_X2, 16);
@@ -1587,7 +1655,7 @@ fn cg_arm64_emit_net_runtime(cg: CodeGen) {
 
     a64_ldr_imm(cg.code, A64_FP, A64_SP, 0);
     a64_ldr_imm(cg.code, A64_LR, A64_SP, 8);
-    a64_add_imm(cg.code, A64_SP, A64_SP, 32);
+    a64_add_imm(cg.code, A64_SP, A64_SP, 48);
     a64_ret(cg.code, A64_LR);
 }
 

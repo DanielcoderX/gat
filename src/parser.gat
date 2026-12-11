@@ -126,7 +126,7 @@ fn get_precedence(kind: i64) -> i64 {
     if kind == TOK_SLASH || kind == TOK_STAR || kind == TOK_PERCENT { return PREC_PRODUCT; }
     if kind == TOK_AS { return PREC_PREFIX; }
     if kind == TOK_LPAREN { return PREC_CALL; }
-    if kind == TOK_QUESTION { return PREC_CALL; }
+    if kind == 66 /* TOK_QUESTION */ { return PREC_CALL; }
     if kind == TOK_LBRACKET { return PREC_INDEX; }
     if kind == TOK_DOT { return PREC_MEMBER; }
     return PREC_LOWEST;
@@ -510,12 +510,12 @@ fn parse_expression(p: Parser, prec: i64) -> ASTNode {
             left: nil, right: nil, child: nil, next: nil,
             line: tok_line, col: tok_col
         };
-    } else if parser_cur_is(p, TOK_FLOAT) {
+    } else if parser_cur_is(p, 5 /* TOK_FLOAT */) {
         left = new ASTNode {
-            kind: AST_FLOAT_LIT,
+            kind: 36 /* AST_FLOAT_LIT */,
             int_val: p.cur_tok.val_i64,
             str_val: p.cur_tok.lit,
-            type_kind: TYPE_F64,
+            type_kind: 9 /* TYPE_F64 */,
             type_name: "f64",
             left: nil, right: nil, child: nil, next: nil,
             line: tok_line, col: tok_col
@@ -800,7 +800,7 @@ fn parse_expression(p: Parser, prec: i64) -> ASTNode {
                         line: left.line, col: left.col
                     };
                 }
-            } else if peek_kind == TOK_QUESTION {
+            } else if peek_kind == 66 /* TOK_QUESTION */ {
                 parser_next_token(p);
                 let q_line = p.cur_tok.line;
                 let q_col = p.cur_tok.col;
@@ -2245,7 +2245,7 @@ fn parse_program(p: Parser) -> ASTNode {
                 parser_next_token(p);
             }
             decl = new ASTNode {
-                kind: AST_IMPORT_DECL,
+                kind: 18 /* AST_IMPORT_DECL */,
                 str_val: imp_path,
                 type_name: alias_name,
                 left: nil, right: nil, child: nil, next: nil,
@@ -2364,7 +2364,7 @@ fn resolve_imports_with_parser(p: Parser, prog: ASTNode, loaded: FileList) -> AS
         let next_cur = cur.next;
         cur.next = nil;
 
-        if cur.kind == AST_IMPORT_DECL {
+        if cur.kind == 18 /* AST_IMPORT_DECL */ {
             let import_path = cur.str_val;
             let alias_name = cur.type_name;
 

@@ -28,6 +28,7 @@ run_test() {
     set -e
     if [ "$code" -ne "$expected_code" ]; then
         echo "FAIL $file: expected exit code $expected_code, got $code"
+        echo "$output"
         exit 1
     fi
     if [ -n "$expect" ] && [[ "$output" != *"$expect"* ]]; then
