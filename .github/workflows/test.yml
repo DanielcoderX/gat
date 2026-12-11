@@ -11,6 +11,7 @@ jobs:
   test-windows:
     name: Build & Verify Windows Toolchain
     runs-on: windows-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -54,6 +55,7 @@ jobs:
     name: Verify Linux Native Direct Syscalls & Bootstrap
     needs: test-windows
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -97,6 +99,11 @@ jobs:
           chmod +x print_linux
           ./print_linux
 
+          echo "=== 4b. Linux Event Loop (epoll) ==="
+          ./bin/gat build examples/test_event.gat -o event_linux --target=linux
+          chmod +x event_linux
+          timeout 15 ./event_linux
+
           echo "=== 5. Native Linux Self-Compilation Bootstrap ==="
           ./bin/gatc src/compiler.gat -o gatc-gen2 --target=linux
           chmod +x gatc-gen2
@@ -109,6 +116,7 @@ jobs:
     name: Verify macOS ARM64 Native Mach-O & Bootstrap
     needs: test-windows
     runs-on: macos-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository

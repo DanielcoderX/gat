@@ -32,6 +32,37 @@ Remove-Item -Force bin\gatc-stage1.exe, bin\gatc-stage2.exe, bin\gatc-stage3.exe
 # 2. Example Test Suite
 Write-Host "[3/3] Running Language Feature Tests..." -ForegroundColor Cyan
 
+function Invoke-TimedProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$FileName,
+        [string]$Arguments = "",
+        [int]$TimeoutMs = 30000
+    )
+    $pinfo = New-Object System.Diagnostics.ProcessStartInfo
+    $pinfo.FileName = $FileName
+    if ($Arguments) { $pinfo.Arguments = $Arguments }
+    $pinfo.RedirectStandardOutput = $true
+    $pinfo.RedirectStandardError = $true
+    $pinfo.UseShellExecute = $false
+    $pinfo.CreateNoWindow = $true
+
+    $proc = [System.Diagnostics.Process]::Start($pinfo)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $exited = $proc.WaitForExit($TimeoutMs)
+    if (-not $exited) {
+        try { $proc.Kill() } catch {}
+        try { [void][System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), 2000) } catch {}
+        $outStr = if ($outTask.IsCompleted -and -not $outTask.IsFaulted) { $outTask.Result } else { "" }
+        $errStr = if ($errTask.IsCompleted -and -not $errTask.IsFaulted) { $errTask.Result } else { "" }
+        return @{ TimedOut = $true; ExitCode = -1; StdOut = $outStr; StdErr = $errStr }
+    }
+    try { [void][System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), 5000) } catch {}
+    $outStr = if ($outTask.IsCompleted -and -not $outTask.IsFaulted) { $outTask.Result } else { "" }
+    $errStr = if ($errTask.IsCompleted -and -not $errTask.IsFaulted) { $errTask.Result } else { "" }
+    return @{ TimedOut = $false; ExitCode = $proc.ExitCode; StdOut = $outStr; StdErr = $errStr }
+}
+
 $testCases = @(
     @{ Name = "Hello World"; File = "examples/hello.gat"; Args = @(); Expect = "hello bootstrap!"; ExpectedCode = 0 },
     @{ Name = "Exit Code 42"; File = "examples/ret42.gat"; Args = @(); Expect = $null; ExpectedCode = 42 },
@@ -82,25 +113,23 @@ foreach ($t in $testCases) {
         exit 1
     }
 
-    $pinfo = New-Object System.Diagnostics.ProcessStartInfo
-    $pinfo.FileName = (Resolve-Path $outBin).Path
-    $pinfo.Arguments = ($t.Args -join " ")
-    $pinfo.RedirectStandardOutput = $true
-    $pinfo.UseShellExecute = $false
-    $pinfo.CreateNoWindow = $true
+    $res = Invoke-TimedProcess -FileName (Resolve-Path $outBin).Path -Arguments ($t.Args -join " ") -TimeoutMs 30000
+    $output = $res.StdOut
+    $errOut = $res.StdErr
+    $exitCode = $res.ExitCode
 
-    $proc = [System.Diagnostics.Process]::Start($pinfo)
-    $output = $proc.StandardOutput.ReadToEnd()
-    $proc.WaitForExit()
-    $exitCode = $proc.ExitCode
+    if ($res.TimedOut) {
+        Write-Host "  [FAIL] $($t.Name): Timed out after 30s`n$output`n$errOut" -ForegroundColor Red
+        exit 1
+    }
 
     if ($exitCode -ne $t.ExpectedCode) {
-        Write-Host "  [FAIL] $($t.Name): Expected exit code $($t.ExpectedCode), got $exitCode" -ForegroundColor Red
+        Write-Host "  [FAIL] $($t.Name): Expected exit code $($t.ExpectedCode), got $exitCode`n$output`n$errOut" -ForegroundColor Red
         exit 1
     }
 
     if ($null -ne $t.Expect -and -not $output.Contains($t.Expect)) {
-        Write-Host "  [FAIL] $($t.Name): Expected substring '$($t.Expect)' not found in output:`n$output" -ForegroundColor Red
+        Write-Host "  [FAIL] $($t.Name): Expected substring '$($t.Expect)' not found in output:`n$output`n$errOut" -ForegroundColor Red
         exit 1
     }
 
@@ -129,18 +158,14 @@ foreach ($nt in $negativeTests) {
     $outBin = "bin\test_err_out.exe"
     if (Test-Path $outBin) { Remove-Item -Force $outBin }
 
-    $pinfo = New-Object System.Diagnostics.ProcessStartInfo
-    $pinfo.FileName = (Resolve-Path "bin\gatc.exe").Path
-    $pinfo.Arguments = "$($nt.File) -o $outBin"
-    $pinfo.RedirectStandardOutput = $true
-    $pinfo.RedirectStandardError = $true
-    $pinfo.UseShellExecute = $false
-    $pinfo.CreateNoWindow = $true
+    $res = Invoke-TimedProcess -FileName (Resolve-Path "bin\gatc.exe").Path -Arguments "$($nt.File) -o $outBin" -TimeoutMs 30000
+    $output = $res.StdOut + $res.StdErr
+    $exitCode = $res.ExitCode
 
-    $proc = [System.Diagnostics.Process]::Start($pinfo)
-    $output = $proc.StandardOutput.ReadToEnd() + $proc.StandardError.ReadToEnd()
-    $proc.WaitForExit()
-    $exitCode = $proc.ExitCode
+    if ($res.TimedOut) {
+        Write-Host "  [FAIL] $($nt.Name): Compiler timed out after 30s`n$output" -ForegroundColor Red
+        exit 1
+    }
 
     if ($exitCode -eq 0) {
         Write-Host "  [FAIL] $($nt.Name): Expected compilation to fail, but succeeded with code 0" -ForegroundColor Red
@@ -189,9 +214,16 @@ Write-Host "  [PASS] gat lint CLI verified" -ForegroundColor Green
 
 # 6. Language Server (LSP) Verification
 Write-Host "`n[6/7] Running Language Server (LSP) Tests..." -ForegroundColor Cyan
-& node editors\vscode\test_lsp.js
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "  [FAIL] Language Server tests failed!" -ForegroundColor Red
+$nodeBin = (Get-Command "node").Source
+$lspRes = Invoke-TimedProcess -FileName $nodeBin -Arguments "editors\vscode\test_lsp.js" -TimeoutMs 30000
+if ($lspRes.StdOut) { Write-Host $lspRes.StdOut.TrimEnd() }
+if ($lspRes.StdErr) { Write-Host $lspRes.StdErr.TrimEnd() -ForegroundColor Yellow }
+if ($lspRes.TimedOut) {
+    Write-Host "  [FAIL] Language Server tests timed out after 30s!" -ForegroundColor Red
+    exit 1
+}
+if ($lspRes.ExitCode -ne 0) {
+    Write-Host "  [FAIL] Language Server tests failed (exit $($lspRes.ExitCode))!" -ForegroundColor Red
     exit 1
 }
 

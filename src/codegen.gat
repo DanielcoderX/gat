@@ -2736,9 +2736,17 @@ fn cg_emit_net_linux(cg: CodeGen) {
     bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xB8);
     bb_write_u8(cg.code, 0xB8); bb_write_u32(cg.code, 233);
     bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x05);
+    let epw_l_reg_chk = cg.code.size;
+    cg_patch_rel8(cg, epw_l_reg_jne, epw_l_reg_chk);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x85); bb_write_u8(cg.code, 0xC0); // test rax, rax
+    let epw_l_reg_ok = cg.code.size;
+    bb_write_u8(cg.code, 0x79); bb_write_u8(cg.code, 0x00); // jns epw_l_reg_next
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xC8); // mov rcx, [rbp-56]
+    bb_write_u8(cg.code, 0x49); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0x44); bb_write_u8(cg.code, 0xCD); bb_write_u8(cg.code, 0x00); bb_write_u32(cg.code, 4); // mov qword ptr [r13+rcx*8], 4
+    bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xFF); // xor r15d, r15d (timeout_ms = 0)
     let epw_l_reg_next = cg.code.size;
     cg_patch_rel8(cg, epw_l_reg_js, epw_l_reg_next);
-    cg_patch_rel8(cg, epw_l_reg_jne, epw_l_reg_next);
+    cg_patch_rel8(cg, epw_l_reg_ok, epw_l_reg_next);
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xC8); // inc qword ptr [rbp-56]
     let epw_l_reg_jmp = cg.code.size;
     bb_write_u8(cg.code, 0xE9); bb_write_u32(cg.code, 0);
@@ -2820,6 +2828,25 @@ fn cg_emit_net_linux(cg: CodeGen) {
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x7D); bb_write_u8(cg.code, 0xD0); // mov rdi, ev_buf
     cg_call_sym(cg, "__gat_free_mem");
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xC8); // mov rax, nready
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x85); bb_write_u8(cg.code, 0xC0); // test rax, rax
+    let epw_l_cnt_js = cg.code.size;
+    bb_write_u8(cg.code, 0x78); bb_write_u8(cg.code, 0x00); // js done (preserve err)
+    bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC0); // xor eax, eax
+    bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC9); // xor ecx, ecx
+    let epw_l_cnt_loop = cg.code.size;
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x39); bb_write_u8(cg.code, 0xF1); // cmp rcx, r14
+    let epw_l_cnt_jge = cg.code.size;
+    bb_write_u8(cg.code, 0x7D); bb_write_u8(cg.code, 0x00);
+    bb_write_u8(cg.code, 0x49); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0x7C); bb_write_u8(cg.code, 0xCD); bb_write_u8(cg.code, 0x00); bb_write_u8(cg.code, 0x00); // cmp qword ptr [r13+rcx*8], 0
+    bb_write_u8(cg.code, 0x74); bb_write_u8(cg.code, 0x03); // jz +3
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xC0); // inc rax
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xC1); // inc rcx
+    let epw_l_cnt_jmp = cg.code.size;
+    bb_write_u8(cg.code, 0xEB); bb_write_u8(cg.code, 0x00);
+    cg_patch_rel8(cg, epw_l_cnt_jmp, epw_l_cnt_loop);
+    let epw_l_cnt_done = cg.code.size;
+    cg_patch_rel8(cg, epw_l_cnt_js, epw_l_cnt_done);
+    cg_patch_rel8(cg, epw_l_cnt_jge, epw_l_cnt_done);
     cg_patch_rel32(cg, epw_l_jmp_end1 + 1, cg.code.size);
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x65); bb_write_u8(cg.code, 0xD8);
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0x5F);
