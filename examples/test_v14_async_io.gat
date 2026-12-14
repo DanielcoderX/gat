@@ -1,0 +1,64 @@
+import "std/async.gat";
+
+class AsyncCounter {
+    ok: i64;
+}
+
+async fn server_task(listener: AsyncTcpListener, ctr: AsyncCounter) -> i64 {
+    let acc = await async_tcp_accept(listener);
+    if !result_is_ok(acc) { return 1; }
+    let cli = result_unwrap(acc);
+    let rd = await async_tcp_read(cli, 256);
+    if !result_is_ok(rd) { return 1; }
+    let msg = result_unwrap(rd);
+    if str_eq(msg, "ping_v14") {
+        let wr = await async_tcp_write(cli, "pong_v14");
+        if result_is_ok(wr) {
+            ctr.ok = ctr.ok + 1;
+        }
+    }
+    async_tcp_close(cli);
+    return 0;
+}
+
+async fn client_task(r: AsyncReactor, port: i64, ctr: AsyncCounter) -> i64 {
+    await async_sleep(10);
+    let conn = await async_tcp_connect(r, "127.0.0.1", port);
+    if !result_is_ok(conn) { return 1; }
+    let st = result_unwrap(conn);
+    let wr = await async_tcp_write(st, "ping_v14");
+    if !result_is_ok(wr) { return 1; }
+    let rd = await async_tcp_read(st, 256);
+    if !result_is_ok(rd) { return 1; }
+    if str_eq(result_unwrap(rd), "pong_v14") {
+        ctr.ok = ctr.ok + 1;
+    }
+    async_tcp_close(st);
+    return 0;
+}
+
+fn main() -> i64 {
+    let r = async_reactor_new();
+    let ctr = new AsyncCounter { ok: 0 };
+    let port: i64 = 19414;
+    let lres = async_tcp_listen(r, "127.0.0.1", port);
+    if !result_is_ok(lres) {
+        print("FAIL async_tcp_listen\n");
+        return 1;
+    }
+    let listener = result_unwrap(lres);
+
+    let f_srv = server_task(listener, ctr);
+    let f_cli = client_task(r, port, ctr);
+    async_spawn(r.loop_ctx, f_srv);
+    async_spawn(r.loop_ctx, f_cli);
+    event_loop_run(r.loop_ctx);
+    async_listener_close(listener);
+
+    if ctr.ok == 2 {
+        print("V14 ASYNC IO PASS\n");
+        return 0;
+    }
+    print("V14 ASYNC IO FAIL: ", ctr.ok, "\n");
+    return 1;
+}

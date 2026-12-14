@@ -1,0 +1,394 @@
+// ============================================================================
+// std/ca.gat - OS Root CA Store Loader & X.509 Chain Verifier
+// ============================================================================
+
+import "std/crypto.gat";
+import "std/str.gat";
+
+// Key/Algorithm kinds:
+// 1 = Ed25519
+// 2 = ECDSA P-256 (secp256r1 + SHA-256)
+// 3 = RSA PKCS#1 v1.5 (SHA-256)
+// 4 = RSA-PSS (SHA-256)
+
+class CaDerElem {
+    tag: i64;
+    val_off: i64;
+    val_len: i64;
+    next_off: i64;
+}
+
+class CaEntry {
+    subject_der: raw i8;
+    subject_len: i64;
+    key_kind: i64;
+    pk_buf: raw i8;
+    pk_len: i64;
+    rsa_mod: raw i8;
+    rsa_mod_len: i64;
+    rsa_exp: raw i8;
+    rsa_exp_len: i64;
+    next: CaEntry;
+
+    deinit {
+        if self.subject_der != nil { free_mem(self.subject_der); self.subject_der = nil; }
+        if self.pk_buf != nil { free_mem(self.pk_buf); self.pk_buf = nil; }
+        if self.rsa_mod != nil { free_mem(self.rsa_mod); self.rsa_mod = nil; }
+        if self.rsa_exp != nil { free_mem(self.rsa_exp); self.rsa_exp = nil; }
+    }
+}
+
+class CaStore {
+    head: CaEntry;
+    count: i64;
+}
+
+fn ca_der_read(data: raw i8, off: i64, limit: i64) -> CaDerElem {
+    if data == nil || off < 0 || off + 2 > limit { return nil; }
+    let tag = crypto_get_u8(data, off);
+    let len_b = crypto_get_u8(data, off + 1);
+    let val_len: i64 = 0;
+    let val_off: i64 = off + 2;
+    if len_b < 128 {
+        val_len = len_b;
+    } else {
+        let nb = len_b - 128;
+        if nb <= 0 || nb > 4 || off + 2 + nb > limit { return nil; }
+        let i: i64 = 0;
+        while i < nb {
+            val_len = val_len * 256 + crypto_get_u8(data, off + 2 + i);
+            i = i + 1;
+        }
+        val_off = off + 2 + nb;
+    }
+    if val_len < 0 || val_off + val_len > limit { return nil; }
+    return new CaDerElem { tag: tag, val_off: val_off, val_len: val_len, next_off: val_off + val_len };
+}
+
+fn ca_der_oid_eq3(d: raw i8, el: CaDerElem, b0: i64, b1: i64, b2: i64) -> bool {
+    if el == nil || el.tag != 6 || el.val_len != 3 { return false; }
+    return crypto_get_u8(d, el.val_off) == b0 &&
+           crypto_get_u8(d, el.val_off + 1) == b1 &&
+           crypto_get_u8(d, el.val_off + 2) == b2;
+}
+
+fn ca_classify_sig_oid(d: raw i8, el: CaDerElem) -> i64 {
+    if el == nil || el.tag != 6 { return 0; }
+    // Ed25519: 1.3.101.112 -> 2B 65 70
+    if ca_der_oid_eq3(d, el, 0x2B, 0x65, 0x70) { return 1; }
+    // ecdsa-with-SHA256: 1.2.840.10045.4.3.2 -> 2A 86 48 CE 3D 04 03 02
+    if el.val_len == 8 && crypto_get_u8(d, el.val_off) == 0x2A &&
+       crypto_get_u8(d, el.val_off + 3) == 0xCE && crypto_get_u8(d, el.val_off + 4) == 0x3D &&
+       crypto_get_u8(d, el.val_off + 5) == 0x04 && crypto_get_u8(d, el.val_off + 6) == 0x03 &&
+       crypto_get_u8(d, el.val_off + 7) == 0x02 {
+        return 2;
+    }
+    // sha256WithRSAEncryption: 1.2.840.113549.1.1.11 -> 2A 86 48 86 F7 0D 01 01 0B
+    if el.val_len == 9 && crypto_get_u8(d, el.val_off) == 0x2A &&
+       crypto_get_u8(d, el.val_off + 4) == 0xF7 && crypto_get_u8(d, el.val_off + 5) == 0x0D &&
+       crypto_get_u8(d, el.val_off + 6) == 0x01 && crypto_get_u8(d, el.val_off + 7) == 0x01 &&
+       crypto_get_u8(d, el.val_off + 8) == 0x0B {
+        return 3;
+    }
+    // id-RSASSA-PSS: 1.2.840.113549.1.1.10 -> 2A 86 48 86 F7 0D 01 01 0A
+    if el.val_len == 9 && crypto_get_u8(d, el.val_off) == 0x2A &&
+       crypto_get_u8(d, el.val_off + 4) == 0xF7 && crypto_get_u8(d, el.val_off + 5) == 0x0D &&
+       crypto_get_u8(d, el.val_off + 6) == 0x01 && crypto_get_u8(d, el.val_off + 7) == 0x01 &&
+       crypto_get_u8(d, el.val_off + 8) == 0x0A {
+        return 4;
+    }
+    return 0;
+}
+
+fn ca_parse_spki_into(der: raw i8, spki: CaDerElem, entry: CaEntry) -> bool {
+    if spki == nil || spki.tag != 0x30 || entry == nil { return false; }
+    let alg = ca_der_read(der, spki.val_off, spki.next_off);
+    if alg == nil || alg.tag != 0x30 { return false; }
+    let oid = ca_der_read(der, alg.val_off, alg.next_off);
+    if oid == nil || oid.tag != 6 { return false; }
+    let bits = ca_der_read(der, alg.next_off, spki.next_off);
+    if bits == nil || bits.tag != 0x03 || bits.val_len < 2 { return false; }
+    if crypto_get_u8(der, bits.val_off) != 0 { return false; }
+    let key_off = bits.val_off + 1;
+    let key_len = bits.val_len - 1;
+
+    // Ed25519
+    if ca_der_oid_eq3(der, oid, 0x2B, 0x65, 0x70) && key_len == 32 {
+        entry.key_kind = 1;
+        entry.pk_buf = alloc_mem(32);
+        entry.pk_len = 32;
+        crypto_copy(entry.pk_buf, der + key_off, 32);
+        return true;
+    }
+    // id-ecPublicKey (1.2.840.10045.2.1 -> 2A 86 48 CE 3D 02 01), prime256v1
+    if oid.val_len == 7 && crypto_get_u8(der, oid.val_off) == 0x2A &&
+       crypto_get_u8(der, oid.val_off + 3) == 0xCE && crypto_get_u8(der, oid.val_off + 4) == 0x3D &&
+       crypto_get_u8(der, oid.val_off + 5) == 0x02 && crypto_get_u8(der, oid.val_off + 6) == 0x01 {
+        if key_len == 65 && crypto_get_u8(der, key_off) == 4 {
+            entry.key_kind = 2;
+            entry.pk_buf = alloc_mem(65);
+            entry.pk_len = 65;
+            crypto_copy(entry.pk_buf, der + key_off, 65);
+            return true;
+        }
+    }
+    // rsaEncryption (1.2.840.113549.1.1.1 -> 2A 86 48 86 F7 0D 01 01 01)
+    if oid.val_len == 9 && crypto_get_u8(der, oid.val_off) == 0x2A &&
+       crypto_get_u8(der, oid.val_off + 4) == 0xF7 && crypto_get_u8(der, oid.val_off + 5) == 0x0D &&
+       crypto_get_u8(der, oid.val_off + 6) == 0x01 && crypto_get_u8(der, oid.val_off + 7) == 0x01 &&
+       crypto_get_u8(der, oid.val_off + 8) == 0x01 {
+        let rseq = ca_der_read(der, key_off, key_off + key_len);
+        if rseq == nil || rseq.tag != 0x30 { return false; }
+        let mod_el = ca_der_read(der, rseq.val_off, rseq.next_off);
+        if mod_el == nil || mod_el.tag != 0x02 { return false; }
+        let exp_el = ca_der_read(der, mod_el.next_off, rseq.next_off);
+        if exp_el == nil || exp_el.tag != 0x02 { return false; }
+        let m_off = mod_el.val_off;
+        let m_len = mod_el.val_len;
+        while m_len > 1 && crypto_get_u8(der, m_off) == 0 { m_off = m_off + 1; m_len = m_len - 1; }
+        entry.key_kind = 3;
+        entry.rsa_mod = alloc_mem(m_len);
+        entry.rsa_mod_len = m_len;
+        crypto_copy(entry.rsa_mod, der + m_off, m_len);
+        entry.rsa_exp = alloc_mem(exp_el.val_len);
+        entry.rsa_exp_len = exp_el.val_len;
+        crypto_copy(entry.rsa_exp, der + exp_el.val_off, exp_el.val_len);
+        return true;
+    }
+    return false;
+}
+
+fn ca_parse_ecdsa_sig_rs(sig: raw i8, sig_len: i64, out_r32: raw i8, out_s32: raw i8) -> bool {
+    let seq = ca_der_read(sig, 0, sig_len);
+    if seq == nil || seq.tag != 0x30 { return false; }
+    let r_el = ca_der_read(sig, seq.val_off, seq.next_off);
+    if r_el == nil || r_el.tag != 0x02 { return false; }
+    let s_el = ca_der_read(sig, r_el.next_off, seq.next_off);
+    if s_el == nil || s_el.tag != 0x02 { return false; }
+
+    crypto_zero(out_r32, 32);
+    crypto_zero(out_s32, 32);
+    let r_off = r_el.val_off; let r_len = r_el.val_len;
+    while r_len > 0 && crypto_get_u8(sig, r_off) == 0 { r_off = r_off + 1; r_len = r_len - 1; }
+    if r_len > 32 { return false; }
+    if r_len > 0 { crypto_copy(out_r32 + (32 - r_len), sig + r_off, r_len); }
+
+    let s_off = s_el.val_off; let s_len = s_el.val_len;
+    while s_len > 0 && crypto_get_u8(sig, s_off) == 0 { s_off = s_off + 1; s_len = s_len - 1; }
+    if s_len > 32 { return false; }
+    if s_len > 0 { crypto_copy(out_s32 + (32 - s_len), sig + s_off, s_len); }
+    return true;
+}
+
+fn ca_verify_tbs_sig(issuer: CaEntry, tbs: raw i8, tbs_len: i64, sig_alg_kind: i64, sig: raw i8, sig_len: i64) -> bool {
+    if issuer == nil || tbs == nil || sig == nil { return false; }
+    if sig_alg_kind == 1 && issuer.key_kind == 1 && sig_len == 64 {
+        return ed25519_verify(issuer.pk_buf, tbs, tbs_len, sig);
+    }
+    let hash32: raw i8 = alloc_mem(32);
+    sha256_raw(tbs, tbs_len, hash32);
+    let ok = false;
+    if sig_alg_kind == 2 && issuer.key_kind == 2 {
+        let r32: raw i8 = alloc_mem(32);
+        let s32: raw i8 = alloc_mem(32);
+        if ca_parse_ecdsa_sig_rs(sig, sig_len, r32, s32) {
+            ok = p256_verify(issuer.pk_buf, hash32, r32, s32);
+        }
+        free_mem(r32); free_mem(s32);
+    } else if sig_alg_kind == 3 && issuer.key_kind == 3 {
+        ok = rsa_verify_pkcs1_sha256(issuer.rsa_mod, issuer.rsa_mod_len, issuer.rsa_exp, issuer.rsa_exp_len, hash32, sig, sig_len);
+    } else if sig_alg_kind == 4 && issuer.key_kind == 3 {
+        ok = rsa_verify_pss_sha256(issuer.rsa_mod, issuer.rsa_mod_len, issuer.rsa_exp, issuer.rsa_exp_len, hash32, sig, sig_len);
+    }
+    free_mem(hash32);
+    return ok;
+}
+
+fn ca_parse_cert_entry(der: raw i8, der_len: i64) -> CaEntry {
+    let cert_seq = ca_der_read(der, 0, der_len);
+    if cert_seq == nil || cert_seq.tag != 0x30 { return nil; }
+    let tbs = ca_der_read(der, cert_seq.val_off, cert_seq.next_off);
+    if tbs == nil || tbs.tag != 0x30 { return nil; }
+    let cur = ca_der_read(der, tbs.val_off, tbs.next_off);
+    if cur == nil { return nil; }
+    if cur.tag == 0xA0 {
+        cur = ca_der_read(der, cur.next_off, tbs.next_off);
+        if cur == nil { return nil; }
+    }
+    if cur.tag != 0x02 { return nil; } // serial
+    let tbs_sig = ca_der_read(der, cur.next_off, tbs.next_off);
+    if tbs_sig == nil || tbs_sig.tag != 0x30 { return nil; }
+    let issuer = ca_der_read(der, tbs_sig.next_off, tbs.next_off);
+    if issuer == nil || issuer.tag != 0x30 { return nil; }
+    let validity = ca_der_read(der, issuer.next_off, tbs.next_off);
+    if validity == nil || validity.tag != 0x30 { return nil; }
+    let subject = ca_der_read(der, validity.next_off, tbs.next_off);
+    if subject == nil || subject.tag != 0x30 { return nil; }
+    let spki = ca_der_read(der, subject.next_off, tbs.next_off);
+    if spki == nil || spki.tag != 0x30 { return nil; }
+
+    let sub_len = subject.next_off - validity.next_off;
+    let entry = new CaEntry {
+        subject_der: alloc_mem(sub_len),
+        subject_len: sub_len,
+        key_kind: 0,
+        pk_buf: nil, pk_len: 0,
+        rsa_mod: nil, rsa_mod_len: 0,
+        rsa_exp: nil, rsa_exp_len: 0,
+        next: nil
+    };
+    crypto_copy(entry.subject_der, der + validity.next_off, sub_len);
+    if !ca_parse_spki_into(der, spki, entry) {
+        return nil;
+    }
+    return entry;
+}
+
+fn ca_b64_decode_pem_block(pem: string, start_off: i64, end_off: i64, out_der: raw i8, max_out: i64) -> i64 {
+    let out_pos: i64 = 0;
+    let acc: i64 = 0;
+    let acc_bits: i64 = 0;
+    let i = start_off;
+    while i < end_off {
+        let ch = str_char(pem, i);
+        if ch == 61 { // '='
+            i = end_off;
+        } else {
+            let v = base64_char_to_val(ch);
+            if v >= 0 {
+                acc = acc * 64 + v;
+                acc_bits = acc_bits + 6;
+                if acc_bits >= 8 {
+                    acc_bits = acc_bits - 8;
+                    if out_pos < max_out {
+                        out_der[out_pos] = (acc / crypto_pow2(acc_bits)) % 256;
+                        out_pos = out_pos + 1;
+                    }
+                    acc = acc % crypto_pow2(acc_bits);
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return out_pos;
+}
+
+fn ca_load_os_pem() -> string {
+    let candidates0 = "/etc/ssl/cert.pem";
+    let s = read_file(candidates0);
+    if str_len(s) > 0 { return s; }
+    s = read_file("/etc/ssl/certs/ca-certificates.crt");
+    if str_len(s) > 0 { return s; }
+    s = read_file("/etc/pki/tls/certs/ca-bundle.crt");
+    if str_len(s) > 0 { return s; }
+    // Windows fallback via PowerShell Export-Certificate / certutil
+    let tmp_pem = str_concat(get_temp_dir(), "\\gat_os_roots.pem");
+    let cmd = str_concat("powershell -NoProfile -Command \"Get-ChildItem -Path Cert:\\LocalMachine\\Root | ForEach-Object { '-----BEGIN CERTIFICATE-----'; [Convert]::ToBase64String($_.RawData, 'InsertLineBreaks'); '-----END CERTIFICATE-----' } | Set-Content -Encoding Ascii '", str_concat(tmp_pem, "'\""));
+    exec_cmd(cmd);
+    return read_file(tmp_pem);
+}
+
+fn ca_store_load_os() -> CaStore {
+    let store = new CaStore { head: nil, count: 0 };
+    let pem = ca_load_os_pem();
+    let plen = str_len(pem);
+    if plen == 0 { return store; }
+
+    let begin_marker = "-----BEGIN CERTIFICATE-----";
+    let end_marker = "-----END CERTIFICATE-----";
+    let b_len = str_len(begin_marker);
+    let e_len = str_len(end_marker);
+    let der_buf: raw i8 = alloc_mem(16384);
+    let pos: i64 = 0;
+
+    while pos < plen {
+        let rest = str_sub(pem, pos, plen - pos);
+        let b_idx = str_find(rest, begin_marker);
+        if b_idx < 0 {
+            pos = plen;
+        } else {
+            let content_start = pos + b_idx + b_len;
+            let after_b = str_sub(pem, content_start, plen - content_start);
+            let e_idx = str_find(after_b, end_marker);
+            if e_idx < 0 {
+                pos = plen;
+            } else {
+                let der_len = ca_b64_decode_pem_block(pem, content_start, content_start + e_idx, der_buf, 16384);
+                if der_len > 0 {
+                    let ent = ca_parse_cert_entry(der_buf, der_len);
+                    if ent != nil {
+                        ent.next = store.head;
+                        store.head = ent;
+                        store.count = store.count + 1;
+                    }
+                }
+                pos = content_start + e_idx + e_len;
+            }
+        }
+    }
+    free_mem(der_buf);
+    return store;
+}
+
+fn ca_store_verify_chain(store: CaStore, certs_buf: raw i8, offs: raw i64, lens: raw i64, n_certs: i64) -> bool {
+    if store == nil || store.count == 0 || n_certs <= 0 { return false; }
+    let i: i64 = 0;
+    while i < n_certs {
+        let der = certs_buf + offs[i];
+        let dlen = lens[i];
+        let cert_seq = ca_der_read(der, 0, dlen);
+        if cert_seq == nil || cert_seq.tag != 0x30 { return false; }
+        let tbs = ca_der_read(der, cert_seq.val_off, cert_seq.next_off);
+        if tbs == nil || tbs.tag != 0x30 { return false; }
+        let tbs_start = cert_seq.val_off;
+        let tbs_len = tbs.next_off - tbs_start;
+        let sig_alg = ca_der_read(der, tbs.next_off, cert_seq.next_off);
+        if sig_alg == nil || sig_alg.tag != 0x30 { return false; }
+        let sig_oid = ca_der_read(der, sig_alg.val_off, sig_alg.next_off);
+        let sig_kind = ca_classify_sig_oid(der, sig_oid);
+        let sig_bits = ca_der_read(der, sig_alg.next_off, cert_seq.next_off);
+        if sig_bits == nil || sig_bits.tag != 0x03 || sig_bits.val_len < 2 { return false; }
+        let sig_ptr = der + sig_bits.val_off + 1;
+        let sig_len = sig_bits.val_len - 1;
+
+        // Extract issuer DER
+        let cur = ca_der_read(der, tbs.val_off, tbs.next_off);
+        if cur != nil && cur.tag == 0xA0 { cur = ca_der_read(der, cur.next_off, tbs.next_off); }
+        if cur == nil { return false; }
+        let tbs_sig = ca_der_read(der, cur.next_off, tbs.next_off);
+        if tbs_sig == nil { return false; }
+        let issuer_el = ca_der_read(der, tbs_sig.next_off, tbs.next_off);
+        if issuer_el == nil { return false; }
+        let iss_der = der + tbs_sig.next_off;
+        let iss_len = issuer_el.next_off - tbs_sig.next_off;
+
+        // 1. Check if any root in OS CA store matches issuer & verifies signature
+        let root = store.head;
+        while root != nil {
+            if root.subject_len == iss_len && crypto_ct_eq(root.subject_der, iss_der, iss_len) {
+                if ca_verify_tbs_sig(root, der + tbs_start, tbs_len, sig_kind, sig_ptr, sig_len) {
+                    return true;
+                }
+            }
+            root = root.next;
+        }
+
+        // 2. Otherwise verify against next intermediate certificate in chain
+        if i + 1 < n_certs {
+            let next_der = certs_buf + offs[i + 1];
+            let next_len = lens[i + 1];
+            let next_ent = ca_parse_cert_entry(next_der, next_len);
+            if next_ent == nil { return false; }
+            if next_ent.subject_len != iss_len || !crypto_ct_eq(next_ent.subject_der, iss_der, iss_len) {
+                return false;
+            }
+            if !ca_verify_tbs_sig(next_ent, der + tbs_start, tbs_len, sig_kind, sig_ptr, sig_len) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return false;
+}

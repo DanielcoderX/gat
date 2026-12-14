@@ -22,6 +22,8 @@ class Lexer {
     ch: i64;
     line: i64;
     col: i64;
+    is_pub: i64;
+    bounds_str: string;
 }
 
 class ASTNode {
@@ -36,6 +38,8 @@ class ASTNode {
     next: ASTNode;
     line: i64;
     col: i64;
+    is_pub: i64;
+    bounds_str: string;
 }
 
 class DiagEntry {
@@ -64,6 +68,7 @@ class Symbol {
     is_ref: i64;
     size: i64;
     offset: i64;
+    is_pub: i64;
     next: Symbol;
 }
 
@@ -75,6 +80,7 @@ class TypeInfo {
     type_id: i64;
     fields: Symbol;
     deinit_fn: string;
+    is_pub: i64;
     next: TypeInfo;
 }
 
@@ -98,6 +104,17 @@ class IRInst {
     extra_float_mask: i64;
 }
 
+class DebugVar {
+    name: string;
+    type_name: string;
+    type_kind: i64;
+    val_id: i64;
+    reg_id: i64;
+    is_param: i64;
+    line: i64;
+    next: DebugVar;
+}
+
 class IRFunc {
     name: string;
     inst_head: IRInst;
@@ -108,6 +125,10 @@ class IRFunc {
     ret_type_kind: i64;
     param_float_mask: i64;
     param_extra_float_mask: i64;
+    decl_line: i64;
+    code_start: i64;
+    code_end: i64;
+    debug_vars: DebugVar;
 }
 
 class LineEntry {

@@ -84,3 +84,38 @@ fn result_map<T, E, U>(res: Result<T, E>, f: fn(T) -> U) -> Result<U, E> {
         }
     }
 }
+
+fn result_expect<T, E>(res: Result<T, E>, msg: string) -> T {
+    match res {
+        Result.Ok(val) => {
+            return val;
+        },
+        Result.Err(err) => {
+            print("[Panic] ", msg, ": ", err, "\n");
+            exit_process(1);
+            return nil;
+        }
+    }
+}
+
+fn result_map_err<T, E, F>(res: Result<T, E>, f: fn(E) -> F) -> Result<T, F> {
+    match res {
+        Result.Ok(val) => {
+            return result_ok(val);
+        },
+        Result.Err(err) => {
+            return result_err(f(err));
+        }
+    }
+}
+
+fn result_and_then<T, E, U>(res: Result<T, E>, f: fn(T) -> Result<U, E>) -> Result<U, E> {
+    match res {
+        Result.Ok(val) => {
+            return f(val);
+        },
+        Result.Err(err) => {
+            return result_err(err);
+        }
+    }
+}

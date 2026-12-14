@@ -15,6 +15,7 @@ class CodeGen {
     debug_info: i64;
     lines_head: LineEntry;
     lines_tail: LineEntry;
+    source_file: string;
 }
 
 fn cg_new_target(target: TargetBackend) -> CodeGen {
@@ -31,7 +32,8 @@ fn cg_new_target(target: TargetBackend) -> CodeGen {
         target: t,
         debug_info: 0,
         lines_head: nil,
-        lines_tail: nil
+        lines_tail: nil,
+        source_file: ""
     };
 }
 
@@ -1287,12 +1289,22 @@ fn cg_emit_net_windows(cg: CodeGen) {
     cg_win_resolve_proc(cg, "recv", 64);
     cg_win_resolve_proc(cg, "closesocket", 72);
     cg_win_resolve_proc(cg, "WSAPoll", 80);
+    cg_win_resolve_proc(cg, "ioctlsocket", 88);
 
-    // Call WSAStartup(0x0202, [rbp-464])
+    // Call WSAStartup(0x0202, [rbp-464]) BEFORE switching r12 to kernel32
     bb_write_u8(cg.code, 0xB9); bb_write_u32(cg.code, 0x0202); // mov ecx, 0x0202
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x95);
     bb_write_u32(cg.code, 0 - 464); // lea rdx, [rbp-464]
     bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0x53); bb_write_u8(cg.code, 8); // call [rbx+8] (WSAStartup)
+
+    // LoadLibraryA("kernel32.dll") for IOCP procs
+    cg_win_write_str(cg, "kernel32.dll", 0xD0);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xD0);
+    cg_call_iat(cg, "LoadLibraryA");
+    bb_write_u8(cg.code, 0x49); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xC4); // mov r12, rax
+    cg_win_resolve_proc(cg, "CreateIoCompletionPort", 96);
+    cg_win_resolve_proc(cg, "PostQueuedCompletionStatus", 104);
+    cg_win_resolve_proc(cg, "GetQueuedCompletionStatus", 112);
 
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xD8); // mov rax, rbx
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x65); bb_write_u8(cg.code, 0xF0); // lea rsp, [rbp-16]
@@ -1578,6 +1590,103 @@ fn cg_emit_net_windows(cg: CodeGen) {
     bb_write_u8(cg.code, 0x5B);
     bb_write_u8(cg.code, 0x5D);
     bb_write_u8(cg.code, 0xC3);
+
+    // 12. __gat_net_set_nonblock(rcx: fd, rdx: enabled) -> rax
+    cg_define_sym(cg, "__gat_net_set_nonblock");
+    bb_write_u8(cg.code, 0x55);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xE5);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x40);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xF8);
+    bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC0);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x85); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x95); bb_write_u8(cg.code, 0xC0);
+    bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xEC);
+    cg_call_sym(cg, "__gat_net_init");
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x50); bb_write_u8(cg.code, 88);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xF8);
+    bb_write_u8(cg.code, 0xBA); bb_write_u32(cg.code, 2147772030); // 0x8004667E (FIONBIO)
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xEC);
+    bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x63); bb_write_u8(cg.code, 0xC0);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
+
+    // 13. __gat_iocp_create() -> rax
+    cg_define_sym(cg, "__gat_iocp_create");
+    bb_write_u8(cg.code, 0x55);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xE5);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x30);
+    cg_call_sym(cg, "__gat_net_init");
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x50); bb_write_u8(cg.code, 96);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0xC1); bb_write_u32(cg.code, 4294967295);
+    bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC0);
+    bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC9);
+    bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
+
+    // 14. __gat_iocp_associate(rcx: iocp, rdx: handle, r8: key) -> rax
+    cg_define_sym(cg, "__gat_iocp_associate");
+    bb_write_u8(cg.code, 0x55);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xE5);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x40);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xF8);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xF0);
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xE8);
+    cg_call_sym(cg, "__gat_net_init");
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x50); bb_write_u8(cg.code, 96);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xF0);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xF8);
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xE8);
+    bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC9);
+    bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
+
+    // 15. __gat_iocp_post(rcx: iocp, rdx: bytes, r8: key) -> rax
+    cg_define_sym(cg, "__gat_iocp_post");
+    bb_write_u8(cg.code, 0x55);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xE5);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x40);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xF8);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xF0);
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xE8);
+    cg_call_sym(cg, "__gat_net_init");
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x50); bb_write_u8(cg.code, 104);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xF8);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xF0);
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xE8);
+    bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC9);
+    bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x63); bb_write_u8(cg.code, 0xC0);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
+
+    // 16. __gat_iocp_wait(rcx: iocp, rdx: out_buf(raw i64[3]), r8: timeout_ms) -> rax
+    cg_define_sym(cg, "__gat_iocp_wait");
+    bb_write_u8(cg.code, 0x55);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xE5);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x50);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xF8);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xF0);
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xE8);
+    cg_call_sym(cg, "__gat_net_init");
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x50); bb_write_u8(cg.code, 112);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xE8);
+    bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0x44); bb_write_u8(cg.code, 0x24); bb_write_u8(cg.code, 0x20);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xF8);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xF0);
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x42); bb_write_u8(cg.code, 8);
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x4A); bb_write_u8(cg.code, 16);
+    bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x63); bb_write_u8(cg.code, 0xC0);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
+
+    // 17. __gat_iocp_close(rcx: iocp) -> rax
+    cg_define_sym(cg, "__gat_iocp_close");
+    bb_write_u8(cg.code, 0x55);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xE5);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x83); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x20);
+    cg_call_iat(cg, "CloseHandle");
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x63); bb_write_u8(cg.code, 0xC0);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
 
     // 12. __gat_crypto_random_bytes(rcx: buf, rdx: len) -> rax (0=ok, -1=err)
     cg_define_sym(cg, "__gat_crypto_random_bytes");
@@ -2700,6 +2809,45 @@ fn cg_emit_net_linux(cg: CodeGen) {
     bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x05);
     bb_write_u8(cg.code, 0xC3);
 
+    // 10b. __gat_net_set_nonblock(rdi: fd, rsi: enabled) -> rax
+    cg_define_sym(cg, "__gat_net_set_nonblock");
+    bb_write_u8(cg.code, 0x49); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xF9);
+    bb_write_u8(cg.code, 0x49); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xF2);
+    bb_write_u8(cg.code, 0xBE); bb_write_u32(cg.code, 3);
+    bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0xB8); bb_write_u32(cg.code, 72);
+    bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x05);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x85); bb_write_u8(cg.code, 0xC0);
+    bb_write_u8(cg.code, 0x78); bb_write_u8(cg.code, 0x26);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xC2);
+    bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x85); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x74); bb_write_u8(cg.code, 8);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x81); bb_write_u8(cg.code, 0xCA); bb_write_u32(cg.code, 2048);
+    bb_write_u8(cg.code, 0xEB); bb_write_u8(cg.code, 7);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x81); bb_write_u8(cg.code, 0xE2); bb_write_u32(cg.code, 4294965247);
+    bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xCF);
+    bb_write_u8(cg.code, 0xBE); bb_write_u32(cg.code, 4);
+    bb_write_u8(cg.code, 0xB8); bb_write_u32(cg.code, 72);
+    bb_write_u8(cg.code, 0x0F); bb_write_u8(cg.code, 0x05);
+    bb_write_u8(cg.code, 0xC3);
+
+    // 10c. Win64 IOCP stubs on Linux x86-64
+    cg_define_sym(cg, "__gat_iocp_create");
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0xC0); bb_write_u32(cg.code, 4294967295);
+    bb_write_u8(cg.code, 0xC3);
+    cg_define_sym(cg, "__gat_iocp_associate");
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0xC0); bb_write_u32(cg.code, 4294967295);
+    bb_write_u8(cg.code, 0xC3);
+    cg_define_sym(cg, "__gat_iocp_post");
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0xC0); bb_write_u32(cg.code, 4294967295);
+    bb_write_u8(cg.code, 0xC3);
+    cg_define_sym(cg, "__gat_iocp_wait");
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0xC0); bb_write_u32(cg.code, 4294967295);
+    bb_write_u8(cg.code, 0xC3);
+    cg_define_sym(cg, "__gat_iocp_close");
+    bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC0);
+    bb_write_u8(cg.code, 0xC3);
+
     // 11. __gat_event_poll_wait(rdi: poll_fd, rsi: fds_ptr, rdx: events_ptr, rcx: count, r8: timeout_ms) -> rax
     cg_define_sym(cg, "__gat_event_poll_wait");
     bb_write_u8(cg.code, 0x55);
@@ -3430,6 +3578,19 @@ fn cg_emit_function(cg: CodeGen, fn_obj: IRFunc) {
         bb_write_u8(cg.code, 0x90);
     }
     cg_define_sym(cg, fn_obj.name);
+    fn_obj.code_start = cg.code.size;
+    if cg.debug_info != 0 && ra_res != nil && ra_res.reg_map != nil {
+        let dv = fn_obj.debug_vars;
+        while dv != nil {
+            if dv.val_id >= 0 && dv.val_id < ra_res.max_local {
+                let phys = ra_res.reg_map[dv.val_id];
+                if phys == 3 || (phys >= 12 && phys <= 15) {
+                    dv.reg_id = phys;
+                }
+            }
+            dv = dv.next;
+        }
+    }
 
     // Prologue: push rbp; [push callee-saved regs]; mov rbp, rsp; sub rsp, frameSize
     bb_write_u8(cg.code, 0x55);
@@ -3885,6 +4046,12 @@ fn cg_emit_function(cg: CodeGen, fn_obj: IRFunc) {
             else if str_eq(callee, "net_send") { callee = "__gat_net_send"; }
             else if str_eq(callee, "net_recv") { callee = "__gat_net_recv"; }
             else if str_eq(callee, "net_close") { callee = "__gat_net_close"; }
+            else if str_eq(callee, "net_set_nonblock") { callee = "__gat_net_set_nonblock"; }
+            else if str_eq(callee, "iocp_create") { callee = "__gat_iocp_create"; }
+            else if str_eq(callee, "iocp_associate") { callee = "__gat_iocp_associate"; }
+            else if str_eq(callee, "iocp_post") { callee = "__gat_iocp_post"; }
+            else if str_eq(callee, "iocp_wait") { callee = "__gat_iocp_wait"; }
+            else if str_eq(callee, "iocp_close") { callee = "__gat_iocp_close"; }
             else if str_eq(callee, "event_poll_create") { callee = "__gat_event_poll_create"; }
             else if str_eq(callee, "event_poll_wait") { callee = "__gat_event_poll_wait"; }
             else if str_eq(callee, "event_poll_close") { callee = "__gat_event_poll_close"; }
@@ -4009,6 +4176,7 @@ fn cg_emit_function(cg: CodeGen, fn_obj: IRFunc) {
 
     // Default epilogue: mov rsp, rbp; [pop callee-saved regs]; pop rbp; ret
     cg_emit_epilogue(cg, ra_res);
+    fn_obj.code_end = cg.code.size;
     ra_free_result(ra_res);
 }
 

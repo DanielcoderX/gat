@@ -1365,7 +1365,34 @@ fn monomorph_instantiate_fn(tpl_fn: ASTNode, spec_name: string, tp: string, args
     };
 }
 
+fn desugar_find_assoc_type(prog: ASTNode, qname: string) -> string {
+    if prog == nil || str_len(qname) == 0 { return ""; }
+    let d = prog.child;
+    while d != nil {
+        if d.kind == 46 /* AST_ASSOC_TYPE_DECL */ && str_eq(d.str_val, qname) {
+            return d.type_name;
+        }
+        d = d.next;
+    }
+    return "";
+}
+
+fn desugar_resolve_assoc_in_ast(prog: ASTNode, node: ASTNode) {
+    if node == nil || node.kind == 46 /* AST_ASSOC_TYPE_DECL */ { return; }
+    if str_len(node.type_name) > 0 && desugar_has_dot(node.type_name) {
+        let resolved = desugar_find_assoc_type(prog, node.type_name);
+        if str_len(resolved) > 0 {
+            node.type_name = resolved;
+        }
+    }
+    desugar_resolve_assoc_in_ast(prog, node.left);
+    desugar_resolve_assoc_in_ast(prog, node.right);
+    desugar_resolve_assoc_in_ast(prog, node.child);
+    desugar_resolve_assoc_in_ast(prog, node.next);
+}
+
 fn monomorph_instantiate_struct(prog: ASTNode, template: ASTNode, specialized_name: string, args_str: string) -> ASTNode {
+    erg_check_bounds_str(prog, template.bounds_str, template.str_val, template.type_name, args_str, nil);
     let spec_decl = new ASTNode {
         kind: template.kind,
         str_val: specialized_name,
@@ -1388,6 +1415,10 @@ fn monomorph_instantiate_struct(prog: ASTNode, template: ASTNode, specialized_na
     let f = template.left;
     while f != nil {
         let f_type = desugar_subst_type(f.type_name, tp, args_str);
+        if desugar_has_dot(f_type) {
+            let assoc_t = desugar_find_assoc_type(prog, f_type);
+            if str_len(assoc_t) > 0 { f_type = assoc_t; }
+        }
         monomorph_check_type(prog, f_type);
 
         let field_node = new ASTNode {
@@ -1508,6 +1539,7 @@ fn monomorph_try_call(prog: ASTNode, expr: ASTNode, locals: DesugarSym) -> bool 
     if desugar_type_depth(spec_name) > 12 { return false; }
     if !desugar_has_fn(prog, spec_name) {
         let spec_fn = monomorph_instantiate_fn(fn_tpl, spec_name, tp_list, args_str, "");
+        desugar_resolve_assoc_in_ast(prog, spec_fn);
         desugar_append_decl(prog, spec_fn);
     }
     expr.str_val = spec_name;

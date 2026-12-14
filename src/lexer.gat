@@ -457,6 +457,8 @@ fn lookup_keyword(ident: string) -> i64 {
     if str_eq(ident, "trait") { return TOK_TRAIT; }
     if str_eq(ident, "impl") { return TOK_IMPL; }
     if str_eq(ident, "dyn") { return TOK_DYN; }
+    if str_eq(ident, "pub") { return 72 /* TOK_PUB */; }
+    if str_eq(ident, "type") { return 73 /* TOK_TYPE */; }
     return TOK_IDENT;
 }
 

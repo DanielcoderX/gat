@@ -1,0 +1,83 @@
+import "std/dns.gat";
+import "std/ca.gat";
+import "std/http.gat";
+
+fn main() -> i64 {
+    let fails: i64 = 0;
+
+    // 1. DNS RFC 1035 query + compressed response parser
+    let qlen_box: raw i64 = alloc_mem(8);
+    let qbuf = dns_encode_query("example.com", 0x1234, qlen_box);
+    let qlen = qlen_box[0];
+    free_mem(qlen_box);
+    if qlen != 29 { fails = fails + 1; }
+    free_mem(qbuf);
+
+    // Synthetic DNS response for example.com -> 93.184.216.34 (with 0xC0 0x0C compression pointer)
+    let r: raw i8 = alloc_mem(64);
+    r[0] = 0x12; r[1] = 0x34; // tx_id
+    r[2] = 0x81; r[3] = 0x80; // standard response, no error
+    r[4] = 0; r[5] = 1;       // QDCOUNT = 1
+    r[6] = 0; r[7] = 1;       // ANCOUNT = 1
+    r[8] = 0; r[9] = 0; r[10] = 0; r[11] = 0;
+    // Question: 7 example 3 com 0 + QTYPE=1 + QCLASS=1 (17 bytes)
+    r[12] = 7;
+    r[13] = 101; r[14] = 120; r[15] = 97; r[16] = 109; r[17] = 112; r[18] = 108; r[19] = 101;
+    r[20] = 3; r[21] = 99; r[22] = 111; r[23] = 109; r[24] = 0;
+    r[25] = 0; r[26] = 1; r[27] = 0; r[28] = 1;
+    // Answer: 0xC0 0x0C, TYPE=1, CLASS=1, TTL=60, RDLENGTH=4, 93.184.216.34
+    r[29] = 0xC0; r[30] = 0x0C;
+    r[31] = 0; r[32] = 1; r[33] = 0; r[34] = 1;
+    r[35] = 0; r[36] = 0; r[37] = 0; r[38] = 60;
+    r[39] = 0; r[40] = 4;
+    r[41] = 93; r[42] = 184; r[43] = 216; r[44] = 34;
+    let dres = dns_parse_response(r, 45, 0x1234);
+    free_mem(r);
+    if !result_is_ok(dres) || !str_eq(result_unwrap(dres), "93.184.216.34") {
+        fails = fails + 1;
+    }
+
+    // 2. AES-128-GCM seal + open + tamper check
+    let key16: raw i8 = alloc_mem(16);
+    let nonce12: raw i8 = alloc_mem(12);
+    crypto_zero(key16, 16);
+    crypto_zero(nonce12, 12);
+    key16[0] = 0x2a; nonce12[11] = 1;
+    let msg = "hello aes128-gcm!";
+    let mlen = str_len(msg);
+    let ct: raw i8 = alloc_mem(mlen + 16);
+    let pt: raw i8 = alloc_mem(mlen + 1);
+    let sealed_len = aes128_gcm_seal(key16, nonce12, crypto_slice("aad", 3), crypto_slice(msg, mlen), ct);
+    let open_len = aes128_gcm_open(key16, nonce12, crypto_slice("aad", 3), crypto_slice(ct, sealed_len), pt);
+    if open_len != mlen { fails = fails + 1; }
+    pt[mlen] = 0;
+    let pt_s: string = pt;
+    if !str_eq(pt_s, msg) { fails = fails + 1; }
+    ct[0] = ct[0] + 1; // tamper
+    let bad_len = aes128_gcm_open(key16, nonce12, crypto_slice("aad", 3), crypto_slice(ct, sealed_len), pt);
+    if bad_len >= 0 { fails = fails + 1; }
+    free_mem(key16); free_mem(nonce12); free_mem(ct); free_mem(pt);
+
+    // 3. OS CA store load
+    let store = ca_store_load_os();
+    if store.count < 10 { fails = fails + 1; }
+    print("OS CA roots loaded: ", store.count, "\n");
+
+    // 4. Optional live DNS + HTTPS check (best-effort if online)
+    let live_dns = dns_resolve("example.com");
+    if result_is_ok(live_dns) {
+        print("Live DNS example.com -> ", result_unwrap(live_dns), "\n");
+        let hres = https_get("https://example.com/");
+        if result_is_ok(hres) {
+            let resp = result_unwrap(hres);
+            print("Live HTTPS example.com status: ", resp.status_code, "\n");
+        }
+    }
+
+    if fails == 0 {
+        print("V14 DNS HTTPS PASS\n");
+        return 0;
+    }
+    print("V14 DNS HTTPS FAIL: ", fails, "\n");
+    return 1;
+}

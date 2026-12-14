@@ -2265,6 +2265,62 @@ fn cg_arm64_emit_sys_runtime(cg: CodeGen) {
     }
     a64_ret(cg.code, A64_LR);
 
+    // 2b. __gat_net_set_nonblock(x0: fd, x1: enabled) -> i64
+    cg_define_sym(cg, "__gat_net_set_nonblock");
+    a64_mov_reg(cg.code, A64_X9, A64_X0);           // x9 = fd
+    a64_mov_reg(cg.code, A64_X10, A64_X1);          // x10 = enabled
+    a64_mov_imm(cg.code, A64_X1, 3);                // F_GETFL = 3
+    a64_mov_imm(cg.code, A64_X2, 0);
+    if target_is_macos(cg.target) {
+        a64_mov_imm(cg.code, A64_X16, 92);          // sys_fcntl = 92 (Darwin)
+        a64_svc_darwin(cg.code);
+        a64_b_cond(cg.code, A64_COND_CC, 3);
+        a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
+        a64_ret(cg.code, A64_LR);
+        a64_mov_imm(cg.code, A64_X11, 4);           // O_NONBLOCK = 0x4 (Darwin)
+    } else {
+        a64_mov_imm(cg.code, A64_X8, 25);           // sys_fcntl = 25 (Linux AArch64)
+        a64_svc(cg.code);
+        a64_cmp_imm(cg.code, A64_X0, 0);
+        a64_b_cond(cg.code, A64_COND_GE, 2);
+        a64_ret(cg.code, A64_LR);
+        a64_mov_imm(cg.code, A64_X11, 2048);        // O_NONBLOCK = 0x800 (Linux)
+    }
+    a64_cbz(cg.code, A64_X10, 3);
+    a64_orr_reg(cg.code, A64_X2, A64_X0, A64_X11);
+    a64_b(cg.code, 3);
+    a64_and_reg(cg.code, A64_X12, A64_X0, A64_X11);
+    a64_sub_reg(cg.code, A64_X2, A64_X0, A64_X12);
+    a64_mov_reg(cg.code, A64_X0, A64_X9);
+    a64_mov_imm(cg.code, A64_X1, 4);                // F_SETFL = 4
+    if target_is_macos(cg.target) {
+        a64_mov_imm(cg.code, A64_X16, 92);
+        a64_svc_darwin(cg.code);
+        a64_b_cond(cg.code, A64_COND_CC, 2);
+        a64_sub_reg(cg.code, A64_X0, A64_XZR, A64_X0);
+    } else {
+        a64_mov_imm(cg.code, A64_X8, 25);
+        a64_svc(cg.code);
+    }
+    a64_ret(cg.code, A64_LR);
+
+    // 2c. Win64 IOCP stubs on ARM64
+    cg_define_sym(cg, "__gat_iocp_create");
+    a64_mov_imm(cg.code, A64_X0, (0 - 1));
+    a64_ret(cg.code, A64_LR);
+    cg_define_sym(cg, "__gat_iocp_associate");
+    a64_mov_imm(cg.code, A64_X0, (0 - 1));
+    a64_ret(cg.code, A64_LR);
+    cg_define_sym(cg, "__gat_iocp_post");
+    a64_mov_imm(cg.code, A64_X0, (0 - 1));
+    a64_ret(cg.code, A64_LR);
+    cg_define_sym(cg, "__gat_iocp_wait");
+    a64_mov_imm(cg.code, A64_X0, (0 - 1));
+    a64_ret(cg.code, A64_LR);
+    cg_define_sym(cg, "__gat_iocp_close");
+    a64_mov_imm(cg.code, A64_X0, 0);
+    a64_ret(cg.code, A64_LR);
+
     // 3. __gat_fd_read(x0: fd, x1: buf, x2: len) -> i64
     cg_define_sym(cg, "__gat_fd_read");
     if target_is_macos(cg.target) {
@@ -2862,8 +2918,21 @@ fn cg_a64_restore_callee_saved(cg: CodeGen, ra: RegAllocResult, save_base: i64) 
 
 fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
     cg_define_sym(cg, fn_obj.name);
+    fn_obj.code_start = cg.code.size;
 
     let ra = ra_allocate_function_target(fn_obj, true);
+    if cg.debug_info != 0 && ra != nil && ra.reg_map != nil {
+        let dv = fn_obj.debug_vars;
+        while dv != nil {
+            if dv.val_id >= 0 && dv.val_id < ra.max_local {
+                let phys = ra.reg_map[dv.val_id];
+                if phys >= 19 && phys <= 28 {
+                    dv.reg_id = phys;
+                }
+            }
+            dv = dv.next;
+        }
+    }
     let num_saved: i64 = 0;
     let r_chk: i64 = 19;
     while r_chk <= 28 {
@@ -3229,6 +3298,12 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
             else if str_eq(callee, "net_send") { callee = "__gat_net_send"; }
             else if str_eq(callee, "net_recv") { callee = "__gat_net_recv"; }
             else if str_eq(callee, "net_close") { callee = "__gat_net_close"; }
+            else if str_eq(callee, "net_set_nonblock") { callee = "__gat_net_set_nonblock"; }
+            else if str_eq(callee, "iocp_create") { callee = "__gat_iocp_create"; }
+            else if str_eq(callee, "iocp_associate") { callee = "__gat_iocp_associate"; }
+            else if str_eq(callee, "iocp_post") { callee = "__gat_iocp_post"; }
+            else if str_eq(callee, "iocp_wait") { callee = "__gat_iocp_wait"; }
+            else if str_eq(callee, "iocp_close") { callee = "__gat_iocp_close"; }
             else if str_eq(callee, "event_poll_create") { callee = "__gat_event_poll_create"; }
             else if str_eq(callee, "event_poll_wait") { callee = "__gat_event_poll_wait"; }
             else if str_eq(callee, "event_poll_close") { callee = "__gat_event_poll_close"; }
@@ -3373,5 +3448,6 @@ fn cg_arm64_emit_function(cg: CodeGen, fn_obj: IRFunc) {
         a64_add_sp_reg(cg.code, A64_SP, A64_SP, A64_X15);
     }
     a64_ret(cg.code, A64_LR);
+    fn_obj.code_end = cg.code.size;
     ra_free_result(ra);
 }

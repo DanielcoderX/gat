@@ -366,3 +366,141 @@ fn str_to_lower(s: string) -> string {
     buf[len] = 0;
     return buf;
 }
+
+// ============================================================================
+// UTF-8 String Utilities & Utf8String Wrapper
+// ============================================================================
+
+fn utf8_seq_len(lead_byte: i64) -> i64 {
+    let b = lead_byte;
+    if b < 0 { b = b + 256; }
+    if b < 128 { return 1; }
+    if b >= 194 && b <= 223 { return 2; }
+    if b >= 224 && b <= 239 { return 3; }
+    if b >= 240 && b <= 244 { return 4; }
+    return 0;
+}
+
+fn utf8_is_valid(s: string) -> bool {
+    if s == nil { return true; }
+    let len = str_len(s);
+    let i: i64 = 0;
+    while i < len {
+        let b0 = str_char(s, i);
+        if b0 < 0 { b0 = b0 + 256; }
+        let slen = utf8_seq_len(b0);
+        if slen == 0 || i + slen > len { return false; }
+        let k: i64 = 1;
+        while k < slen {
+            let bk = str_char(s, i + k);
+            if bk < 0 { bk = bk + 256; }
+            if bk < 128 || bk > 191 { return false; }
+            k = k + 1;
+        }
+        i = i + slen;
+    }
+    return true;
+}
+
+fn utf8_char_count(s: string) -> i64 {
+    if s == nil { return 0; }
+    let len = str_len(s);
+    let i: i64 = 0;
+    let count: i64 = 0;
+    while i < len {
+        let b0 = str_char(s, i);
+        let slen = utf8_seq_len(b0);
+        if slen <= 0 { slen = 1; }
+        i = i + slen;
+        count = count + 1;
+    }
+    return count;
+}
+
+fn utf8_decode_at(s: string, byte_pos: i64) -> i64 {
+    let len = str_len(s);
+    if byte_pos < 0 || byte_pos >= len { return 0 - 1; }
+    let b0 = str_char(s, byte_pos);
+    if b0 < 0 { b0 = b0 + 256; }
+    if b0 < 128 { return b0; }
+    let slen = utf8_seq_len(b0);
+    if slen == 2 && byte_pos + 1 < len {
+        let b1 = str_char(s, byte_pos + 1);
+        if b1 < 0 { b1 = b1 + 256; }
+        return ((b0 - 192) * 64) + (b1 - 128);
+    }
+    if slen == 3 && byte_pos + 2 < len {
+        let b1 = str_char(s, byte_pos + 1);
+        let b2 = str_char(s, byte_pos + 2);
+        if b1 < 0 { b1 = b1 + 256; }
+        if b2 < 0 { b2 = b2 + 256; }
+        return ((b0 - 224) * 4096) + ((b1 - 128) * 64) + (b2 - 128);
+    }
+    if slen == 4 && byte_pos + 3 < len {
+        let b1 = str_char(s, byte_pos + 1);
+        let b2 = str_char(s, byte_pos + 2);
+        let b3 = str_char(s, byte_pos + 3);
+        if b1 < 0 { b1 = b1 + 256; }
+        if b2 < 0 { b2 = b2 + 256; }
+        if b3 < 0 { b3 = b3 + 256; }
+        return ((b0 - 240) * 262144) + ((b1 - 128) * 4096) + ((b2 - 128) * 64) + (b3 - 128);
+    }
+    return 65533; // U+FFFD replacement
+}
+
+fn utf8_encode_char(cp: i64) -> string {
+    let sb = sb_new(8);
+    if cp < 128 {
+        sb_append_char(sb, cp);
+    } else if cp < 2048 {
+        sb_append_char(sb, 192 + (cp / 64));
+        sb_append_char(sb, 128 + (cp % 64));
+    } else if cp < 65536 {
+        sb_append_char(sb, 224 + (cp / 4096));
+        sb_append_char(sb, 128 + ((cp / 64) % 64));
+        sb_append_char(sb, 128 + (cp % 64));
+    } else {
+        sb_append_char(sb, 240 + (cp / 262144));
+        sb_append_char(sb, 128 + ((cp / 4096) % 64));
+        sb_append_char(sb, 128 + ((cp / 64) % 64));
+        sb_append_char(sb, 128 + (cp % 64));
+    }
+    return sb_to_string(sb);
+}
+
+fn utf8_slice_chars(s: string, start_char: i64, char_count: i64) -> string {
+    if s == nil || char_count <= 0 { return ""; }
+    let len = str_len(s);
+    let i: i64 = 0;
+    let c: i64 = 0;
+    let byte_start: i64 = len;
+    let byte_end: i64 = len;
+    while i < len {
+        if c == start_char { byte_start = i; }
+        if c == start_char + char_count { byte_end = i; i = len; }
+        else {
+            let slen = utf8_seq_len(str_char(s, i));
+            if slen <= 0 { slen = 1; }
+            i = i + slen;
+            c = c + 1;
+        }
+    }
+    if byte_start >= len || byte_end <= byte_start { return ""; }
+    return str_sub(s, byte_start, byte_end - byte_start);
+}
+
+class Utf8String {
+    raw_str: string;
+
+    fn byte_len(self) -> i64 { return str_len(self.raw_str); }
+    fn char_len(self) -> i64 { return utf8_char_count(self.raw_str); }
+    fn is_valid(self) -> bool { return utf8_is_valid(self.raw_str); }
+    fn slice(self, start_char: i64, count: i64) -> Utf8String {
+        return new Utf8String { raw_str: utf8_slice_chars(self.raw_str, start_char, count) };
+    }
+    fn as_str(self) -> string { return self.raw_str; }
+}
+
+fn utf8_from(s: string) -> Utf8String {
+    return new Utf8String { raw_str: s };
+}

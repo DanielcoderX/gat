@@ -1,0 +1,192 @@
+// ============================================================================
+// std/async.gat - Unified Cross-Platform Async I/O
+//   macOS: kqueue | Linux: epoll | Windows: IOCP + WSAPoll
+// ============================================================================
+
+import "std/event.gat";
+import "std/net.gat";
+import "std/result.gat";
+
+class AsyncReactor {
+    loop_ctx: EventLoop;
+    iocp_handle: i64;
+    is_windows: bool;
+
+    deinit {
+        if self.loop_ctx != nil {
+            event_loop_close(self.loop_ctx);
+            self.loop_ctx = nil;
+        }
+        if self.is_windows && self.iocp_handle > 0 {
+            iocp_close(self.iocp_handle);
+            self.iocp_handle = 0;
+        }
+    }
+}
+
+fn async_reactor_new() -> AsyncReactor {
+    let is_win = !str_starts_with(get_temp_dir(), "/");
+    let iocp_h: i64 = 0;
+    if is_win {
+        iocp_h = iocp_create();
+    }
+    return new AsyncReactor {
+        loop_ctx: event_loop_new(),
+        iocp_handle: iocp_h,
+        is_windows: is_win
+    };
+}
+
+fn async_reactor_post_wakeup(r: AsyncReactor, key: i64) -> bool {
+    if r == nil { return false; }
+    if r.is_windows && r.iocp_handle > 0 {
+        return iocp_post(r.iocp_handle, 0, key) != 0;
+    }
+    return true;
+}
+
+class AsyncTcpListener {
+    fd: i64;
+    reactor: AsyncReactor;
+
+    deinit {
+        if self.fd >= 0 {
+            net_close(self.fd);
+            self.fd = 0 - 1;
+        }
+    }
+}
+
+class AsyncTcpStream {
+    fd: i64;
+    reactor: AsyncReactor;
+
+    deinit {
+        if self.fd >= 0 {
+            net_close(self.fd);
+            self.fd = 0 - 1;
+        }
+    }
+}
+
+fn async_tcp_listen(r: AsyncReactor, ip: string, port: i64) -> Result<AsyncTcpListener, string> {
+    let sock = net_socket(net_af_inet(), net_sock_stream(), net_ipproto_tcp());
+    if sock < 0 {
+        return Result.Err("async_tcp_listen: socket failed");
+    }
+    let ip_u32 = net_ip_to_u32(ip);
+    if net_bind(sock, ip_u32, port) < 0 {
+        net_close(sock);
+        return Result.Err("async_tcp_listen: bind failed");
+    }
+    if net_listen(sock, 128) < 0 {
+        net_close(sock);
+        return Result.Err("async_tcp_listen: listen failed");
+    }
+    net_set_nonblock(sock, 1);
+    if r != nil && r.is_windows && r.iocp_handle > 0 {
+        iocp_associate(r.iocp_handle, sock, sock);
+    }
+    return Result.Ok(new AsyncTcpListener { fd: sock, reactor: r });
+}
+
+async fn async_tcp_accept(listener: AsyncTcpListener) -> Result<AsyncTcpStream, string> {
+    if listener == nil || listener.fd < 0 {
+        return Result.Err("async_tcp_accept: invalid listener");
+    }
+    let tries: i64 = 0;
+    while tries < 64 {
+        let cfd = net_accept(listener.fd);
+        if cfd >= 0 {
+            net_set_nonblock(cfd, 1);
+            if listener.reactor != nil && listener.reactor.is_windows && listener.reactor.iocp_handle > 0 {
+                iocp_associate(listener.reactor.iocp_handle, cfd, cfd);
+            }
+            return Result.Ok(new AsyncTcpStream { fd: cfd, reactor: listener.reactor });
+        }
+        await async_read_ready(listener.fd);
+        tries = tries + 1;
+    }
+    return Result.Err("async_tcp_accept: timeout");
+}
+
+async fn async_tcp_connect(r: AsyncReactor, host: string, port: i64) -> Result<AsyncTcpStream, string> {
+    let sock = net_socket(net_af_inet(), net_sock_stream(), net_ipproto_tcp());
+    if sock < 0 {
+        return Result.Err("async_tcp_connect: socket failed");
+    }
+    net_set_nonblock(sock, 1);
+    let ip_u32 = net_ip_to_u32(host);
+    let rc = net_connect(sock, ip_u32, port);
+    if rc < 0 {
+        await async_write_ready(sock);
+    }
+    if r != nil && r.is_windows && r.iocp_handle > 0 {
+        iocp_associate(r.iocp_handle, sock, sock);
+    }
+    return Result.Ok(new AsyncTcpStream { fd: sock, reactor: r });
+}
+
+async fn async_tcp_write(stream: AsyncTcpStream, data: string) -> Result<i64, string> {
+    if stream == nil || stream.fd < 0 {
+        return Result.Err("async_tcp_write: invalid stream");
+    }
+    let total = str_len(data);
+    let sent_all: i64 = 0;
+    let tries: i64 = 0;
+    while sent_all < total && tries < 64 {
+        let chunk = data;
+        if sent_all > 0 {
+            chunk = str_sub(data, sent_all, total - sent_all);
+        }
+        let n = net_send(stream.fd, chunk, total - sent_all);
+        if n > 0 {
+            sent_all = sent_all + n;
+        } else {
+            await async_write_ready(stream.fd);
+            tries = tries + 1;
+        }
+    }
+    if sent_all < total {
+        return Result.Err("async_tcp_write: incomplete send");
+    }
+    return Result.Ok(sent_all);
+}
+
+async fn async_tcp_read(stream: AsyncTcpStream, max_bytes: i64) -> Result<string, string> {
+    if stream == nil || stream.fd < 0 {
+        return Result.Err("async_tcp_read: invalid stream");
+    }
+    let buf: raw i8 = alloc_mem(max_bytes + 1);
+    let tries: i64 = 0;
+    while tries < 64 {
+        let n = net_recv(stream.fd, buf, max_bytes);
+        if n > 0 {
+            buf[n] = 0;
+            let out: string = buf;
+            return Result.Ok(out);
+        }
+        if n == 0 {
+            free_mem(buf);
+            return Result.Ok("");
+        }
+        await async_read_ready(stream.fd);
+        tries = tries + 1;
+    }
+    free_mem(buf);
+    return Result.Err("async_tcp_read: timeout");
+}
+
+fn async_tcp_close(stream: AsyncTcpStream) {
+    if stream != nil && stream.fd >= 0 {
+        net_close(stream.fd);
+        stream.fd = 0 - 1;
+    }
+}
+
+fn async_listener_close(listener: AsyncTcpListener) {
+    if listener != nil && listener.fd >= 0 {
+        net_close(listener.fd);
+        listener.fd = 0 - 1;
+    }
+}

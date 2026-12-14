@@ -1,0 +1,16 @@
+struct Pair {
+    a: i64;
+    b: i64;
+}
+
+fn helper_sum(x: i64, y: i64) -> i64 {
+    let total: i64 = x + y;
+    let p = new Pair { a: x, b: total };
+    return p.a + p.b;
+}
+
+fn main() -> i64 {
+    let res: i64 = helper_sum(17, 25);
+    print("sum=", res, "\n");
+    return 0;
+}

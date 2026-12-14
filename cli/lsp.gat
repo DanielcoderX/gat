@@ -430,6 +430,61 @@ fn lsp_upsert_doc(srv: LspServer, uri: string, text: string, version: i64) -> Ls
     return d;
 }
 
+fn lsp_remove_doc(srv: LspServer, uri: string) {
+    let prev: LspDoc = nil;
+    let cur = srv.docs;
+    while cur != nil {
+        if str_eq(cur.uri, uri) {
+            if prev == nil {
+                srv.docs = cur.next;
+            } else {
+                prev.next = cur.next;
+            }
+            return;
+        }
+        prev = cur;
+        cur = cur.next;
+    }
+}
+
+fn lsp_line_col_to_offset(text: string, target_line0: i64, target_char0: i64) -> i64 {
+    let len = str_len(text);
+    let i: i64 = 0;
+    let line0: i64 = 0;
+    while i < len && line0 < target_line0 {
+        if str_char(text, i) == 10 {
+            line0 = line0 + 1;
+        }
+        i = i + 1;
+    }
+    let col: i64 = 0;
+    while i < len && col < target_char0 && str_char(text, i) != 10 {
+        i = i + 1;
+        col = col + 1;
+    }
+    return i;
+}
+
+fn lsp_apply_incremental_change(text: string, chg: JsonValue) -> string {
+    if chg == nil { return text; }
+    let new_text = json_get_str(chg, "text", "");
+    let rng = json_get(chg, "range");
+    if rng == nil {
+        return new_text;
+    }
+    let st = json_get(rng, "start");
+    let en = json_get(rng, "end");
+    if st == nil || en == nil {
+        return new_text;
+    }
+    let s_off = lsp_line_col_to_offset(text, json_get_int(st, "line", 0), json_get_int(st, "character", 0));
+    let e_off = lsp_line_col_to_offset(text, json_get_int(en, "line", 0), json_get_int(en, "character", 0));
+    if e_off < s_off { e_off = s_off; }
+    let prefix = str_sub(text, 0, s_off);
+    let suffix = str_sub(text, e_off, str_len(text) - e_off);
+    return str_concat(prefix, str_concat(new_text, suffix));
+}
+
 fn lsp_try_read_import(srv: LspServer, doc_dir: string, imp_path: string, out_path_ref: Vector) -> string {
     let candidates = vec_new(8);
     vec_push(candidates, imp_path);
@@ -1626,6 +1681,301 @@ fn lsp_get_completions(doc: LspDoc, line0: i64, char0: i64) -> JsonValue {
     return arr;
 }
 
+fn lsp_make_range(l0: i64, c0: i64, l1: i64, c1: i64) -> JsonValue {
+    let st = json_object();
+    json_set_int(st, "line", l0);
+    json_set_int(st, "character", c0);
+    let en = json_object();
+    json_set_int(en, "line", l1);
+    json_set_int(en, "character", c1);
+    let r = json_object();
+    json_set(r, "start", st);
+    json_set(r, "end", en);
+    return r;
+}
+
+fn lsp_is_keyword(w: string) -> bool {
+    return str_eq(w, "fn") || str_eq(w, "let") || str_eq(w, "mut") ||
+           str_eq(w, "if") || str_eq(w, "else") || str_eq(w, "while") ||
+           str_eq(w, "for") || str_eq(w, "in") || str_eq(w, "return") ||
+           str_eq(w, "struct") || str_eq(w, "class") || str_eq(w, "enum") ||
+           str_eq(w, "trait") || str_eq(w, "impl") || str_eq(w, "match") ||
+           str_eq(w, "import") || str_eq(w, "pub") || str_eq(w, "type") ||
+           str_eq(w, "async") || str_eq(w, "await") || str_eq(w, "new") ||
+           str_eq(w, "true") || str_eq(w, "false") || str_eq(w, "nil");
+}
+
+fn lsp_is_builtin_type_name(w: string) -> bool {
+    if str_eq(w, "i64") || str_eq(w, "i32") || str_eq(w, "i16") || str_eq(w, "i8") ||
+       str_eq(w, "u64") || str_eq(w, "u32") || str_eq(w, "u16") || str_eq(w, "u8") ||
+       str_eq(w, "f64") || str_eq(w, "f32") || str_eq(w, "bool") ||
+       str_eq(w, "string") || str_eq(w, "void") || str_eq(w, "Self") {
+        return true;
+    }
+    if str_len(w) > 0 {
+        let ch0 = str_char(w, 0);
+        if ch0 >= 65 && ch0 <= 90 { return true; }
+    }
+    return false;
+}
+
+fn lsp_prepare_rename(doc: LspDoc, line0: i64, char0: i64) -> JsonValue {
+    if doc == nil { return nil; }
+    let line = lsp_get_line_at(doc.text, line0);
+    let llen = str_len(line);
+    if llen == 0 { return nil; }
+    let pos = char0;
+    if pos < 0 { pos = 0; }
+    if pos > llen { pos = llen; }
+    let start = pos;
+    while start > 0 && lsp_is_word_char(str_char(line, start - 1)) {
+        start = start - 1;
+    }
+    let end = pos;
+    while end < llen && lsp_is_word_char(str_char(line, end)) {
+        end = end + 1;
+    }
+    if end <= start { return nil; }
+    let word = str_sub(line, start, end - start);
+    if lsp_is_keyword(word) { return nil; }
+    let res = json_object();
+    json_set(res, "range", lsp_make_range(line0, start, line0, end));
+    json_set_str(res, "placeholder", word);
+    return res;
+}
+
+fn lsp_collect_word_edits(text: string, target: string, new_name: string) -> JsonValue {
+    let edits = json_array();
+    let tlen = str_len(target);
+    let len = str_len(text);
+    if tlen == 0 || len == 0 { return edits; }
+    let i: i64 = 0;
+    let line0: i64 = 0;
+    let col0: i64 = 0;
+    let in_str = false;
+    let in_comment = false;
+
+    while i < len {
+        let ch = str_char(text, i);
+        if ch == 10 {
+            line0 = line0 + 1;
+            col0 = 0;
+            in_comment = false;
+            in_str = false;
+            i = i + 1;
+        } else if in_comment {
+            i = i + 1;
+            col0 = col0 + 1;
+        } else if in_str {
+            if ch == 92 && (i + 1) < len {
+                i = i + 2;
+                col0 = col0 + 2;
+            } else {
+                if ch == 34 { in_str = false; }
+                i = i + 1;
+                col0 = col0 + 1;
+            }
+        } else if ch == 34 {
+            in_str = true;
+            i = i + 1;
+            col0 = col0 + 1;
+        } else if ch == 47 && (i + 1) < len && str_char(text, i + 1) == 47 {
+            in_comment = true;
+            i = i + 2;
+            col0 = col0 + 2;
+        } else if lsp_is_word_char(ch) {
+            let w_start = i;
+            let w_col = col0;
+            while i < len && lsp_is_word_char(str_char(text, i)) {
+                i = i + 1;
+                col0 = col0 + 1;
+            }
+            let w_len = i - w_start;
+            if w_len == tlen && str_eq(str_sub(text, w_start, w_len), target) {
+                let ed = json_object();
+                json_set(ed, "range", lsp_make_range(line0, w_col, line0, w_col + w_len));
+                json_set_str(ed, "newText", new_name);
+                json_arr_push(edits, ed);
+            }
+        } else {
+            i = i + 1;
+            col0 = col0 + 1;
+        }
+    }
+    return edits;
+}
+
+fn lsp_rename_symbol(srv: LspServer, doc: LspDoc, line0: i64, char0: i64, new_name: string) -> JsonValue {
+    if doc == nil || str_len(new_name) == 0 { return nil; }
+    let wi = lsp_get_word_info(doc.text, line0, char0);
+    if str_len(wi.word) == 0 || lsp_is_keyword(wi.word) { return nil; }
+    let changes = json_object();
+    let cur = srv.docs;
+    while cur != nil {
+        let ed = lsp_collect_word_edits(cur.text, wi.word, new_name);
+        if json_arr_len(ed) > 0 {
+            json_set(changes, cur.uri, ed);
+        }
+        cur = cur.next;
+    }
+    let res = json_object();
+    json_set(res, "changes", changes);
+    return res;
+}
+
+fn lsp_get_semantic_tokens(doc: LspDoc) -> JsonValue {
+    let data = json_array();
+    let res = json_object();
+    if doc == nil {
+        json_set(res, "data", data);
+        return res;
+    }
+    let text = doc.text;
+    let len = str_len(text);
+    let i: i64 = 0;
+    let line0: i64 = 0;
+    let col0: i64 = 0;
+    let prev_line: i64 = 0;
+    let prev_col: i64 = 0;
+    let prev_kw = "";
+    let prev_dot = false;
+
+    while i < len {
+        let ch = str_char(text, i);
+        if ch == 10 {
+            line0 = line0 + 1;
+            col0 = 0;
+            prev_dot = false;
+            i = i + 1;
+        } else if ch == 32 || ch == 9 || ch == 13 {
+            col0 = col0 + 1;
+            i = i + 1;
+        } else if ch == 47 && (i + 1) < len && str_char(text, i + 1) == 47 {
+            let start_col = col0;
+            let clen: i64 = 0;
+            while i < len && str_char(text, i) != 10 {
+                i = i + 1;
+                col0 = col0 + 1;
+                clen = clen + 1;
+            }
+            let dl = line0 - prev_line;
+            let dc = start_col;
+            if dl == 0 { dc = start_col - prev_col; }
+            json_arr_push_int(data, dl);
+            json_arr_push_int(data, dc);
+            json_arr_push_int(data, clen);
+            json_arr_push_int(data, 8); // comment
+            json_arr_push_int(data, 0);
+            prev_line = line0;
+            prev_col = start_col;
+            prev_dot = false;
+        } else if ch == 34 {
+            let start_col = col0;
+            let slen: i64 = 1;
+            i = i + 1;
+            col0 = col0 + 1;
+            let closed = false;
+            while i < len && !closed && str_char(text, i) != 10 {
+                let sc = str_char(text, i);
+                if sc == 92 && (i + 1) < len {
+                    i = i + 2;
+                    col0 = col0 + 2;
+                    slen = slen + 2;
+                } else {
+                    i = i + 1;
+                    col0 = col0 + 1;
+                    slen = slen + 1;
+                    if sc == 34 { closed = true; }
+                }
+            }
+            let dl = line0 - prev_line;
+            let dc = start_col;
+            if dl == 0 { dc = start_col - prev_col; }
+            json_arr_push_int(data, dl);
+            json_arr_push_int(data, dc);
+            json_arr_push_int(data, slen);
+            json_arr_push_int(data, 7); // string
+            json_arr_push_int(data, 0);
+            prev_line = line0;
+            prev_col = start_col;
+            prev_dot = false;
+            prev_kw = "";
+        } else if ch >= 48 && ch <= 57 {
+            let start_col = col0;
+            let nlen: i64 = 0;
+            while i < len && (lsp_is_word_char(str_char(text, i)) || str_char(text, i) == 46) {
+                i = i + 1;
+                col0 = col0 + 1;
+                nlen = nlen + 1;
+            }
+            let dl = line0 - prev_line;
+            let dc = start_col;
+            if dl == 0 { dc = start_col - prev_col; }
+            json_arr_push_int(data, dl);
+            json_arr_push_int(data, dc);
+            json_arr_push_int(data, nlen);
+            json_arr_push_int(data, 6); // number
+            json_arr_push_int(data, 0);
+            prev_line = line0;
+            prev_col = start_col;
+            prev_dot = false;
+            prev_kw = "";
+        } else if lsp_is_word_char(ch) {
+            let start_i = i;
+            let start_col = col0;
+            while i < len && lsp_is_word_char(str_char(text, i)) {
+                i = i + 1;
+                col0 = col0 + 1;
+            }
+            let wlen = i - start_i;
+            let word = str_sub(text, start_i, wlen);
+            let ttype: i64 = 3; // variable
+            let tmods: i64 = 0;
+            if lsp_is_keyword(word) {
+                ttype = 0; // keyword
+                prev_kw = word;
+            } else {
+                if str_eq(prev_kw, "fn") {
+                    ttype = 2; // function
+                    tmods = 1; // declaration
+                } else if str_eq(prev_kw, "struct") || str_eq(prev_kw, "class") || str_eq(prev_kw, "enum") || str_eq(prev_kw, "trait") {
+                    ttype = 1; // type
+                    tmods = 1;
+                } else if str_eq(prev_kw, "let") {
+                    ttype = 3; // variable
+                    tmods = 1;
+                } else if lsp_is_builtin_type_name(word) {
+                    ttype = 1; // type
+                } else if prev_dot {
+                    ttype = 5; // property
+                } else if i < len && str_char(text, i) == 40 {
+                    ttype = 2; // function
+                }
+                prev_kw = "";
+            }
+            let dl = line0 - prev_line;
+            let dc = start_col;
+            if dl == 0 { dc = start_col - prev_col; }
+            json_arr_push_int(data, dl);
+            json_arr_push_int(data, dc);
+            json_arr_push_int(data, wlen);
+            json_arr_push_int(data, ttype);
+            json_arr_push_int(data, tmods);
+            prev_line = line0;
+            prev_col = start_col;
+            prev_dot = false;
+        } else {
+            prev_dot = (ch == 46);
+            if ch != 46 { prev_kw = ""; }
+            i = i + 1;
+            col0 = col0 + 1;
+        }
+    }
+
+    json_set(res, "data", data);
+    return res;
+}
+
 // ----------------------------------------------------------------------------
 // 10. JSON-RPC Message Dispatch & Main Event Loop
 // ----------------------------------------------------------------------------
@@ -1661,16 +2011,42 @@ fn lsp_handle_message(srv: LspServer, msg: JsonValue) {
         let comp_prov = json_object();
         json_set(comp_prov, "triggerCharacters", triggers);
 
+        let ren_prov = json_object();
+        json_set_bool(ren_prov, "prepareProvider", true);
+
+        let sem_types = json_array();
+        json_arr_push_str(sem_types, "keyword");
+        json_arr_push_str(sem_types, "type");
+        json_arr_push_str(sem_types, "function");
+        json_arr_push_str(sem_types, "variable");
+        json_arr_push_str(sem_types, "parameter");
+        json_arr_push_str(sem_types, "property");
+        json_arr_push_str(sem_types, "number");
+        json_arr_push_str(sem_types, "string");
+        json_arr_push_str(sem_types, "comment");
+        json_arr_push_str(sem_types, "operator");
+        let sem_mods = json_array();
+        json_arr_push_str(sem_mods, "declaration");
+        json_arr_push_str(sem_mods, "readonly");
+        let sem_legend = json_object();
+        json_set(sem_legend, "tokenTypes", sem_types);
+        json_set(sem_legend, "tokenModifiers", sem_mods);
+        let sem_prov = json_object();
+        json_set(sem_prov, "legend", sem_legend);
+        json_set_bool(sem_prov, "full", true);
+
         let caps = json_object();
-        json_set_int(caps, "textDocumentSync", 1);
+        json_set_int(caps, "textDocumentSync", 2);
         json_set_bool(caps, "definitionProvider", true);
         json_set_bool(caps, "hoverProvider", true);
         json_set_bool(caps, "documentSymbolProvider", true);
         json_set(caps, "completionProvider", comp_prov);
+        json_set(caps, "renameProvider", ren_prov);
+        json_set(caps, "semanticTokensProvider", sem_prov);
 
         let info = json_object();
         json_set_str(info, "name", "gat-lsp");
-        json_set_str(info, "version", "1.3.0");
+        json_set_str(info, "version", "1.4.0");
 
         let res = json_object();
         json_set(res, "capabilities", caps);
@@ -1705,9 +2081,18 @@ fn lsp_handle_message(srv: LspServer, msg: JsonValue) {
             if td != nil && changes != nil && json_arr_len(changes) > 0 {
                 let uri = json_get_str(td, "uri", "");
                 let ver = json_get_int(td, "version", 0);
-                let first_chg = json_arr_get(changes, 0);
-                let text = json_get_str(first_chg, "text", "");
-                let doc = lsp_upsert_doc(srv, uri, text, ver);
+                let existing = lsp_find_doc(srv, uri);
+                let cur_text = "";
+                if existing != nil {
+                    cur_text = existing.text;
+                }
+                let ci: i64 = 0;
+                let nchg = json_arr_len(changes);
+                while ci < nchg {
+                    cur_text = lsp_apply_incremental_change(cur_text, json_arr_get(changes, ci));
+                    ci = ci + 1;
+                }
+                let doc = lsp_upsert_doc(srv, uri, cur_text, ver);
                 lsp_analyze_doc(srv, doc);
             }
         }
@@ -1739,6 +2124,58 @@ fn lsp_handle_message(srv: LspServer, msg: JsonValue) {
     }
 
     if str_eq(method, "textDocument/didClose") {
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            if td != nil {
+                let uri = json_get_str(td, "uri", "");
+                lsp_remove_doc(srv, uri);
+            }
+        }
+        return;
+    }
+
+    if str_eq(method, "textDocument/prepareRename") {
+        let res: JsonValue = nil;
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            let pos = json_get(params, "position");
+            if td != nil && pos != nil {
+                let uri = json_get_str(td, "uri", "");
+                let doc = lsp_find_doc(srv, uri);
+                res = lsp_prepare_rename(doc, json_get_int(pos, "line", 0), json_get_int(pos, "character", 0));
+            }
+        }
+        lsp_send_response(id_val, res);
+        return;
+    }
+
+    if str_eq(method, "textDocument/rename") {
+        let res: JsonValue = nil;
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            let pos = json_get(params, "position");
+            let new_name = json_get_str(params, "newName", "");
+            if td != nil && pos != nil {
+                let uri = json_get_str(td, "uri", "");
+                let doc = lsp_find_doc(srv, uri);
+                res = lsp_rename_symbol(srv, doc, json_get_int(pos, "line", 0), json_get_int(pos, "character", 0), new_name);
+            }
+        }
+        lsp_send_response(id_val, res);
+        return;
+    }
+
+    if str_eq(method, "textDocument/semanticTokens/full") {
+        let res: JsonValue = nil;
+        if params != nil {
+            let td = json_get(params, "textDocument");
+            if td != nil {
+                let uri = json_get_str(td, "uri", "");
+                let doc = lsp_find_doc(srv, uri);
+                res = lsp_get_semantic_tokens(doc);
+            }
+        }
+        lsp_send_response(id_val, res);
         return;
     }
 

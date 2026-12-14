@@ -2000,3 +2000,756 @@ fn ed25519_verify(pk32: raw i8, msg: raw i8, mlen: i64, sig64: raw i8) -> bool {
     free_mem(rhs_enc);
     return ok;
 }
+
+// ============================================================================
+// AES-128-GCM (NIST FIPS 197 + SP 800-38D)
+// ============================================================================
+
+fn aes_xtime(x: i64) -> i64 {
+    let b = crypto_u8(x);
+    let hi = b / 128;
+    let res = (b * 2) % 256;
+    if hi != 0 { res = crypto_xor8(res, 27); } // 0x1b
+    return res;
+}
+
+fn aes_gf_mul(a: i64, b: i64) -> i64 {
+    let p: i64 = 0;
+    let aa = crypto_u8(a);
+    let bb = crypto_u8(b);
+    let i: i64 = 0;
+    while i < 8 {
+        if (bb % 2) != 0 { p = crypto_xor8(p, aa); }
+        aa = aes_xtime(aa);
+        bb = bb / 2;
+        i = i + 1;
+    }
+    return p;
+}
+
+fn aes_sbox(x: i64) -> i64 {
+    let b = crypto_u8(x);
+    // Multiplicative inverse in GF(2^8) via x^254
+    let inv: i64 = 0;
+    if b != 0 {
+        inv = 1;
+        let p = b;
+        let e: i64 = 254;
+        while e > 0 {
+            if (e % 2) != 0 { inv = aes_gf_mul(inv, p); }
+            p = aes_gf_mul(p, p);
+            e = e / 2;
+        }
+    }
+    // Affine transform: s = inv ^ rotl(inv,1) ^ rotl(inv,2) ^ rotl(inv,3) ^ rotl(inv,4) ^ 0x63
+    let r1 = ((inv * 2) % 256) + (inv / 128);
+    let r2 = ((inv * 4) % 256) + (inv / 64);
+    let r3 = ((inv * 8) % 256) + (inv / 32);
+    let r4 = ((inv * 16) % 256) + (inv / 16);
+    let res = crypto_xor8(inv, r1);
+    res = crypto_xor8(res, r2);
+    res = crypto_xor8(res, r3);
+    res = crypto_xor8(res, r4);
+    return crypto_xor8(res, 99); // 0x63
+}
+
+fn aes128_key_expand(key16: raw i8, rk176: raw i8) {
+    crypto_copy(rk176, key16, 16);
+    let rcon: i64 = 1;
+    let bytes_gen: i64 = 16;
+    while bytes_gen < 176 {
+        let t0 = crypto_get_u8(rk176, bytes_gen - 4);
+        let t1 = crypto_get_u8(rk176, bytes_gen - 3);
+        let t2 = crypto_get_u8(rk176, bytes_gen - 2);
+        let t3 = crypto_get_u8(rk176, bytes_gen - 1);
+        if (bytes_gen % 16) == 0 {
+            let tmp = t0;
+            t0 = crypto_xor8(aes_sbox(t1), rcon);
+            t1 = aes_sbox(t2);
+            t2 = aes_sbox(t3);
+            t3 = aes_sbox(tmp);
+            rcon = aes_xtime(rcon);
+        }
+        rk176[bytes_gen + 0] = crypto_xor8(crypto_get_u8(rk176, bytes_gen - 16), t0);
+        rk176[bytes_gen + 1] = crypto_xor8(crypto_get_u8(rk176, bytes_gen - 15), t1);
+        rk176[bytes_gen + 2] = crypto_xor8(crypto_get_u8(rk176, bytes_gen - 14), t2);
+        rk176[bytes_gen + 3] = crypto_xor8(crypto_get_u8(rk176, bytes_gen - 13), t3);
+        bytes_gen = bytes_gen + 4;
+    }
+}
+
+fn aes128_encrypt_block(rk176: raw i8, in16: raw i8, out16: raw i8) {
+    let st: raw i8 = alloc_mem(16);
+    let i: i64 = 0;
+    while i < 16 {
+        st[i] = crypto_xor8(crypto_get_u8(in16, i), crypto_get_u8(rk176, i));
+        i = i + 1;
+    }
+    let rnd: i64 = 1;
+    while rnd <= 10 {
+        // SubBytes
+        i = 0;
+        while i < 16 { st[i] = aes_sbox(st[i]); i = i + 1; }
+        // ShiftRows
+        let t1 = st[1]; st[1] = st[5]; st[5] = st[9]; st[9] = st[13]; st[13] = t1;
+        let t2 = st[2]; let t6 = st[6]; st[2] = st[10]; st[6] = st[14]; st[10] = t2; st[14] = t6;
+        let t15 = st[15]; st[15] = st[11]; st[11] = st[7]; st[7] = st[3]; st[3] = t15;
+        // MixColumns (rounds 1..9)
+        if rnd < 10 {
+            let c: i64 = 0;
+            while c < 4 {
+                let off = c * 4;
+                let a0 = crypto_get_u8(st, off + 0);
+                let a1 = crypto_get_u8(st, off + 1);
+                let a2 = crypto_get_u8(st, off + 2);
+                let a3 = crypto_get_u8(st, off + 3);
+                let u = crypto_xor8(crypto_xor8(a0, a1), crypto_xor8(a2, a3));
+                st[off + 0] = crypto_xor8(a0, crypto_xor8(u, aes_xtime(crypto_xor8(a0, a1))));
+                st[off + 1] = crypto_xor8(a1, crypto_xor8(u, aes_xtime(crypto_xor8(a1, a2))));
+                st[off + 2] = crypto_xor8(a2, crypto_xor8(u, aes_xtime(crypto_xor8(a2, a3))));
+                st[off + 3] = crypto_xor8(a3, crypto_xor8(u, aes_xtime(crypto_xor8(a3, a0))));
+                c = c + 1;
+            }
+        }
+        // AddRoundKey
+        let rk_off = rnd * 16;
+        i = 0;
+        while i < 16 {
+            st[i] = crypto_xor8(crypto_get_u8(st, i), crypto_get_u8(rk176, rk_off + i));
+            i = i + 1;
+        }
+        rnd = rnd + 1;
+    }
+    crypto_copy(out16, st, 16);
+    free_mem(st);
+}
+
+fn ghash_mul(x16: raw i8, h16: raw i8, out16: raw i8) {
+    let z: raw i8 = alloc_mem(16);
+    let v: raw i8 = alloc_mem(16);
+    crypto_zero(z, 16);
+    crypto_copy(v, h16, 16);
+    let i: i64 = 0;
+    while i < 128 {
+        let byte_idx = i / 8;
+        let bit_idx = 7 - (i % 8);
+        let xb = crypto_get_u8(x16, byte_idx);
+        let bit = (xb / crypto_pow2(bit_idx)) % 2;
+        if bit != 0 {
+            let k: i64 = 0;
+            while k < 16 {
+                z[k] = crypto_xor8(crypto_get_u8(z, k), crypto_get_u8(v, k));
+                k = k + 1;
+            }
+        }
+        let lsb = crypto_get_u8(v, 15) % 2;
+        let j: i64 = 15;
+        while j > 0 {
+            let cur = crypto_get_u8(v, j) / 2;
+            let prev_lsb = crypto_get_u8(v, j - 1) % 2;
+            v[j] = cur + prev_lsb * 128;
+            j = j - 1;
+        }
+        v[0] = crypto_get_u8(v, 0) / 2;
+        if lsb != 0 {
+            v[0] = crypto_xor8(crypto_get_u8(v, 0), 225); // 0xe1
+        }
+        i = i + 1;
+    }
+    crypto_copy(out16, z, 16);
+    free_mem(z);
+    free_mem(v);
+}
+
+fn ghash_update_bytes(y16: raw i8, h16: raw i8, data: raw i8, dlen: i64) {
+    if dlen <= 0 || data == nil { return; }
+    let blk: raw i8 = alloc_mem(16);
+    let pos: i64 = 0;
+    while pos < dlen {
+        crypto_zero(blk, 16);
+        let take = dlen - pos;
+        if take > 16 { take = 16; }
+        crypto_copy(blk, data + pos, take);
+        let i: i64 = 0;
+        while i < 16 {
+            y16[i] = crypto_xor8(crypto_get_u8(y16, i), crypto_get_u8(blk, i));
+            i = i + 1;
+        }
+        ghash_mul(y16, h16, y16);
+        pos = pos + 16;
+    }
+    free_mem(blk);
+}
+
+fn aes128_gcm_tag(rk176: raw i8, h16: raw i8, j0: raw i8, aad: CryptoSlice, ct: CryptoSlice, out_tag16: raw i8) {
+    let y: raw i8 = alloc_mem(16);
+    crypto_zero(y, 16);
+    ghash_update_bytes(y, h16, aad.data, aad.len);
+    ghash_update_bytes(y, h16, ct.data, ct.len);
+    let lens: raw i8 = alloc_mem(16);
+    crypto_zero(lens, 16);
+    let aad_bits = aad.len * 8;
+    let ct_bits = ct.len * 8;
+    crypto_store_be32(lens, 0, aad_bits / 4294967296);
+    crypto_store_be32(lens, 4, aad_bits % 4294967296);
+    crypto_store_be32(lens, 8, ct_bits / 4294967296);
+    crypto_store_be32(lens, 12, ct_bits % 4294967296);
+    ghash_update_bytes(y, h16, lens, 16);
+    let s: raw i8 = alloc_mem(16);
+    aes128_encrypt_block(rk176, j0, s);
+    let i: i64 = 0;
+    while i < 16 {
+        out_tag16[i] = crypto_xor8(crypto_get_u8(y, i), crypto_get_u8(s, i));
+        i = i + 1;
+    }
+    free_mem(y);
+    free_mem(lens);
+    free_mem(s);
+}
+
+fn aes128_gcm_ctr(rk176: raw i8, icb16: raw i8, src: raw i8, slen: i64, dst: raw i8) {
+    let cb: raw i8 = alloc_mem(16);
+    let ks: raw i8 = alloc_mem(16);
+    crypto_copy(cb, icb16, 16);
+    let pos: i64 = 0;
+    while pos < slen {
+        let ctr = crypto_load_be32(cb, 12);
+        ctr = (ctr + 1) % 4294967296;
+        crypto_store_be32(cb, 12, ctr);
+        aes128_encrypt_block(rk176, cb, ks);
+        let take = slen - pos;
+        if take > 16 { take = 16; }
+        let i: i64 = 0;
+        while i < take {
+            dst[pos + i] = crypto_xor8(crypto_get_u8(src, pos + i), crypto_get_u8(ks, i));
+            i = i + 1;
+        }
+        pos = pos + 16;
+    }
+    free_mem(cb);
+    free_mem(ks);
+}
+
+fn aes128_gcm_seal(key16: raw i8, nonce12: raw i8, aad: CryptoSlice, pt: CryptoSlice, out_ct_tag: raw i8) -> i64 {
+    let rk: raw i8 = alloc_mem(176);
+    aes128_key_expand(key16, rk);
+    let zero16: raw i8 = alloc_mem(16);
+    let h16: raw i8 = alloc_mem(16);
+    crypto_zero(zero16, 16);
+    aes128_encrypt_block(rk, zero16, h16);
+    let j0: raw i8 = alloc_mem(16);
+    crypto_copy(j0, nonce12, 12);
+    j0[12] = 0; j0[13] = 0; j0[14] = 0; j0[15] = 1;
+    if pt.len > 0 && pt.data != nil {
+        aes128_gcm_ctr(rk, j0, pt.data, pt.len, out_ct_tag);
+    }
+    aes128_gcm_tag(rk, h16, j0, aad, crypto_slice(out_ct_tag, pt.len), out_ct_tag + pt.len);
+    free_mem(rk);
+    free_mem(zero16);
+    free_mem(h16);
+    free_mem(j0);
+    return pt.len + 16;
+}
+
+fn aes128_gcm_open(key16: raw i8, nonce12: raw i8, aad: CryptoSlice, ct_tag: CryptoSlice, out_pt: raw i8) -> i64 {
+    if ct_tag.len < 16 { return 0 - 1; }
+    let ct_len = ct_tag.len - 16;
+    let rk: raw i8 = alloc_mem(176);
+    aes128_key_expand(key16, rk);
+    let zero16: raw i8 = alloc_mem(16);
+    let h16: raw i8 = alloc_mem(16);
+    crypto_zero(zero16, 16);
+    aes128_encrypt_block(rk, zero16, h16);
+    let j0: raw i8 = alloc_mem(16);
+    crypto_copy(j0, nonce12, 12);
+    j0[12] = 0; j0[13] = 0; j0[14] = 0; j0[15] = 1;
+    let calc_tag: raw i8 = alloc_mem(16);
+    aes128_gcm_tag(rk, h16, j0, aad, crypto_slice(ct_tag.data, ct_len), calc_tag);
+    let ok = crypto_ct_eq(calc_tag, ct_tag.data + ct_len, 16);
+    if ok && ct_len > 0 {
+        aes128_gcm_ctr(rk, j0, ct_tag.data, ct_len, out_pt);
+    }
+    free_mem(rk);
+    free_mem(zero16);
+    free_mem(h16);
+    free_mem(j0);
+    free_mem(calc_tag);
+    if !ok { return 0 - 1; }
+    return ct_len;
+}
+
+// ============================================================================
+// Big-Integer (Base 2^32 Limbs) + RSA Verify + ECDSA P-256 (secp256r1)
+// ============================================================================
+
+fn bn_zero(a: raw i64, n: i64) {
+    let i: i64 = 0;
+    while i < n { a[i] = 0; i = i + 1; }
+}
+
+fn bn_copy(dst: raw i64, src: raw i64, n: i64) {
+    let i: i64 = 0;
+    while i < n { dst[i] = src[i]; i = i + 1; }
+}
+
+fn bn_from_be(be: raw i8, blen: i64, out: raw i64, limbs: i64) {
+    bn_zero(out, limbs);
+    let i: i64 = 0;
+    while i < blen {
+        let rev = blen - 1 - i;
+        let w = rev / 4;
+        if w < limbs {
+            let b = crypto_get_u8(be, i);
+            let sh = (rev % 4) * 8;
+            out[w] = out[w] + (b * crypto_pow2(sh));
+        }
+        i = i + 1;
+    }
+}
+
+fn bn_to_be(a: raw i64, limbs: i64, out: raw i8, out_len: i64) {
+    crypto_zero(out, out_len);
+    let i: i64 = 0;
+    while i < out_len {
+        let rev = out_len - 1 - i;
+        let w = rev / 4;
+        let b: i64 = 0;
+        if w < limbs {
+            b = (a[w] / crypto_pow2((rev % 4) * 8)) % 256;
+        }
+        out[i] = b;
+        i = i + 1;
+    }
+}
+
+fn bn_cmp(a: raw i64, b: raw i64, n: i64) -> i64 {
+    let i = n - 1;
+    while i >= 0 {
+        if a[i] > b[i] { return 1; }
+        if a[i] < b[i] { return 0 - 1; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn bn_add(out: raw i64, a: raw i64, b: raw i64, n: i64) -> i64 {
+    let carry: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        let s = a[i] + b[i] + carry;
+        out[i] = s % 4294967296;
+        carry = s / 4294967296;
+        i = i + 1;
+    }
+    return carry;
+}
+
+fn bn_sub(out: raw i64, a: raw i64, b: raw i64, n: i64) -> i64 {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        let d = a[i] - b[i] - borrow;
+        if d < 0 {
+            d = d + 4294967296;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        out[i] = d;
+        i = i + 1;
+    }
+    return borrow;
+}
+
+fn bn_bit_len(a: raw i64, n: i64) -> i64 {
+    let w = n - 1;
+    while w >= 0 && a[w] == 0 { w = w - 1; }
+    if w < 0 { return 0; }
+    let v = a[w];
+    let bits: i64 = w * 32;
+    while v > 0 { bits = bits + 1; v = v / 2; }
+    return bits;
+}
+
+fn bn_get_bit(a: raw i64, bit_idx: i64) -> i64 {
+    let w = bit_idx / 32;
+    let b = bit_idx % 32;
+    return (a[w] / crypto_pow2(b)) % 2;
+}
+
+fn bn_shl1(a: raw i64, n: i64) -> i64 {
+    let carry: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        let v = a[i] * 2 + carry;
+        a[i] = v % 4294967296;
+        carry = v / 4294967296;
+        i = i + 1;
+    }
+    return carry;
+}
+
+// out = (a * b) mod m, all n limbs (requires 2^32 * n fits in i64, true for n <= 128)
+// Uses 2n-limb product + bitwise shift-subtract reduction (exact & simple)
+fn bn_mul_mod(out: raw i64, a: raw i64, b: raw i64, m: raw i64, n: i64) {
+    let prod: raw i64 = alloc_mem((n * 2 + 2) * 8);
+    bn_zero(prod, n * 2 + 2);
+    let i: i64 = 0;
+    while i < n {
+        let ai = a[i];
+        if ai != 0 {
+            let carry: i64 = 0;
+            let j: i64 = 0;
+            while j < n {
+                let cur = prod[i + j] + ai * b[j] + carry;
+                prod[i + j] = cur % 4294967296;
+                carry = cur / 4294967296;
+                j = j + 1;
+            }
+            prod[i + n] = prod[i + n] + carry;
+        }
+        i = i + 1;
+    }
+    let rem: raw i64 = alloc_mem((n + 1) * 8);
+    bn_zero(rem, n + 1);
+    let m_ext: raw i64 = alloc_mem((n + 1) * 8);
+    bn_zero(m_ext, n + 1);
+    bn_copy(m_ext, m, n);
+    let top_bit = bn_bit_len(prod, n * 2 + 1) - 1;
+    let bit = top_bit;
+    while bit >= 0 {
+        bn_shl1(rem, n + 1);
+        rem[0] = rem[0] + bn_get_bit(prod, bit);
+        if bn_cmp(rem, m_ext, n + 1) >= 0 {
+            bn_sub(rem, rem, m_ext, n + 1);
+        }
+        bit = bit - 1;
+    }
+    bn_copy(out, rem, n);
+    free_mem(prod);
+    free_mem(rem);
+    free_mem(m_ext);
+}
+
+fn bn_modexp(out: raw i64, base: raw i64, exp: raw i64, m: raw i64, n: i64) {
+    let res: raw i64 = alloc_mem(n * 8);
+    let sq: raw i64 = alloc_mem(n * 8);
+    bn_zero(res, n);
+    res[0] = 1;
+    bn_copy(sq, base, n);
+    let ebits = bn_bit_len(exp, n);
+    let i: i64 = 0;
+    while i < ebits {
+        if bn_get_bit(exp, i) != 0 {
+            bn_mul_mod(res, res, sq, m, n);
+        }
+        if i + 1 < ebits {
+            bn_mul_mod(sq, sq, sq, m, n);
+        }
+        i = i + 1;
+    }
+    bn_copy(out, res, n);
+    free_mem(res);
+    free_mem(sq);
+}
+
+fn rsa_verify_pkcs1_sha256(mod_be: raw i8, mod_len: i64, exp_be: raw i8, exp_len: i64, hash32: raw i8, sig_be: raw i8, sig_len: i64) -> bool {
+    if mod_len <= 0 || sig_len != mod_len || mod_len > 512 { return false; }
+    let limbs = (mod_len + 3) / 4;
+    let n_bn: raw i64 = alloc_mem(limbs * 8);
+    let e_bn: raw i64 = alloc_mem(limbs * 8);
+    let s_bn: raw i64 = alloc_mem(limbs * 8);
+    let m_bn: raw i64 = alloc_mem(limbs * 8);
+    bn_from_be(mod_be, mod_len, n_bn, limbs);
+    bn_from_be(exp_be, exp_len, e_bn, limbs);
+    bn_from_be(sig_be, sig_len, s_bn, limbs);
+    bn_modexp(m_bn, s_bn, e_bn, n_bn, limbs);
+    let em: raw i8 = alloc_mem(mod_len);
+    bn_to_be(m_bn, limbs, em, mod_len);
+    free_mem(n_bn); free_mem(e_bn); free_mem(s_bn); free_mem(m_bn);
+
+    // Check PKCS#1 v1.5: 00 01 FF..FF 00 || DigestInfo(SHA-256, 19 bytes) || hash32
+    if mod_len < 62 { free_mem(em); return false; }
+    if crypto_get_u8(em, 0) != 0 || crypto_get_u8(em, 1) != 1 { free_mem(em); return false; }
+    let t_off = mod_len - 51; // 19 + 32
+    let i: i64 = 2;
+    while i < t_off - 1 {
+        if crypto_get_u8(em, i) != 255 { free_mem(em); return false; }
+        i = i + 1;
+    }
+    if crypto_get_u8(em, t_off - 1) != 0 { free_mem(em); return false; }
+    // SHA-256 DigestInfo prefix: 30 31 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00 04 20
+    let ok = crypto_get_u8(em, t_off + 0) == 0x30 && crypto_get_u8(em, t_off + 1) == 0x31 &&
+             crypto_get_u8(em, t_off + 2) == 0x30 && crypto_get_u8(em, t_off + 3) == 0x0d &&
+             crypto_get_u8(em, t_off + 4) == 0x06 && crypto_get_u8(em, t_off + 5) == 0x09 &&
+             crypto_get_u8(em, t_off + 14) == 0x01 && crypto_get_u8(em, t_off + 17) == 0x04 &&
+             crypto_get_u8(em, t_off + 18) == 0x20 &&
+             crypto_ct_eq(em + t_off + 19, hash32, 32);
+    free_mem(em);
+    return ok;
+}
+
+fn rsa_verify_pss_sha256(mod_be: raw i8, mod_len: i64, exp_be: raw i8, exp_len: i64, hash32: raw i8, sig_be: raw i8, sig_len: i64) -> bool {
+    if mod_len <= 0 || sig_len != mod_len || mod_len > 512 { return false; }
+    let limbs = (mod_len + 3) / 4;
+    let n_bn: raw i64 = alloc_mem(limbs * 8);
+    let e_bn: raw i64 = alloc_mem(limbs * 8);
+    let s_bn: raw i64 = alloc_mem(limbs * 8);
+    let m_bn: raw i64 = alloc_mem(limbs * 8);
+    bn_from_be(mod_be, mod_len, n_bn, limbs);
+    bn_from_be(exp_be, exp_len, e_bn, limbs);
+    bn_from_be(sig_be, sig_len, s_bn, limbs);
+    bn_modexp(m_bn, s_bn, e_bn, n_bn, limbs);
+    let em: raw i8 = alloc_mem(mod_len);
+    bn_to_be(m_bn, limbs, em, mod_len);
+    free_mem(n_bn); free_mem(e_bn); free_mem(s_bn); free_mem(m_bn);
+
+    let hlen: i64 = 32;
+    let slen: i64 = 32;
+    if mod_len < hlen + slen + 2 { free_mem(em); return false; }
+    if crypto_get_u8(em, mod_len - 1) != 0xbc { free_mem(em); return false; }
+    let db_len = mod_len - hlen - 1;
+    let db: raw i8 = alloc_mem(db_len);
+    let h_off = db_len;
+    // MGF1(H, db_len)
+    let mgf_in: raw i8 = alloc_mem(hlen + 4);
+    let mgf_out: raw i8 = alloc_mem(32);
+    crypto_copy(mgf_in, em + h_off, hlen);
+    let pos: i64 = 0;
+    let ctr: i64 = 0;
+    while pos < db_len {
+        crypto_store_be32(mgf_in, hlen, ctr);
+        sha256_raw(mgf_in, hlen + 4, mgf_out);
+        let take = db_len - pos;
+        if take > 32 { take = 32; }
+        let i: i64 = 0;
+        while i < take {
+            db[pos + i] = crypto_xor8(crypto_get_u8(em, pos + i), crypto_get_u8(mgf_out, i));
+            i = i + 1;
+        }
+        pos = pos + take;
+        ctr = ctr + 1;
+    }
+    db[0] = crypto_get_u8(db, 0) % 128; // clear top bit for modBits = 8*mod_len - 1 or 8*mod_len
+    let ps_len = db_len - slen - 1;
+    let ok = true;
+    let k: i64 = 0;
+    while k < ps_len {
+        if crypto_get_u8(db, k) != 0 { ok = false; }
+        k = k + 1;
+    }
+    if crypto_get_u8(db, ps_len) != 1 { ok = false; }
+    let m_prime: raw i8 = alloc_mem(8 + hlen + slen);
+    crypto_zero(m_prime, 8);
+    crypto_copy(m_prime + 8, hash32, hlen);
+    crypto_copy(m_prime + 8 + hlen, db + ps_len + 1, slen);
+    let h_calc: raw i8 = alloc_mem(32);
+    sha256_raw(m_prime, 8 + hlen + slen, h_calc);
+    if !crypto_ct_eq(h_calc, em + h_off, 32) { ok = false; }
+    free_mem(em); free_mem(db); free_mem(mgf_in); free_mem(mgf_out); free_mem(m_prime); free_mem(h_calc);
+    return ok;
+}
+
+// ECDSA P-256 (secp256r1)
+fn p256_load_p(o: raw i64) {
+    o[0] = 0xffffffff; o[1] = 0xffffffff; o[2] = 0xffffffff; o[3] = 0x00000000;
+    o[4] = 0x00000000; o[5] = 0x00000000; o[6] = 0x00000001; o[7] = 0xffffffff;
+}
+
+fn p256_load_n(o: raw i64) {
+    o[0] = 0xfc632551; o[1] = 0xf3b9cac2; o[2] = 0xa7179e84; o[3] = 0xbce6faad;
+    o[4] = 0xffffffff; o[5] = 0xffffffff; o[6] = 0x00000000; o[7] = 0xffffffff;
+}
+
+fn p256_load_gx(o: raw i64) {
+    o[0] = 0xd898c296; o[1] = 0xf4a13945; o[2] = 0x2deb33a0; o[3] = 0x77037d81;
+    o[4] = 0x63a440f2; o[5] = 0xf8bce6e5; o[6] = 0xe12c4247; o[7] = 0x6b17d1f2;
+}
+
+fn p256_load_gy(o: raw i64) {
+    o[0] = 0x37bf51f5; o[1] = 0xcbb64068; o[2] = 0x6b315ece; o[3] = 0x2bce3357;
+    o[4] = 0x7c0f9e16; o[5] = 0x8ee7eb4a; o[6] = 0xfe1a7f9b; o[7] = 0x4fe342e2;
+}
+
+fn p256_add_mod(out: raw i64, a: raw i64, b: raw i64, m: raw i64) {
+    let c = bn_add(out, a, b, 8);
+    if c != 0 || bn_cmp(out, m, 8) >= 0 {
+        bn_sub(out, out, m, 8);
+    }
+}
+
+fn p256_sub_mod(out: raw i64, a: raw i64, b: raw i64, m: raw i64) {
+    let br = bn_sub(out, a, b, 8);
+    if br != 0 {
+        bn_add(out, out, m, 8);
+    }
+}
+
+fn p256_inv_mod(out: raw i64, a: raw i64, m: raw i64) {
+    let exp: raw i64 = alloc_mem(64);
+    let two: raw i64 = alloc_mem(64);
+    bn_zero(two, 8); two[0] = 2;
+    bn_sub(exp, m, two, 8);
+    bn_modexp(out, a, exp, m, 8);
+    free_mem(exp); free_mem(two);
+}
+
+// Jacobian point double (a = -3 mod p): X, Y, Z are 8-limb arrays
+fn p256_jac_double(rx: raw i64, ry: raw i64, rz: raw i64, x1: raw i64, y1: raw i64, z1: raw i64, p: raw i64) {
+    let z0: raw i64 = alloc_mem(64); bn_zero(z0, 8);
+    if bn_cmp(z1, z0, 8) == 0 || bn_cmp(y1, z0, 8) == 0 {
+        bn_zero(rx, 8); bn_zero(ry, 8); bn_zero(rz, 8);
+        free_mem(z0); return;
+    }
+    let d: raw i64 = alloc_mem(64);
+    let g: raw i64 = alloc_mem(64);
+    let b: raw i64 = alloc_mem(64);
+    let c: raw i64 = alloc_mem(64);
+    let t1: raw i64 = alloc_mem(64);
+    let t2: raw i64 = alloc_mem(64);
+    let three: raw i64 = alloc_mem(64); bn_zero(three, 8); three[0] = 3;
+    let eight: raw i64 = alloc_mem(64); bn_zero(eight, 8); eight[0] = 8;
+
+    // d = Z1^2; g = 3*(X1 - d)*(X1 + d)
+    bn_mul_mod(d, z1, z1, p, 8);
+    p256_sub_mod(t1, x1, d, p);
+    p256_add_mod(t2, x1, d, p);
+    bn_mul_mod(g, t1, t2, p, 8);
+    bn_mul_mod(g, g, three, p, 8);
+
+    // b = Y1^2; c = 4*X1*b
+    bn_mul_mod(b, y1, y1, p, 8);
+    bn_mul_mod(c, x1, b, p, 8);
+    p256_add_mod(c, c, c, p);
+    p256_add_mod(c, c, c, p);
+
+    // rx = g^2 - 2*c
+    bn_mul_mod(rx, g, g, p, 8);
+    p256_sub_mod(rx, rx, c, p);
+    p256_sub_mod(rx, rx, c, p);
+
+    // rz = 2*Y1*Z1
+    bn_mul_mod(rz, y1, z1, p, 8);
+    p256_add_mod(rz, rz, rz, p);
+
+    // ry = g*(c - rx) - 8*b^2
+    p256_sub_mod(t1, c, rx, p);
+    bn_mul_mod(t1, g, t1, p, 8);
+    bn_mul_mod(t2, b, b, p, 8);
+    bn_mul_mod(t2, t2, eight, p, 8);
+    p256_sub_mod(ry, t1, t2, p);
+
+    free_mem(z0); free_mem(d); free_mem(g); free_mem(b); free_mem(c);
+    free_mem(t1); free_mem(t2); free_mem(three); free_mem(eight);
+}
+
+// Mixed Jacobian-affine add: P(x1,y1,z1) + Q_aff(x2,y2)
+fn p256_jac_add_aff(rx: raw i64, ry: raw i64, rz: raw i64, x1: raw i64, y1: raw i64, z1: raw i64, x2: raw i64, y2: raw i64, p: raw i64) {
+    let z0: raw i64 = alloc_mem(64); bn_zero(z0, 8);
+    if bn_cmp(z1, z0, 8) == 0 {
+        bn_copy(rx, x2, 8); bn_copy(ry, y2, 8); bn_zero(rz, 8); rz[0] = 1;
+        free_mem(z0); return;
+    }
+    let z1z1: raw i64 = alloc_mem(64);
+    let u2: raw i64 = alloc_mem(64);
+    let s2: raw i64 = alloc_mem(64);
+    let h: raw i64 = alloc_mem(64);
+    let hh: raw i64 = alloc_mem(64);
+    let hhh: raw i64 = alloc_mem(64);
+    let r: raw i64 = alloc_mem(64);
+    let v: raw i64 = alloc_mem(64);
+    let t: raw i64 = alloc_mem(64);
+
+    bn_mul_mod(z1z1, z1, z1, p, 8);
+    bn_mul_mod(u2, x2, z1z1, p, 8);
+    bn_mul_mod(s2, y2, z1, p, 8);
+    bn_mul_mod(s2, s2, z1z1, p, 8);
+    p256_sub_mod(h, u2, x1, p);
+    p256_sub_mod(r, s2, y1, p);
+    if bn_cmp(h, z0, 8) == 0 {
+        if bn_cmp(r, z0, 8) == 0 {
+            p256_jac_double(rx, ry, rz, x1, y1, z1, p);
+        } else {
+            bn_zero(rx, 8); bn_zero(ry, 8); bn_zero(rz, 8);
+        }
+        free_mem(z0); free_mem(z1z1); free_mem(u2); free_mem(s2);
+        free_mem(h); free_mem(hh); free_mem(hhh); free_mem(r); free_mem(v); free_mem(t);
+        return;
+    }
+    bn_mul_mod(hh, h, h, p, 8);
+    bn_mul_mod(hhh, h, hh, p, 8);
+    bn_mul_mod(v, x1, hh, p, 8);
+
+    bn_mul_mod(rx, r, r, p, 8);
+    p256_sub_mod(rx, rx, hhh, p);
+    p256_sub_mod(rx, rx, v, p);
+    p256_sub_mod(rx, rx, v, p);
+
+    p256_sub_mod(t, v, rx, p);
+    bn_mul_mod(t, r, t, p, 8);
+    bn_mul_mod(ry, y1, hhh, p, 8);
+    p256_sub_mod(ry, t, ry, p);
+
+    bn_mul_mod(rz, z1, h, p, 8);
+
+    free_mem(z0); free_mem(z1z1); free_mem(u2); free_mem(s2);
+    free_mem(h); free_mem(hh); free_mem(hhh); free_mem(r); free_mem(v); free_mem(t);
+}
+
+fn p256_verify(pub65: raw i8, hash32: raw i8, r32: raw i8, s32: raw i8) -> bool {
+    if pub65 == nil || hash32 == nil || r32 == nil || s32 == nil { return false; }
+    if crypto_get_u8(pub65, 0) != 4 { return false; } // uncompressed 0x04 || X || Y
+
+    let p: raw i64 = alloc_mem(64); p256_load_p(p);
+    let n: raw i64 = alloc_mem(64); p256_load_n(n);
+    let z0: raw i64 = alloc_mem(64); bn_zero(z0, 8);
+    let r: raw i64 = alloc_mem(64); bn_from_be(r32, 32, r, 8);
+    let s: raw i64 = alloc_mem(64); bn_from_be(s32, 32, s, 8);
+    if bn_cmp(r, z0, 8) == 0 || bn_cmp(r, n, 8) >= 0 || bn_cmp(s, z0, 8) == 0 || bn_cmp(s, n, 8) >= 0 {
+        free_mem(p); free_mem(n); free_mem(z0); free_mem(r); free_mem(s);
+        return false;
+    }
+
+    let qx: raw i64 = alloc_mem(64); bn_from_be(pub65 + 1, 32, qx, 8);
+    let qy: raw i64 = alloc_mem(64); bn_from_be(pub65 + 33, 32, qy, 8);
+    let gx: raw i64 = alloc_mem(64); p256_load_gx(gx);
+    let gy: raw i64 = alloc_mem(64); p256_load_gy(gy);
+    let z: raw i64 = alloc_mem(64); bn_from_be(hash32, 32, z, 8);
+    if bn_cmp(z, n, 8) >= 0 { bn_sub(z, z, n, 8); }
+
+    let w: raw i64 = alloc_mem(64); p256_inv_mod(w, s, n);
+    let u1: raw i64 = alloc_mem(64); bn_mul_mod(u1, z, w, n, 8);
+    let u2: raw i64 = alloc_mem(64); bn_mul_mod(u2, r, w, n, 8);
+
+    // Shamir's trick: R = u1*G + u2*Q
+    let rx: raw i64 = alloc_mem(64); bn_zero(rx, 8);
+    let ry: raw i64 = alloc_mem(64); bn_zero(ry, 8);
+    let rz: raw i64 = alloc_mem(64); bn_zero(rz, 8);
+    let bit: i64 = 255;
+    while bit >= 0 {
+        p256_jac_double(rx, ry, rz, rx, ry, rz, p);
+        let b1 = bn_get_bit(u1, bit);
+        let b2 = bn_get_bit(u2, bit);
+        if b1 != 0 { p256_jac_add_aff(rx, ry, rz, rx, ry, rz, gx, gy, p); }
+        if b2 != 0 { p256_jac_add_aff(rx, ry, rz, rx, ry, rz, qx, qy, p); }
+        bit = bit - 1;
+    }
+
+    let ok = false;
+    if bn_cmp(rz, z0, 8) != 0 {
+        let rz2: raw i64 = alloc_mem(64);
+        let rz2_inv: raw i64 = alloc_mem(64);
+        let x_aff: raw i64 = alloc_mem(64);
+        bn_mul_mod(rz2, rz, rz, p, 8);
+        p256_inv_mod(rz2_inv, rz2, p);
+        bn_mul_mod(x_aff, rx, rz2_inv, p, 8);
+        if bn_cmp(x_aff, n, 8) >= 0 { bn_sub(x_aff, x_aff, n, 8); }
+        ok = (bn_cmp(x_aff, r, 8) == 0);
+        free_mem(rz2); free_mem(rz2_inv); free_mem(x_aff);
+    }
+
+    free_mem(p); free_mem(n); free_mem(z0); free_mem(r); free_mem(s);
+    free_mem(qx); free_mem(qy); free_mem(gx); free_mem(gy); free_mem(z);
+    free_mem(w); free_mem(u1); free_mem(u2); free_mem(rx); free_mem(ry); free_mem(rz);
+    return ok;
+}

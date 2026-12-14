@@ -1,0 +1,277 @@
+// ============================================================================
+// std/dns.gat - Pure-Gat RFC 1035 DNS Resolver over UDP
+// ============================================================================
+
+import "std/str.gat";
+import "std/result.gat";
+
+fn dns_is_ipv4_literal(host: string) -> bool {
+    if host == nil || str_len(host) == 0 { return false; }
+    if str_eq(host, "localhost") { return true; }
+    let len = str_len(host);
+    let dots: i64 = 0;
+    let digits: i64 = 0;
+    let i: i64 = 0;
+    while i < len {
+        let ch = str_char(host, i);
+        if ch == 46 {
+            if digits == 0 { return false; }
+            dots = dots + 1;
+            digits = 0;
+        } else if ch >= 48 && ch <= 57 {
+            digits = digits + 1;
+            if digits > 3 { return false; }
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return dots == 3 && digits > 0;
+}
+
+fn dns_ip_str_to_u32(ip: string) -> i64 {
+    if str_eq(ip, "localhost") || str_eq(ip, "127.0.0.1") {
+        return 16777343;
+    }
+    let b0: i64 = 0;
+    let b1: i64 = 0;
+    let b2: i64 = 0;
+    let b3: i64 = 0;
+    let cur: i64 = 0;
+    let val: i64 = 0;
+    let len = str_len(ip);
+    let i: i64 = 0;
+    while i < len {
+        let ch = str_char(ip, i);
+        if ch == 46 {
+            if cur == 0 { b0 = val; }
+            else if cur == 1 { b1 = val; }
+            else if cur == 2 { b2 = val; }
+            cur = cur + 1;
+            val = 0;
+        } else {
+            val = val * 10 + (ch - 48);
+        }
+        i = i + 1;
+    }
+    b3 = val;
+    return b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216);
+}
+
+fn dns_read_resolv_nameserver() -> string {
+    let content = read_file("/etc/resolv.conf");
+    if str_len(content) == 0 { return "1.1.1.1"; }
+    let len = str_len(content);
+    let i: i64 = 0;
+    while i < len {
+        let line_end = i;
+        while line_end < len && str_char(content, line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        let line = str_trim(str_sub(content, i, line_end - i));
+        if str_starts_with(line, "nameserver ") {
+            let ns = str_trim(str_sub(line, 11, str_len(line) - 11));
+            if dns_is_ipv4_literal(ns) {
+                return ns;
+            }
+        }
+        i = line_end + 1;
+    }
+    return "1.1.1.1";
+}
+
+fn dns_encode_query(host: string, tx_id: i64, out_len: raw i64) -> raw i8 {
+    let hlen = str_len(host);
+    let buf: raw i8 = alloc_mem(12 + hlen + 16);
+    // Header (12 bytes)
+    buf[0] = (tx_id / 256) % 256;
+    buf[1] = tx_id % 256;
+    buf[2] = 1; // RD = 1 (recursion desired)
+    buf[3] = 0;
+    buf[4] = 0; buf[5] = 1; // QDCOUNT = 1
+    buf[6] = 0; buf[7] = 0; // ANCOUNT = 0
+    buf[8] = 0; buf[9] = 0; // NSCOUNT = 0
+    buf[10] = 0; buf[11] = 0; // ARCOUNT = 0
+
+    let pos: i64 = 12;
+    let lbl_start: i64 = 0;
+    let i: i64 = 0;
+    while i <= hlen {
+        if i == hlen || str_char(host, i) == 46 {
+            let llen = i - lbl_start;
+            if llen > 0 {
+                buf[pos] = llen % 256;
+                pos = pos + 1;
+                let k: i64 = 0;
+                while k < llen {
+                    buf[pos] = str_char(host, lbl_start + k);
+                    pos = pos + 1;
+                    k = k + 1;
+                }
+            }
+            lbl_start = i + 1;
+        }
+        i = i + 1;
+    }
+    buf[pos] = 0; pos = pos + 1;     // root label
+    buf[pos] = 0; buf[pos + 1] = 1;  // QTYPE = A (1)
+    buf[pos + 2] = 0; buf[pos + 3] = 1; // QCLASS = IN (1)
+    pos = pos + 4;
+    out_len[0] = pos;
+    return buf;
+}
+
+fn dns_u8(buf: raw i8, idx: i64) -> i64 {
+    let b: i64 = buf[idx];
+    if b < 0 { b = b + 256; }
+    return b;
+}
+
+fn dns_u16(buf: raw i8, idx: i64) -> i64 {
+    return dns_u8(buf, idx) * 256 + dns_u8(buf, idx + 1);
+}
+
+fn dns_skip_name(buf: raw i8, len: i64, start: i64) -> i64 {
+    let pos = start;
+    let guard: i64 = 0;
+    while pos < len && guard < 128 {
+        let b = dns_u8(buf, pos);
+        if b == 0 {
+            return pos + 1;
+        }
+        if b >= 192 { // 0xC0 compression pointer (2 bytes)
+            return pos + 2;
+        }
+        pos = pos + 1 + b;
+        guard = guard + 1;
+    }
+    return len;
+}
+
+fn dns_parse_response(buf: raw i8, rlen: i64, tx_id: i64) -> Result<string, string> {
+    if rlen < 12 {
+        return Result.Err("dns: short response");
+    }
+    let rid = dns_u16(buf, 0);
+    if rid != tx_id {
+        return Result.Err("dns: tx_id mismatch");
+    }
+    let rcode = dns_u8(buf, 3) % 16;
+    if rcode != 0 {
+        return Result.Err(str_concat("dns: server error rcode=", str_from_int(rcode)));
+    }
+    let qdcount = dns_u16(buf, 4);
+    let ancount = dns_u16(buf, 6);
+    let pos: i64 = 12;
+
+    let q: i64 = 0;
+    while q < qdcount && pos < rlen {
+        pos = dns_skip_name(buf, rlen, pos);
+        pos = pos + 4; // QTYPE + QCLASS
+        q = q + 1;
+    }
+
+    let a: i64 = 0;
+    while a < ancount && pos + 10 <= rlen {
+        pos = dns_skip_name(buf, rlen, pos);
+        if pos + 10 > rlen {
+            return Result.Err("dns: truncated answer");
+        }
+        let rtype = dns_u16(buf, pos);
+        let rclass = dns_u16(buf, pos + 2);
+        let rdlength = dns_u16(buf, pos + 8);
+        pos = pos + 10;
+        if pos + rdlength > rlen {
+            return Result.Err("dns: truncated rdata");
+        }
+        if rtype == 1 && rclass == 1 && rdlength == 4 {
+            let ip_sb = sb_new(16);
+            sb_append_int(ip_sb, dns_u8(buf, pos));
+            sb_append(ip_sb, ".");
+            sb_append_int(ip_sb, dns_u8(buf, pos + 1));
+            sb_append(ip_sb, ".");
+            sb_append_int(ip_sb, dns_u8(buf, pos + 2));
+            sb_append(ip_sb, ".");
+            sb_append_int(ip_sb, dns_u8(buf, pos + 3));
+            return Result.Ok(sb_to_string(ip_sb));
+        }
+        pos = pos + rdlength;
+        a = a + 1;
+    }
+    return Result.Err("dns: no A record found");
+}
+
+fn dns_query_server(host: string, server_ip: string) -> Result<string, string> {
+    let sock = net_socket(2, 2, 17); // AF_INET, SOCK_DGRAM, IPPROTO_UDP
+    if sock < 0 {
+        return Result.Err("dns: socket failed");
+    }
+    let srv_u32 = dns_ip_str_to_u32(server_ip);
+    if net_connect(sock, srv_u32, 53) < 0 {
+        net_close(sock);
+        return Result.Err("dns: connect failed");
+    }
+
+    let tx_id = (get_pid() * 131 + 0x4242) % 65535;
+    let qlen_box: raw i64 = alloc_mem(8);
+    let qbuf = dns_encode_query(host, tx_id, qlen_box);
+    let qlen = qlen_box[0];
+    free_mem(qlen_box);
+
+    let sent = net_send(sock, qbuf, qlen);
+    free_mem(qbuf);
+    if sent != qlen {
+        net_close(sock);
+        return Result.Err("dns: send failed");
+    }
+
+    // Poll with 2500ms timeout so unreachable UDP servers don't block forever
+    let pfd = event_poll_create();
+    if pfd >= 0 {
+        let fds_buf: raw i8 = alloc_mem(8);
+        let evs_buf: raw i8 = alloc_mem(8);
+        let fds_arr: raw i64 = fds_buf;
+        let evs_arr: raw i64 = evs_buf;
+        fds_arr[0] = sock;
+        evs_arr[0] = 1; // EVENT_READ
+        let nready = event_poll_wait(pfd, fds_arr, evs_arr, 1, 2500);
+        free_mem(fds_buf);
+        free_mem(evs_buf);
+        event_poll_close(pfd);
+        if nready <= 0 {
+            net_close(sock);
+            return Result.Err("dns: timeout");
+        }
+    }
+
+    let rbuf: raw i8 = alloc_mem(1024);
+    let rlen = net_recv(sock, rbuf, 1024);
+    net_close(sock);
+    if rlen <= 0 {
+        free_mem(rbuf);
+        return Result.Err("dns: recv failed");
+    }
+    let res = dns_parse_response(rbuf, rlen, tx_id);
+    free_mem(rbuf);
+    return res;
+}
+
+fn dns_resolve(host: string) -> Result<string, string> {
+    if host == nil || str_len(host) == 0 {
+        return Result.Err("dns: empty host");
+    }
+    if str_eq(host, "localhost") {
+        return Result.Ok("127.0.0.1");
+    }
+    if dns_is_ipv4_literal(host) {
+        return Result.Ok(host);
+    }
+    let ns1 = dns_read_resolv_nameserver();
+    let r1 = dns_query_server(host, ns1);
+    if result_is_ok(r1) { return r1; }
+    if !str_eq(ns1, "1.1.1.1") {
+        let r2 = dns_query_server(host, "1.1.1.1");
+        if result_is_ok(r2) { return r2; }
+    }
+    return dns_query_server(host, "8.8.8.8");
+}

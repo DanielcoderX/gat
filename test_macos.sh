@@ -62,8 +62,15 @@ run_test "examples/test_v13_tls_loopback.gat" 0 ""
 run_test "examples/test_v13_arc_threads.gat" 0 ""
 run_test "examples/test_v13_opt_regalloc.gat" 0 ""
 run_test "examples/test_v13_ergonomics.gat" 0 "ERGONOMICS PASS"
+run_test "examples/test_v14_lang.gat" 0 "V14 LANG PASS"
+run_test "examples/test_v14_collections_json.gat" 0 "V14 COLLECTIONS JSON PASS"
+run_test "examples/test_v14_async_io.gat" 0 "V14 ASYNC IO PASS"
+run_test "examples/test_v14_dns_https.gat" 0 "V14 DNS HTTPS PASS"
 bash examples/test_v13_debug_codesign.sh
 bash examples/test_v13_lsp_repl.sh
+bash examples/test_v14_dwarf_info.sh
+bash examples/test_v14_cli_tooling.sh
+bash examples/test_v14_lsp_v14.sh
 
 echo "=== 5. Compiler Hardening (Fuzz, WASM Diff, OpenSSL TLS 1.3 / HTTPS) ==="
 ./examples/test_fuzz_parser_tc.sh

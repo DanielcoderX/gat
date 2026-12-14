@@ -1,0 +1,18 @@
+fn secret_mul(x: i64) -> i64 {
+    return x * 3;
+}
+
+struct HiddenPair {
+    a: i64;
+    b: i64;
+}
+
+pub struct PubPair {
+    x: i64;
+    y: i64;
+}
+
+pub fn make_sum(x: i64, y: i64) -> i64 {
+    let h = new HiddenPair { a: secret_mul(x), b: y };
+    return h.a + h.b;
+}

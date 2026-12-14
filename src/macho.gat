@@ -400,7 +400,9 @@ fn macho_build_debug_line(cg: CodeGen, code_vaddr: i64, code_size: i64) -> ByteB
     bb_write_u32(buf, 0);
 
     let hdr_start = buf.size;
-    bb_write_u8(buf, 4);   // minimum_instruction_length = 4
+    let min_inst: i64 = 4;
+    if !target_is_arm64(cg.target) { min_inst = 1; }
+    bb_write_u8(buf, min_inst);   // minimum_instruction_length
     bb_write_u8(buf, 1);   // maximum_operations_per_instruction = 1
     bb_write_u8(buf, 1);   // default_is_stmt = 1
     bb_write_u8(buf, 251); // line_base = -5 (s8)
@@ -424,8 +426,10 @@ fn macho_build_debug_line(cg: CodeGen, code_vaddr: i64, code_size: i64) -> ByteB
     // include_directories = empty (0x00)
     bb_write_u8(buf, 0);
 
-    // file_names = "main.gat\0" + ULEB128 0, 0, 0 + trailing 0x00
-    bb_write_str(buf, "main.gat");
+    // file_names = "<source_file>\0" + ULEB128 0, 0, 0 + trailing 0x00
+    let src_name = cg.source_file;
+    if src_name == nil || str_len(src_name) == 0 { src_name = "main.gat"; }
+    bb_write_str(buf, src_name);
     bb_write_u8(buf, 0);
     macho_write_uleb128(buf, 0);
     macho_write_uleb128(buf, 0);
@@ -456,7 +460,7 @@ fn macho_build_debug_line(cg: CodeGen, code_vaddr: i64, code_size: i64) -> ByteB
             let delta_pc = target_pc - cur_pc;
             if delta_pc > 0 {
                 bb_write_u8(buf, 2); // DW_LNS_advance_pc
-                macho_write_uleb128(buf, delta_pc / 4);
+                macho_write_uleb128(buf, delta_pc / min_inst);
                 cur_pc = target_pc;
             }
             let delta_line = le.line - cur_line;
@@ -472,7 +476,7 @@ fn macho_build_debug_line(cg: CodeGen, code_vaddr: i64, code_size: i64) -> ByteB
         let end_delta = code_size - cur_pc;
         if end_delta > 0 {
             bb_write_u8(buf, 2); // DW_LNS_advance_pc
-            macho_write_uleb128(buf, end_delta / 4);
+            macho_write_uleb128(buf, end_delta / min_inst);
         }
         // DW_LNE_end_sequence (0x00, 0x01, 0x01)
         bb_write_u8(buf, 0);
@@ -486,7 +490,7 @@ fn macho_build_debug_line(cg: CodeGen, code_vaddr: i64, code_size: i64) -> ByteB
         bb_write_u8(buf, 1); // DW_LNS_copy
         if code_size > 0 {
             bb_write_u8(buf, 2); // DW_LNS_advance_pc
-            macho_write_uleb128(buf, code_size / 4);
+            macho_write_uleb128(buf, code_size / min_inst);
         }
         bb_write_u8(buf, 0);
         bb_write_u8(buf, 1);
@@ -495,6 +499,255 @@ fn macho_build_debug_line(cg: CodeGen, code_vaddr: i64, code_size: i64) -> ByteB
 
     bb_patch_u32(buf, 0, buf.size - 4);
     return buf;
+}
+
+fn dwarf_add_str(dstr: ByteBuffer, s: string) -> i64 {
+    let off = dstr.size;
+    if s != nil && str_len(s) > 0 {
+        bb_write_str(dstr, s);
+    }
+    bb_write_u8(dstr, 0);
+    return off;
+}
+
+fn dwarf_write_attr(ab: ByteBuffer, attr: i64, form: i64) {
+    macho_write_uleb128(ab, attr);
+    macho_write_uleb128(ab, form);
+}
+
+fn dwarf_build_sections(ir_ctx: IRContext, cg: CodeGen, code_vaddr: i64, code_size: i64,
+                        out_abbrev: ByteBuffer, out_info: ByteBuffer, out_str: ByteBuffer) {
+    // 1. Build .debug_abbrev
+    // Abbrev 1: DW_TAG_compile_unit (0x11), children=1
+    macho_write_uleb128(out_abbrev, 1);
+    macho_write_uleb128(out_abbrev, 0x11);
+    bb_write_u8(out_abbrev, 1);
+    dwarf_write_attr(out_abbrev, 0x25, 0x0e); // DW_AT_producer, DW_FORM_strp
+    dwarf_write_attr(out_abbrev, 0x13, 0x05); // DW_AT_language, DW_FORM_data2
+    dwarf_write_attr(out_abbrev, 0x03, 0x0e); // DW_AT_name, DW_FORM_strp
+    dwarf_write_attr(out_abbrev, 0x10, 0x17); // DW_AT_stmt_list, DW_FORM_sec_offset
+    dwarf_write_attr(out_abbrev, 0x11, 0x01); // DW_AT_low_pc, DW_FORM_addr
+    dwarf_write_attr(out_abbrev, 0x12, 0x07); // DW_AT_high_pc, DW_FORM_data8
+    dwarf_write_attr(out_abbrev, 0, 0);
+
+    // Abbrev 2: DW_TAG_base_type (0x24), children=0
+    macho_write_uleb128(out_abbrev, 2);
+    macho_write_uleb128(out_abbrev, 0x24);
+    bb_write_u8(out_abbrev, 0);
+    dwarf_write_attr(out_abbrev, 0x03, 0x0e); // DW_AT_name, DW_FORM_strp
+    dwarf_write_attr(out_abbrev, 0x3e, 0x0b); // DW_AT_encoding, DW_FORM_data1
+    dwarf_write_attr(out_abbrev, 0x0b, 0x0b); // DW_AT_byte_size, DW_FORM_data1
+    dwarf_write_attr(out_abbrev, 0, 0);
+
+    // Abbrev 3: DW_TAG_subprogram (0x2e), children=1
+    macho_write_uleb128(out_abbrev, 3);
+    macho_write_uleb128(out_abbrev, 0x2e);
+    bb_write_u8(out_abbrev, 1);
+    dwarf_write_attr(out_abbrev, 0x03, 0x0e); // DW_AT_name
+    dwarf_write_attr(out_abbrev, 0x3a, 0x0b); // DW_AT_decl_file, DW_FORM_data1
+    dwarf_write_attr(out_abbrev, 0x3b, 0x06); // DW_AT_decl_line, DW_FORM_data4
+    dwarf_write_attr(out_abbrev, 0x49, 0x13); // DW_AT_type, DW_FORM_ref4
+    dwarf_write_attr(out_abbrev, 0x11, 0x01); // DW_AT_low_pc, DW_FORM_addr
+    dwarf_write_attr(out_abbrev, 0x12, 0x07); // DW_AT_high_pc, DW_FORM_data8
+    dwarf_write_attr(out_abbrev, 0x40, 0x18); // DW_AT_frame_base, DW_FORM_exprloc
+    dwarf_write_attr(out_abbrev, 0, 0);
+
+    // Abbrev 4: DW_TAG_formal_parameter (0x05), children=0
+    macho_write_uleb128(out_abbrev, 4);
+    macho_write_uleb128(out_abbrev, 0x05);
+    bb_write_u8(out_abbrev, 0);
+    dwarf_write_attr(out_abbrev, 0x03, 0x0e); // DW_AT_name
+    dwarf_write_attr(out_abbrev, 0x3a, 0x0b); // DW_AT_decl_file
+    dwarf_write_attr(out_abbrev, 0x3b, 0x06); // DW_AT_decl_line
+    dwarf_write_attr(out_abbrev, 0x49, 0x13); // DW_AT_type
+    dwarf_write_attr(out_abbrev, 0x02, 0x18); // DW_AT_location, DW_FORM_exprloc
+    dwarf_write_attr(out_abbrev, 0, 0);
+
+    // Abbrev 5: DW_TAG_variable (0x34), children=0
+    macho_write_uleb128(out_abbrev, 5);
+    macho_write_uleb128(out_abbrev, 0x34);
+    bb_write_u8(out_abbrev, 0);
+    dwarf_write_attr(out_abbrev, 0x03, 0x0e);
+    dwarf_write_attr(out_abbrev, 0x3a, 0x0b);
+    dwarf_write_attr(out_abbrev, 0x3b, 0x06);
+    dwarf_write_attr(out_abbrev, 0x49, 0x13);
+    dwarf_write_attr(out_abbrev, 0x02, 0x18);
+    dwarf_write_attr(out_abbrev, 0, 0);
+
+    // Abbrev 6: DW_TAG_structure_type (0x13), children=1
+    macho_write_uleb128(out_abbrev, 6);
+    macho_write_uleb128(out_abbrev, 0x13);
+    bb_write_u8(out_abbrev, 1);
+    dwarf_write_attr(out_abbrev, 0x03, 0x0e); // DW_AT_name
+    dwarf_write_attr(out_abbrev, 0x0b, 0x06); // DW_AT_byte_size, DW_FORM_data4
+    dwarf_write_attr(out_abbrev, 0, 0);
+
+    // Abbrev 7: DW_TAG_member (0x0d), children=0
+    macho_write_uleb128(out_abbrev, 7);
+    macho_write_uleb128(out_abbrev, 0x0d);
+    bb_write_u8(out_abbrev, 0);
+    dwarf_write_attr(out_abbrev, 0x03, 0x0e); // DW_AT_name
+    dwarf_write_attr(out_abbrev, 0x49, 0x13); // DW_AT_type
+    dwarf_write_attr(out_abbrev, 0x38, 0x06); // DW_AT_data_member_location, DW_FORM_data4
+    dwarf_write_attr(out_abbrev, 0, 0);
+
+    bb_write_u8(out_abbrev, 0); // end of abbrev table
+
+    // 2. Build .debug_info + .debug_str
+    let src_name = cg.source_file;
+    if src_name == nil || str_len(src_name) == 0 { src_name = "main.gat"; }
+    let prod_off = dwarf_add_str(out_str, "gatc v1.4.0");
+    let name_off = dwarf_add_str(out_str, src_name);
+
+    // CU Header (11 bytes for DWARF v4 32-bit)
+    bb_write_u32(out_info, 0); // unit_length (patched at end)
+    bb_write_u16(out_info, 4); // version = 4
+    bb_write_u32(out_info, 0); // debug_abbrev_offset = 0
+    bb_write_u8(out_info, 8);  // address_size = 8
+
+    // CU DIE (Abbrev 1)
+    macho_write_uleb128(out_info, 1);
+    bb_write_u32(out_info, prod_off);
+    bb_write_u16(out_info, 0x001c); // DW_LANG_C99 / generic systems
+    bb_write_u32(out_info, name_off);
+    bb_write_u32(out_info, 0); // stmt_list = 0
+    bb_write_u64(out_info, code_vaddr);
+    bb_write_u64(out_info, code_size);
+
+    // Base type DIEs (Abbrev 2)
+    let off_i64 = out_info.size;
+    macho_write_uleb128(out_info, 2);
+    bb_write_u32(out_info, dwarf_add_str(out_str, "i64"));
+    bb_write_u8(out_info, 5); // DW_ATE_signed
+    bb_write_u8(out_info, 8);
+
+    let off_bool = out_info.size;
+    macho_write_uleb128(out_info, 2);
+    bb_write_u32(out_info, dwarf_add_str(out_str, "bool"));
+    bb_write_u8(out_info, 2); // DW_ATE_boolean
+    bb_write_u8(out_info, 1);
+
+    let off_f64 = out_info.size;
+    macho_write_uleb128(out_info, 2);
+    bb_write_u32(out_info, dwarf_add_str(out_str, "f64"));
+    bb_write_u8(out_info, 4); // DW_ATE_float
+    bb_write_u8(out_info, 8);
+
+    let off_f32 = out_info.size;
+    macho_write_uleb128(out_info, 2);
+    bb_write_u32(out_info, dwarf_add_str(out_str, "f32"));
+    bb_write_u8(out_info, 4); // DW_ATE_float
+    bb_write_u8(out_info, 4);
+
+    let off_str = out_info.size;
+    macho_write_uleb128(out_info, 2);
+    bb_write_u32(out_info, dwarf_add_str(out_str, "string"));
+    bb_write_u8(out_info, 5); // pointer-sized handle
+    bb_write_u8(out_info, 8);
+
+    // Struct/Class DIEs from ir_ctx.tc.types_head
+    let type_names = "";
+    if ir_ctx.tc != nil {
+        let ti = ir_ctx.tc.types_head;
+        while ti != nil {
+            if str_len(ti.name) > 0 && !str_starts_with_prefix(ti.name, "__") {
+                macho_write_uleb128(out_info, 6);
+                bb_write_u32(out_info, dwarf_add_str(out_str, ti.name));
+                let tsz = ti.size;
+                if tsz <= 0 { tsz = 8; }
+                bb_write_u32(out_info, tsz);
+                let fld = ti.fields;
+                while fld != nil {
+                    macho_write_uleb128(out_info, 7);
+                    bb_write_u32(out_info, dwarf_add_str(out_str, fld.name));
+                    let f_ref = off_i64;
+                    if str_eq(fld.type_name, "bool") { f_ref = off_bool; }
+                    else if str_eq(fld.type_name, "f64") { f_ref = off_f64; }
+                    else if str_eq(fld.type_name, "f32") { f_ref = off_f32; }
+                    else if str_eq(fld.type_name, "string") { f_ref = off_str; }
+                    bb_write_u32(out_info, f_ref);
+                    bb_write_u32(out_info, fld.offset);
+                    fld = fld.next;
+                }
+                bb_write_u8(out_info, 0); // end struct children
+            }
+            ti = ti.next;
+        }
+    }
+
+    // Subprogram DIEs from ir_ctx.funcs_head
+    let is_a64 = target_is_arm64(cg.target);
+    let fb_reg: i64 = 6; // x86-64 RBP = DWARF reg 6
+    if is_a64 { fb_reg = 29; } // ARM64 FP(X29) = DWARF reg 29
+
+    let fn_cur = ir_ctx.funcs_head;
+    while fn_cur != nil {
+        let f_start = fn_cur.code_start;
+        let f_end = fn_cur.code_end;
+        let f_len = f_end - f_start;
+        if f_len <= 0 { f_len = 4; }
+        let r_ref = off_i64;
+        if fn_cur.ret_type_kind == 2 { r_ref = off_bool; }
+        else if fn_cur.ret_type_kind == 9 { r_ref = off_f64; }
+        else if fn_cur.ret_type_kind == 10 { r_ref = off_f32; }
+        else if fn_cur.ret_type_kind == 3 { r_ref = off_str; }
+
+        let dline = fn_cur.decl_line;
+        if dline <= 0 { dline = 1; }
+
+        macho_write_uleb128(out_info, 3);
+        bb_write_u32(out_info, dwarf_add_str(out_str, fn_cur.name));
+        bb_write_u8(out_info, 1); // decl_file = 1
+        bb_write_u32(out_info, dline);
+        bb_write_u32(out_info, r_ref);
+        bb_write_u64(out_info, code_vaddr + f_start);
+        bb_write_u64(out_info, f_len);
+        // DW_AT_frame_base exprloc: DW_OP_regx(0x90) + uleb128(fb_reg)
+        let fb_expr = bb_new(8);
+        bb_write_u8(fb_expr, 0x90);
+        macho_write_uleb128(fb_expr, fb_reg);
+        macho_write_uleb128(out_info, fb_expr.size);
+        bb_write_bytes(out_info, fb_expr.data, fb_expr.size);
+
+        // Parameter & local variable DIEs
+        let dv = fn_cur.debug_vars;
+        while dv != nil {
+            let ab_id: i64 = 5; // DW_TAG_variable
+            if dv.is_param != 0 { ab_id = 4; } // DW_TAG_formal_parameter
+            let v_ref = off_i64;
+            if dv.type_kind == 2 { v_ref = off_bool; }
+            else if dv.type_kind == 9 { v_ref = off_f64; }
+            else if dv.type_kind == 10 { v_ref = off_f32; }
+            else if dv.type_kind == 3 { v_ref = off_str; }
+            let vl = dv.line;
+            if vl <= 0 { vl = dline; }
+
+            macho_write_uleb128(out_info, ab_id);
+            bb_write_u32(out_info, dwarf_add_str(out_str, dv.name));
+            bb_write_u8(out_info, 1);
+            bb_write_u32(out_info, vl);
+            bb_write_u32(out_info, v_ref);
+
+            let loc_expr = bb_new(16);
+            if dv.reg_id >= 0 {
+                bb_write_u8(loc_expr, 0x90); // DW_OP_regx
+                macho_write_uleb128(loc_expr, dv.reg_id);
+            } else {
+                bb_write_u8(loc_expr, 0x91); // DW_OP_fbreg
+                let fb_off = 0 - (dv.val_id * 8);
+                if is_a64 { fb_off = dv.val_id * 8 + 16; }
+                macho_write_sleb128(loc_expr, fb_off);
+            }
+            macho_write_uleb128(out_info, loc_expr.size);
+            bb_write_bytes(out_info, loc_expr.data, loc_expr.size);
+            dv = dv.next;
+        }
+        bb_write_u8(out_info, 0); // end subprogram children
+        fn_cur = fn_cur.next;
+    }
+
+    bb_write_u8(out_info, 0); // end CU children
+    bb_patch_u32(out_info, 0, out_info.size - 4);
 }
 
 // ----------------------------------------------------------------------------
@@ -761,14 +1014,33 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
     }
 
     let dwarf_buf: ByteBuffer = nil;
+    let abbrev_buf: ByteBuffer = nil;
+    let info_buf: ByteBuffer = nil;
+    let dstr_buf: ByteBuffer = nil;
     let dwarf_size: i64 = 0;
+    let abbrev_size: i64 = 0;
+    let info_size: i64 = 0;
+    let dstr_size: i64 = 0;
     let dwarf_size_aligned: i64 = 0;
+    let abbrev_size_aligned: i64 = 0;
+    let info_size_aligned: i64 = 0;
+    let dstr_size_aligned: i64 = 0;
     let nsects: i64 = 2;
     if has_debug {
         dwarf_buf = macho_build_debug_line(cg, 0, text_size);
+        abbrev_buf = bb_new(256);
+        info_buf = bb_new(4096);
+        dstr_buf = bb_new(1024);
+        dwarf_build_sections(ir_ctx, cg, 0, text_size, abbrev_buf, info_buf, dstr_buf);
         dwarf_size = dwarf_buf.size;
+        abbrev_size = abbrev_buf.size;
+        info_size = info_buf.size;
+        dstr_size = dstr_buf.size;
         dwarf_size_aligned = align_val(dwarf_size, 8);
-        nsects = 3;
+        abbrev_size_aligned = align_val(abbrev_size, 8);
+        info_size_aligned = align_val(info_size, 8);
+        dstr_size_aligned = align_val(dstr_size, 8);
+        nsects = 6;
     }
 
     // 6. Layout Calculations
@@ -781,7 +1053,10 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
     let text_file_off = header_size + sizeofcmds;
     let rdata_file_off = text_file_off + text_size_aligned;
     let dwarf_file_off = rdata_file_off + rdata_size_aligned;
-    let reloc_file_off = dwarf_file_off + dwarf_size_aligned;
+    let abbrev_file_off = dwarf_file_off + dwarf_size_aligned;
+    let info_file_off = abbrev_file_off + abbrev_size_aligned;
+    let dstr_file_off = info_file_off + info_size_aligned;
+    let reloc_file_off = dstr_file_off + dstr_size_aligned;
     let reloc_size_aligned = align_val(reloc_buf.size, 8);
     let sym_file_off = reloc_file_off + reloc_size_aligned;
     let sym_size_aligned = align_val(symtab_buf.size, 8);
@@ -790,7 +1065,7 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
 
     let seg_total_size = text_size_aligned + rdata_size;
     if has_debug {
-        seg_total_size = text_size_aligned + rdata_size_aligned + dwarf_size;
+        seg_total_size = text_size_aligned + rdata_size_aligned + dwarf_size_aligned + abbrev_size_aligned + info_size_aligned + dstr_size;
     }
 
     // 7. Write Mach-O Header (32 bytes)
@@ -859,6 +1134,48 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
         bb_write_u32(out_buf, 0);
         bb_write_u32(out_buf, 0);
         bb_write_u32(out_buf, 0);
+
+        // Section 4: __debug_abbrev
+        bb_write_fixed_str_16(out_buf, "__debug_abbrev");
+        bb_write_fixed_str_16(out_buf, "__DWARF");
+        bb_write_u64(out_buf, text_size_aligned + rdata_size_aligned + dwarf_size_aligned);
+        bb_write_u64(out_buf, abbrev_size);
+        bb_write_u32(out_buf, abbrev_file_off);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 33554432);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+
+        // Section 5: __debug_info
+        bb_write_fixed_str_16(out_buf, "__debug_info");
+        bb_write_fixed_str_16(out_buf, "__DWARF");
+        bb_write_u64(out_buf, text_size_aligned + rdata_size_aligned + dwarf_size_aligned + abbrev_size_aligned);
+        bb_write_u64(out_buf, info_size);
+        bb_write_u32(out_buf, info_file_off);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 33554432);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+
+        // Section 6: __debug_str
+        bb_write_fixed_str_16(out_buf, "__debug_str");
+        bb_write_fixed_str_16(out_buf, "__DWARF");
+        bb_write_u64(out_buf, text_size_aligned + rdata_size_aligned + dwarf_size_aligned + abbrev_size_aligned + info_size_aligned);
+        bb_write_u64(out_buf, dstr_size);
+        bb_write_u32(out_buf, dstr_file_off);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 33554432);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
     }
 
     // LC_BUILD_VERSION (24 bytes)
@@ -889,6 +1206,18 @@ fn macho_build_object(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool 
             bb_write_u8(out_buf, 0);
         }
         bb_write_bytes(out_buf, dwarf_buf.data, dwarf_buf.size);
+        while out_buf.size < abbrev_file_off {
+            bb_write_u8(out_buf, 0);
+        }
+        bb_write_bytes(out_buf, abbrev_buf.data, abbrev_buf.size);
+        while out_buf.size < info_file_off {
+            bb_write_u8(out_buf, 0);
+        }
+        bb_write_bytes(out_buf, info_buf.data, info_buf.size);
+        while out_buf.size < dstr_file_off {
+            bb_write_u8(out_buf, 0);
+        }
+        bb_write_bytes(out_buf, dstr_buf.data, dstr_buf.size);
     }
     while out_buf.size < reloc_file_off {
         bb_write_u8(out_buf, 0);
@@ -972,6 +1301,9 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     // 2. Layout constants (macOS ARM64 16KB pages)
     let page_size: i64 = 16384;
     let text_file_off: i64 = 1024;
+    if has_debug {
+        text_file_off = 2048;
+    }
     let text_vaddr: i64 = 4294967296; // 0x100000000
     let code_vaddr: i64 = text_vaddr + text_file_off;
 
@@ -1128,14 +1460,27 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
         rel = rel.next;
     }
 
-    // 4. Optional DWARF __debug_line segment
+    // 4. Optional DWARF __DWARF segment (__debug_line, __debug_abbrev, __debug_info, __debug_str)
     let dwarf_buf: ByteBuffer = nil;
+    let abbrev_buf: ByteBuffer = nil;
+    let info_buf: ByteBuffer = nil;
+    let dstr_buf: ByteBuffer = nil;
+    let abbrev_rel: i64 = 0;
+    let info_rel: i64 = 0;
+    let dstr_rel: i64 = 0;
     let dwarf_vaddr: i64 = data_vaddr + data_raw_size;
     let dwarf_file_off: i64 = data_file_off + data_raw_size;
     let dwarf_raw_size: i64 = 0;
     if has_debug {
         dwarf_buf = macho_build_debug_line(cg, code_vaddr, code_size);
-        dwarf_raw_size = align_val(dwarf_buf.size, page_size);
+        abbrev_buf = bb_new(256);
+        info_buf = bb_new(4096);
+        dstr_buf = bb_new(1024);
+        dwarf_build_sections(ir_ctx, cg, code_vaddr, code_size, abbrev_buf, info_buf, dstr_buf);
+        abbrev_rel = align_val(dwarf_buf.size, 8);
+        info_rel = align_val(abbrev_rel + abbrev_buf.size, 8);
+        dstr_rel = align_val(info_rel + info_buf.size, 8);
+        dwarf_raw_size = align_val(dstr_rel + dstr_buf.size, page_size);
     }
 
     let linkedit_vaddr: i64 = dwarf_vaddr + dwarf_raw_size;
@@ -1238,7 +1583,7 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     let seg_pagezero_size: i64 = 72;
     let seg_text_size: i64 = 72 + 80;     // 152
     let seg_data_size: i64 = 72 + 80;     // 152
-    let seg_dwarf_size: i64 = 72 + 80;    // 152
+    let seg_dwarf_size: i64 = 72 + (4 * 80); // 392
     let seg_linkedit_size: i64 = 72;
     let cmd_dyld_size: i64 = 32;
     let cmd_main_size: i64 = 24;
@@ -1349,7 +1694,7 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
         bb_write_u64(out_buf, dwarf_raw_size);
         bb_write_u32(out_buf, 1);      // maxprot (R)
         bb_write_u32(out_buf, 1);      // initprot (R)
-        bb_write_u32(out_buf, 1);      // nsects: 1
+        bb_write_u32(out_buf, 4);      // nsects: 4
         bb_write_u32(out_buf, 0);
 
         // Section 3: __debug_line
@@ -1361,7 +1706,49 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
         bb_write_u32(out_buf, 0);      // align: 2^0 = 1
         bb_write_u32(out_buf, 0);
         bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 33554432); // S_ATTR_DEBUG
         bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+
+        // Section 4: __debug_abbrev
+        bb_write_fixed_str(out_buf, "__debug_abbrev", 16);
+        bb_write_fixed_str(out_buf, "__DWARF", 16);
+        bb_write_u64(out_buf, dwarf_vaddr + abbrev_rel);
+        bb_write_u64(out_buf, abbrev_buf.size);
+        bb_write_u32(out_buf, dwarf_file_off + abbrev_rel);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 33554432);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+
+        // Section 5: __debug_info
+        bb_write_fixed_str(out_buf, "__debug_info", 16);
+        bb_write_fixed_str(out_buf, "__DWARF", 16);
+        bb_write_u64(out_buf, dwarf_vaddr + info_rel);
+        bb_write_u64(out_buf, info_buf.size);
+        bb_write_u32(out_buf, dwarf_file_off + info_rel);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 33554432);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+
+        // Section 6: __debug_str
+        bb_write_fixed_str(out_buf, "__debug_str", 16);
+        bb_write_fixed_str(out_buf, "__DWARF", 16);
+        bb_write_u64(out_buf, dwarf_vaddr + dstr_rel);
+        bb_write_u64(out_buf, dstr_buf.size);
+        bb_write_u32(out_buf, dwarf_file_off + dstr_rel);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 0);
+        bb_write_u32(out_buf, 33554432);
         bb_write_u32(out_buf, 0);
         bb_write_u32(out_buf, 0);
         bb_write_u32(out_buf, 0);
@@ -1466,6 +1853,12 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     if has_debug {
         bb_write_zeros(out_buf, dwarf_file_off - out_buf.size);
         bb_write_bytes(out_buf, dwarf_buf.data, dwarf_buf.size);
+        bb_write_zeros(out_buf, (dwarf_file_off + abbrev_rel) - out_buf.size);
+        bb_write_bytes(out_buf, abbrev_buf.data, abbrev_buf.size);
+        bb_write_zeros(out_buf, (dwarf_file_off + info_rel) - out_buf.size);
+        bb_write_bytes(out_buf, info_buf.data, info_buf.size);
+        bb_write_zeros(out_buf, (dwarf_file_off + dstr_rel) - out_buf.size);
+        bb_write_bytes(out_buf, dstr_buf.data, dstr_buf.size);
     }
 
     bb_write_zeros(out_buf, fixups_file_off - out_buf.size);

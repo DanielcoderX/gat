@@ -196,6 +196,27 @@ fn parse_type_name_depth(p: Parser, depth: i64) -> string {
             }
             return str_concat("Slice_L_", str_concat(elem_t2, "_R_"));
         }
+    } else if parser_cur_is(p, TOK_LPAREN) {
+        let sep = "__";
+        if depth > 0 { sep = "_C_"; }
+        parser_next_token(p);
+        let t0 = parse_type_name_depth(p, depth + 1);
+        let t_count: i64 = 1;
+        let arg_str = t0;
+        while parser_peek_is(p, TOK_COMMA) {
+            parser_next_token(p);
+            parser_next_token(p);
+            let ti = parse_type_name_depth(p, depth + 1);
+            arg_str = str_concat(arg_str, str_concat(sep, ti));
+            t_count = t_count + 1;
+        }
+        if !parser_expect_peek(p, TOK_RPAREN) { return "i64"; }
+        if t_count == 1 { return t0; }
+        let base = str_concat("Tuple", str_from_int(t_count));
+        if depth == 0 {
+            return str_concat(base, str_concat("__", arg_str));
+        }
+        return str_concat(base, str_concat("_L_", str_concat(arg_str, "_R_")));
     } else if parser_cur_is(p, TOK_FN) {
         if parser_peek_is(p, TOK_LPAREN) {
             parser_next_token(p); // cur_tok = '('
@@ -586,9 +607,32 @@ fn parse_expression(p: Parser, prec: i64) -> ASTNode {
         };
     } else if parser_cur_is(p, TOK_LPAREN) {
         parser_next_token(p);
-        left = parse_expression(p, PREC_LOWEST);
-        if !parser_expect_peek(p, TOK_RPAREN) {
-            return nil;
+        let first_e = parse_expression(p, PREC_LOWEST);
+        if parser_peek_is(p, TOK_COMMA) {
+            let head_el = first_e;
+            let tail_el = first_e;
+            while parser_peek_is(p, TOK_COMMA) {
+                parser_next_token(p);
+                parser_next_token(p);
+                let next_e = parse_expression(p, PREC_LOWEST);
+                if tail_el != nil {
+                    tail_el.next = next_e;
+                    tail_el = next_e;
+                }
+            }
+            if !parser_expect_peek(p, TOK_RPAREN) { return nil; }
+            left = new ASTNode {
+                kind: AST_ARRAY_LIT,
+                str_val: "__tuple",
+                child: head_el,
+                left: nil, right: nil, next: nil,
+                line: tok_line, col: tok_col
+            };
+        } else {
+            left = first_e;
+            if !parser_expect_peek(p, TOK_RPAREN) {
+                return nil;
+            }
         }
     } else if parser_cur_is(p, TOK_NEW) {
         parser_next_token(p);
@@ -815,15 +859,48 @@ fn parse_expression(p: Parser, prec: i64) -> ASTNode {
                 parser_next_token(p);
                 let dot_line = p.cur_tok.line;
                 let dot_col = p.cur_tok.col;
-                if !parser_expect_peek(p, TOK_IDENT) { return nil; }
-                let member_name = p.cur_tok.lit;
-                left = new ASTNode {
-                    kind: AST_MEMBER,
-                    str_val: member_name,
-                    left: left,
-                    right: nil, child: nil, next: nil,
-                    line: dot_line, col: dot_col
-                };
+                if parser_peek_is(p, TOK_INT) {
+                    parser_next_token(p);
+                    left = new ASTNode {
+                        kind: AST_MEMBER,
+                        str_val: str_concat("_", p.cur_tok.lit),
+                        left: left,
+                        right: nil, child: nil, next: nil,
+                        line: dot_line, col: dot_col
+                    };
+                } else if parser_peek_is(p, TOK_FLOAT) {
+                    parser_next_token(p);
+                    let flit = p.cur_tok.lit;
+                    let flen = str_len(flit);
+                    let dpos: i64 = 0;
+                    while dpos < flen && str_char(flit, dpos) != 46 { dpos = dpos + 1; }
+                    let p1 = str_sub(flit, 0, dpos);
+                    let p2 = str_sub(flit, dpos + 1, flen - dpos - 1);
+                    left = new ASTNode {
+                        kind: AST_MEMBER,
+                        str_val: str_concat("_", p1),
+                        left: left,
+                        right: nil, child: nil, next: nil,
+                        line: dot_line, col: dot_col
+                    };
+                    left = new ASTNode {
+                        kind: AST_MEMBER,
+                        str_val: str_concat("_", p2),
+                        left: left,
+                        right: nil, child: nil, next: nil,
+                        line: dot_line, col: dot_col
+                    };
+                } else {
+                    if !parser_expect_peek(p, TOK_IDENT) { return nil; }
+                    let member_name = p.cur_tok.lit;
+                    left = new ASTNode {
+                        kind: AST_MEMBER,
+                        str_val: member_name,
+                        left: left,
+                        right: nil, child: nil, next: nil,
+                        line: dot_line, col: dot_col
+                    };
+                }
             } else if peek_kind == TOK_LBRACKET {
                 parser_next_token(p); // cur_tok = '['
                 let brk_line = p.cur_tok.line;
@@ -942,6 +1019,93 @@ fn parse_block(p: Parser) -> ASTNode {
     };
 }
 
+fn parse_destruct_pattern(p: Parser) -> ASTNode {
+    let p_line = p.cur_tok.line;
+    let p_col = p.cur_tok.col;
+    if parser_cur_is(p, TOK_LPAREN) {
+        let head_fb: ASTNode = nil;
+        let tail_fb: ASTNode = nil;
+        let idx: i64 = 0;
+        parser_next_token(p);
+        while !parser_cur_is(p, TOK_RPAREN) && !parser_cur_is(p, TOK_EOF) {
+            let fname = str_concat("_", str_from_int(idx));
+            let bname = "";
+            let sub_pat: ASTNode = nil;
+            if parser_cur_is(p, TOK_LPAREN) {
+                sub_pat = parse_destruct_pattern(p);
+            } else if parser_cur_is(p, TOK_IDENT) {
+                let id_name = p.cur_tok.lit;
+                if parser_peek_is(p, TOK_LBRACE) {
+                    sub_pat = parse_destruct_pattern(p);
+                } else {
+                    bname = id_name;
+                }
+            }
+            let fb = new ASTNode {
+                kind: AST_FIELD_INIT,
+                str_val: fname,
+                type_name: bname,
+                left: sub_pat, right: nil, child: nil, next: nil,
+                line: p.cur_tok.line, col: p.cur_tok.col
+            };
+            if head_fb == nil { head_fb = fb; tail_fb = fb; }
+            else { tail_fb.next = fb; tail_fb = fb; }
+            idx = idx + 1;
+            if parser_peek_is(p, TOK_COMMA) {
+                parser_next_token(p);
+            }
+            parser_next_token(p);
+        }
+        return new ASTNode {
+            kind: AST_DESTRUCT_LET,
+            type_name: "__tuple",
+            left: nil, child: head_fb, right: nil, next: nil,
+            line: p_line, col: p_col
+        };
+    }
+    let var_name = p.cur_tok.lit;
+    parser_next_token(p); // '{'
+    let head_fb: ASTNode = nil;
+    let tail_fb: ASTNode = nil;
+    parser_next_token(p);
+    while !parser_cur_is(p, TOK_RBRACE) && !parser_cur_is(p, TOK_EOF) {
+        if parser_cur_is(p, TOK_IDENT) {
+            let fname = p.cur_tok.lit;
+            let bname = fname;
+            let sub_pat: ASTNode = nil;
+            if parser_peek_is(p, TOK_COLON) {
+                parser_next_token(p);
+                parser_next_token(p);
+                if parser_cur_is(p, TOK_LPAREN) || (parser_cur_is(p, TOK_IDENT) && parser_peek_is(p, TOK_LBRACE)) {
+                    bname = "";
+                    sub_pat = parse_destruct_pattern(p);
+                } else {
+                    bname = p.cur_tok.lit;
+                }
+            }
+            let fb = new ASTNode {
+                kind: AST_FIELD_INIT,
+                str_val: fname,
+                type_name: bname,
+                left: sub_pat, right: nil, child: nil, next: nil,
+                line: p.cur_tok.line, col: p.cur_tok.col
+            };
+            if head_fb == nil { head_fb = fb; tail_fb = fb; }
+            else { tail_fb.next = fb; tail_fb = fb; }
+            if parser_peek_is(p, TOK_COMMA) {
+                parser_next_token(p);
+            }
+        }
+        parser_next_token(p);
+    }
+    return new ASTNode {
+        kind: AST_DESTRUCT_LET,
+        type_name: var_name,
+        left: nil, child: head_fb, right: nil, next: nil,
+        line: p_line, col: p_col
+    };
+}
+
 fn parse_statement(p: Parser) -> ASTNode {
     let stmt_line = p.cur_tok.line;
     let stmt_col = p.cur_tok.col;
@@ -949,52 +1113,30 @@ fn parse_statement(p: Parser) -> ASTNode {
         return parse_match_stmt(p);
     }
     if parser_cur_is(p, TOK_LET) {
-        if !parser_expect_peek(p, TOK_IDENT) { return nil; }
-        let var_name = p.cur_tok.lit;
-        if parser_peek_is(p, TOK_LBRACE) {
-            // Struct destructuring: let TypeName { x, y: py } = expr;
-            parser_next_token(p); // '{'
-            let head_fb: ASTNode = nil;
-            let tail_fb: ASTNode = nil;
+        if parser_peek_is(p, TOK_LPAREN) {
             parser_next_token(p);
-            while !parser_cur_is(p, TOK_RBRACE) && !parser_cur_is(p, TOK_EOF) {
-                if parser_cur_is(p, TOK_IDENT) {
-                    let fname = p.cur_tok.lit;
-                    let bname = fname;
-                    if parser_peek_is(p, TOK_COLON) {
-                        parser_next_token(p);
-                        if !parser_expect_peek(p, TOK_IDENT) { return nil; }
-                        bname = p.cur_tok.lit;
-                    }
-                    let fb = new ASTNode {
-                        kind: AST_FIELD_INIT,
-                        str_val: fname,
-                        type_name: bname,
-                        left: nil, right: nil, child: nil, next: nil,
-                        line: p.cur_tok.line, col: p.cur_tok.col
-                    };
-                    if head_fb == nil { head_fb = fb; tail_fb = fb; }
-                    else { tail_fb.next = fb; tail_fb = fb; }
-                    if parser_peek_is(p, TOK_COMMA) {
-                        parser_next_token(p);
-                    }
-                }
-                parser_next_token(p);
-            }
+            let pat = parse_destruct_pattern(p);
             if !parser_expect_peek(p, TOK_ASSIGN) { return nil; }
             parser_next_token(p);
             let d_val = parse_expression(p, PREC_LOWEST);
             if parser_peek_is(p, TOK_SEMICOLON) {
                 parser_next_token(p);
             }
-            return new ASTNode {
-                kind: AST_DESTRUCT_LET,
-                type_name: var_name,
-                left: d_val,
-                child: head_fb,
-                right: nil, next: nil,
-                line: stmt_line, col: stmt_col
-            };
+            if pat != nil { pat.left = d_val; }
+            return pat;
+        }
+        if !parser_expect_peek(p, TOK_IDENT) { return nil; }
+        let var_name = p.cur_tok.lit;
+        if parser_peek_is(p, TOK_LBRACE) {
+            let pat = parse_destruct_pattern(p);
+            if !parser_expect_peek(p, TOK_ASSIGN) { return nil; }
+            parser_next_token(p);
+            let d_val = parse_expression(p, PREC_LOWEST);
+            if parser_peek_is(p, TOK_SEMICOLON) {
+                parser_next_token(p);
+            }
+            if pat != nil { pat.left = d_val; }
+            return pat;
         }
         let type_name = "";
         if parser_peek_is(p, TOK_COLON) {
@@ -1571,7 +1713,36 @@ fn parse_match_stmt(p: Parser) -> ASTNode {
         let head_bind: ASTNode = nil;
         let tail_bind: ASTNode = nil;
 
-        if parser_cur_is(p, TOK_INT) || (parser_cur_is(p, TOK_MINUS) && parser_peek_is(p, TOK_INT)) ||
+        if parser_cur_is(p, TOK_LPAREN) {
+            arm_kind = 2; // tuple pattern: (p0, p1, ...)
+            enum_name = "__tuple";
+            let idx: i64 = 0;
+            parser_next_token(p);
+            while !parser_cur_is(p, TOK_RPAREN) && !parser_cur_is(p, TOK_EOF) {
+                let fname = str_concat("_", str_from_int(idx));
+                let bname = "_";
+                let sub_lit: ASTNode = nil;
+                if parser_cur_is(p, TOK_IDENT) {
+                    bname = p.cur_tok.lit;
+                } else {
+                    sub_lit = parse_match_subpat(p);
+                }
+                let fb = new ASTNode {
+                    kind: AST_FIELD_INIT,
+                    str_val: fname,
+                    type_name: bname,
+                    left: sub_lit, right: nil, child: nil, next: nil,
+                    line: p.cur_tok.line, col: p.cur_tok.col
+                };
+                if head_bind == nil { head_bind = fb; tail_bind = fb; }
+                else { tail_bind.next = fb; tail_bind = fb; }
+                idx = idx + 1;
+                if parser_peek_is(p, TOK_COMMA) {
+                    parser_next_token(p);
+                }
+                parser_next_token(p);
+            }
+        } else if parser_cur_is(p, TOK_INT) || (parser_cur_is(p, TOK_MINUS) && parser_peek_is(p, TOK_INT)) ||
            parser_cur_is(p, TOK_STRING) || parser_cur_is(p, TOK_TRUE) || parser_cur_is(p, TOK_FALSE) {
             arm_kind = 3; // literal arm
             head_bind = parse_match_subpat(p);
@@ -1826,23 +1997,87 @@ fn parse_fn_decl(p: Parser) -> ASTNode {
     };
 }
 
+fn parse_generic_params_and_bounds(p: Parser) -> ASTNode {
+    let type_params = "";
+    let tp_bounds = "";
+    let g_line = p.cur_tok.line;
+    let g_col = p.cur_tok.col;
+    if parser_peek_is(p, TOK_LT) {
+        parser_next_token(p); // '<'
+        parser_next_token(p);
+        let first_tp = true;
+        while !parser_cur_is(p, TOK_GT) && !parser_cur_is(p, TOK_EOF) {
+            if parser_cur_is(p, TOK_IDENT) {
+                let tp_name = p.cur_tok.lit;
+                if !first_tp { type_params = str_concat(type_params, ","); }
+                type_params = str_concat(type_params, tp_name);
+                first_tp = false;
+                if parser_peek_is(p, TOK_COLON) {
+                    parser_next_token(p); // ':'
+                    parser_next_token(p);
+                    if parser_cur_is(p, TOK_IDENT) {
+                        if str_len(tp_bounds) > 0 { tp_bounds = str_concat(tp_bounds, ";"); }
+                        tp_bounds = str_concat(tp_bounds, str_concat(tp_name, str_concat(":", p.cur_tok.lit)));
+                        while parser_peek_is(p, TOK_PLUS) {
+                            parser_next_token(p); // '+'
+                            parser_next_token(p);
+                            if parser_cur_is(p, TOK_IDENT) {
+                                tp_bounds = str_concat(tp_bounds, str_concat("+", p.cur_tok.lit));
+                            }
+                        }
+                    }
+                }
+            }
+            if parser_peek_is(p, TOK_COMMA) {
+                parser_next_token(p);
+            }
+            parser_next_token(p);
+        }
+    }
+    if str_len(type_params) == 0 { return nil; }
+    return new ASTNode {
+        kind: AST_IDENT,
+        str_val: type_params,
+        type_name: tp_bounds,
+        left: nil, right: nil, child: nil, next: nil,
+        line: g_line, col: g_col
+    };
+}
+
+fn parse_assoc_type_decl(p: Parser, is_impl: bool) -> ASTNode {
+    let a_line = p.cur_tok.line;
+    let a_col = p.cur_tok.col;
+    if !parser_expect_peek(p, TOK_IDENT) { return nil; }
+    let assoc_name = p.cur_tok.lit;
+    let val_type = "";
+    if is_impl {
+        if !parser_expect_peek(p, TOK_ASSIGN) { return nil; }
+        parser_next_token(p);
+        val_type = parse_type_name(p);
+    }
+    if parser_peek_is(p, TOK_SEMICOLON) {
+        parser_next_token(p);
+    }
+    return new ASTNode {
+        kind: 46 /* AST_ASSOC_TYPE_DECL */,
+        str_val: assoc_name,
+        type_name: val_type,
+        left: nil, right: nil, child: nil, next: nil,
+        line: a_line, col: a_col
+    };
+}
+
 fn parse_struct_or_class(p: Parser, is_class: bool) -> ASTNode {
     if !parser_expect_peek(p, TOK_IDENT) { return nil; }
     let decl_line = p.cur_tok.line;
     let decl_col = p.cur_tok.col;
     let type_name = p.cur_tok.lit;
+    let gp = parse_generic_params_and_bounds(p);
     let type_params = "";
-    if parser_peek_is(p, TOK_LT) {
-        parser_next_token(p);
-        let first = true;
-        while !parser_cur_is(p, TOK_GT) && !parser_cur_is(p, TOK_EOF) {
-            if parser_cur_is(p, TOK_IDENT) {
-                if !first { type_params = str_concat(type_params, ","); }
-                type_params = str_concat(type_params, p.cur_tok.lit);
-                first = false;
-            }
-            parser_next_token(p);
-        }
+    let tp_bounds = "";
+    if gp != nil {
+        type_params = gp.str_val;
+        tp_bounds = gp.type_name;
     }
     if !parser_expect_peek(p, TOK_LBRACE) { return nil; }
 
@@ -1933,6 +2168,7 @@ fn parse_struct_or_class(p: Parser, is_class: bool) -> ASTNode {
         left: head_field,
         right: deinit_block,
         child: head_method,
+        bounds_str: tp_bounds,
         next: nil,
         line: decl_line, col: decl_col
     };
@@ -2104,6 +2340,8 @@ fn parse_trait_decl(p: Parser) -> ASTNode {
     if !parser_expect_peek(p, TOK_LBRACE) { return nil; }
     let head_m: ASTNode = nil;
     let tail_m: ASTNode = nil;
+    let head_assoc: ASTNode = nil;
+    let tail_assoc: ASTNode = nil;
     parser_next_token(p);
     while !parser_cur_is(p, TOK_RBRACE) && !parser_cur_is(p, TOK_EOF) {
         if parser_cur_is(p, TOK_FN) {
@@ -2112,6 +2350,12 @@ fn parse_trait_decl(p: Parser) -> ASTNode {
                 if head_m == nil { head_m = m; tail_m = m; }
                 else { tail_m.next = m; tail_m = m; }
             }
+        } else if parser_cur_is(p, 73 /* TOK_TYPE */) {
+            let at = parse_assoc_type_decl(p, false);
+            if at != nil {
+                if head_assoc == nil { head_assoc = at; tail_assoc = at; }
+                else { tail_assoc.next = at; tail_assoc = at; }
+            }
         }
         parser_next_token(p);
     }
@@ -2119,7 +2363,7 @@ fn parse_trait_decl(p: Parser) -> ASTNode {
         kind: AST_TRAIT_DECL,
         str_val: trait_name,
         child: head_m,
-        left: nil, right: nil, next: nil,
+        left: head_assoc, right: nil, next: nil,
         line: t_line, col: t_col
     };
 }
@@ -2127,19 +2371,9 @@ fn parse_trait_decl(p: Parser) -> ASTNode {
 fn parse_impl_decl(p: Parser) -> ASTNode {
     let i_line = p.cur_tok.line;
     let i_col = p.cur_tok.col;
-    let type_params = "";
-    if parser_peek_is(p, TOK_LT) {
-        parser_next_token(p);
-        let first_tp = true;
-        while !parser_cur_is(p, TOK_GT) && !parser_cur_is(p, TOK_EOF) {
-            if parser_cur_is(p, TOK_IDENT) {
-                if !first_tp { type_params = str_concat(type_params, ","); }
-                type_params = str_concat(type_params, p.cur_tok.lit);
-                first_tp = false;
-            }
-            parser_next_token(p);
-        }
-    }
+    let tp_node = parse_generic_params_and_bounds(p);
+    let tp_bounds = "";
+    if tp_node != nil { tp_bounds = tp_node.type_name; }
     parser_next_token(p);
     let first_type = parse_type_name(p);
     let trait_name = "";
@@ -2153,6 +2387,8 @@ fn parse_impl_decl(p: Parser) -> ASTNode {
     if !parser_expect_peek(p, TOK_LBRACE) { return nil; }
     let head_m: ASTNode = nil;
     let tail_m: ASTNode = nil;
+    let head_assoc: ASTNode = nil;
+    let tail_assoc: ASTNode = nil;
     parser_next_token(p);
     while !parser_cur_is(p, TOK_RBRACE) && !parser_cur_is(p, TOK_EOF) {
         if parser_cur_is(p, TOK_FN) {
@@ -2167,17 +2403,14 @@ fn parse_impl_decl(p: Parser) -> ASTNode {
                 if head_m == nil { head_m = m; tail_m = m; }
                 else { tail_m.next = m; tail_m = m; }
             }
+        } else if parser_cur_is(p, 73 /* TOK_TYPE */) {
+            let at = parse_assoc_type_decl(p, true);
+            if at != nil {
+                if head_assoc == nil { head_assoc = at; tail_assoc = at; }
+                else { tail_assoc.next = at; tail_assoc = at; }
+            }
         }
         parser_next_token(p);
-    }
-    let tp_node: ASTNode = nil;
-    if str_len(type_params) > 0 {
-        tp_node = new ASTNode {
-            kind: AST_IDENT,
-            str_val: type_params,
-            left: nil, right: nil, child: nil, next: nil,
-            line: i_line, col: i_col
-        };
     }
     return new ASTNode {
         kind: AST_IMPL_DECL,
@@ -2185,14 +2418,15 @@ fn parse_impl_decl(p: Parser) -> ASTNode {
         type_name: target_type,
         left: tp_node,
         child: head_m,
-        right: nil, next: nil,
+        right: head_assoc, next: nil,
+        bounds_str: tp_bounds,
         line: i_line, col: i_col
     };
 }
 
 fn parser_synchronize_decl(p: Parser) {
     while !parser_cur_is(p, TOK_EOF) {
-        if parser_peek_is(p, TOK_FN) || parser_peek_is(p, TOK_ASYNC) || parser_peek_is(p, TOK_STRUCT) ||
+        if parser_peek_is(p, 72 /* TOK_PUB */) || parser_peek_is(p, TOK_FN) || parser_peek_is(p, TOK_ASYNC) || parser_peek_is(p, TOK_STRUCT) ||
            parser_peek_is(p, TOK_CLASS) || parser_peek_is(p, TOK_ENUM) ||
            parser_peek_is(p, TOK_TRAIT) || parser_peek_is(p, TOK_IMPL) ||
            parser_peek_is(p, TOK_IMPORT) {
@@ -2208,6 +2442,11 @@ fn parse_program(p: Parser) -> ASTNode {
 
     while !parser_cur_is(p, TOK_EOF) {
         let decl: ASTNode = nil;
+        let is_pub: i64 = 0;
+        if parser_cur_is(p, 72 /* TOK_PUB */) {
+            is_pub = 1;
+            parser_next_token(p);
+        }
         if parser_cur_is(p, TOK_FN) {
             decl = parse_fn_decl(p);
         } else if parser_cur_is(p, TOK_ASYNC) {
@@ -2255,6 +2494,9 @@ fn parse_program(p: Parser) -> ASTNode {
             decl = parse_statement(p);
         }
         if decl != nil {
+            if is_pub == 1 {
+                decl.is_pub = 1;
+            }
             if head_decl == nil {
                 head_decl = decl;
                 tail_decl = decl;
@@ -2291,46 +2533,67 @@ fn file_list_has(head: FileList, path: string) -> bool {
     return false;
 }
 
-fn ast_prefix_internal_refs(node: ASTNode, ns: string, decl_names: FileList) {
+fn mod_mangle_name(ns: string, name: string, priv_names: FileList, has_any_pub: bool) -> string {
+    if has_any_pub && file_list_has(priv_names, name) {
+        return str_concat("__priv_", str_concat(ns, str_concat("__", name)));
+    }
+    return str_concat(ns, str_concat(".", name));
+}
+
+fn ast_prefix_internal_refs(node: ASTNode, ns: string, decl_names: FileList, priv_names: FileList, has_any_pub: bool) {
     if node == nil { return; }
 
     if node.kind == AST_CALL {
         if file_list_has(decl_names, node.str_val) {
-            node.str_val = str_concat(ns, str_concat(".", node.str_val));
+            node.str_val = mod_mangle_name(ns, node.str_val, priv_names, has_any_pub);
+        }
+    } else if node.kind == AST_IDENT {
+        if file_list_has(decl_names, node.str_val) {
+            node.str_val = mod_mangle_name(ns, node.str_val, priv_names, has_any_pub);
         }
     } else if node.kind == AST_METHOD_CALL {
         if node.left != nil {
             if node.left.kind == AST_IDENT {
                 if file_list_has(decl_names, node.left.str_val) {
-                    node.left.str_val = str_concat(ns, str_concat(".", node.left.str_val));
+                    node.left.str_val = mod_mangle_name(ns, node.left.str_val, priv_names, has_any_pub);
                 }
             }
         }
-    } else if node.kind == AST_NEW {
-        if file_list_has(decl_names, node.type_name) {
-            node.type_name = str_concat(ns, str_concat(".", node.type_name));
-        }
     }
 
-    ast_prefix_internal_refs(node.left, ns, decl_names);
-    ast_prefix_internal_refs(node.right, ns, decl_names);
-    ast_prefix_internal_refs(node.child, ns, decl_names);
-    ast_prefix_internal_refs(node.next, ns, decl_names);
+    if str_len(node.type_name) > 0 && file_list_has(decl_names, node.type_name) {
+        node.type_name = mod_mangle_name(ns, node.type_name, priv_names, has_any_pub);
+    }
+
+    ast_prefix_internal_refs(node.left, ns, decl_names, priv_names, has_any_pub);
+    ast_prefix_internal_refs(node.right, ns, decl_names, priv_names, has_any_pub);
+    ast_prefix_internal_refs(node.child, ns, decl_names, priv_names, has_any_pub);
+    ast_prefix_internal_refs(node.next, ns, decl_names, priv_names, has_any_pub);
 }
 
 fn ast_prefix_module_symbols(prog: ASTNode, ns: string) {
     if prog == nil || str_len(ns) == 0 { return; }
 
     let decl_names: FileList = nil;
+    let priv_names: FileList = nil;
+    let has_any_pub = false;
     let d = prog.child;
     while d != nil {
         if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL || d.kind == AST_STRUCT_DECL ||
-           d.kind == AST_CLASS_DECL || d.kind == AST_ENUM_DECL {
-            let node = new FileList {
+           d.kind == AST_CLASS_DECL || d.kind == AST_ENUM_DECL || d.kind == AST_TRAIT_DECL ||
+           d.kind == AST_LET_STMT {
+            decl_names = new FileList {
                 path: d.str_val,
                 next: decl_names
             };
-            decl_names = node;
+            if d.is_pub == 1 {
+                has_any_pub = true;
+            } else {
+                priv_names = new FileList {
+                    path: d.str_val,
+                    next: priv_names
+                };
+            }
         }
         d = d.next;
     }
@@ -2338,11 +2601,19 @@ fn ast_prefix_module_symbols(prog: ASTNode, ns: string) {
     d = prog.child;
     while d != nil {
         if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL || d.kind == AST_STRUCT_DECL ||
-           d.kind == AST_CLASS_DECL || d.kind == AST_ENUM_DECL {
-            d.str_val = str_concat(ns, str_concat(".", d.str_val));
+           d.kind == AST_CLASS_DECL || d.kind == AST_ENUM_DECL || d.kind == AST_TRAIT_DECL ||
+           d.kind == AST_LET_STMT {
+            d.str_val = mod_mangle_name(ns, d.str_val, priv_names, has_any_pub);
         }
-        if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL || d.kind == AST_STRUCT_DECL || d.kind == AST_CLASS_DECL {
-            ast_prefix_internal_refs(d.child, ns, decl_names);
+        if str_len(d.type_name) > 0 && file_list_has(decl_names, d.type_name) {
+            d.type_name = mod_mangle_name(ns, d.type_name, priv_names, has_any_pub);
+        }
+        if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL || d.kind == AST_STRUCT_DECL ||
+           d.kind == AST_CLASS_DECL || d.kind == AST_TRAIT_DECL || d.kind == AST_IMPL_DECL ||
+           d.kind == AST_LET_STMT {
+            ast_prefix_internal_refs(d.left, ns, decl_names, priv_names, has_any_pub);
+            ast_prefix_internal_refs(d.right, ns, decl_names, priv_names, has_any_pub);
+            ast_prefix_internal_refs(d.child, ns, decl_names, priv_names, has_any_pub);
         }
         d = d.next;
     }

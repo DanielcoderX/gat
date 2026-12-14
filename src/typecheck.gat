@@ -221,6 +221,19 @@ fn tc_result_ok_type(t_name: string) -> string {
     return str_sub(t_name, 8, len - 8);
 }
 
+fn tc_result_err_type(t_name: string) -> string {
+    if !tc_is_result_type(t_name) { return "i64"; }
+    let len = str_len(t_name);
+    let i: i64 = 8;
+    while i < len - 1 {
+        if str_char(t_name, i) == 95 && str_char(t_name, i + 1) == 95 { // "__"
+            return str_sub(t_name, i + 2, len - (i + 2));
+        }
+        i = i + 1;
+    }
+    return "i64";
+}
+
 fn tc_split_nth_csv(s: string, target_idx: i64) -> string {
     if target_idx < 0 { return ""; }
     let len = str_len(s);
@@ -371,6 +384,12 @@ fn tc_is_builtin(name: string) -> bool {
        str_eq(name, "__gat_simd_f32x4_add") || str_eq(name, "__gat_simd_f64x2_add") ||
        str_eq(name, "event_poll_create") || str_eq(name, "event_poll_wait") || str_eq(name, "event_poll_close") ||
        str_eq(name, "__gat_event_poll_create") || str_eq(name, "__gat_event_poll_wait") || str_eq(name, "__gat_event_poll_close") ||
+       str_eq(name, "net_set_nonblock") || str_eq(name, "__gat_net_set_nonblock") ||
+       str_eq(name, "iocp_create") || str_eq(name, "__gat_iocp_create") ||
+       str_eq(name, "iocp_associate") || str_eq(name, "__gat_iocp_associate") ||
+       str_eq(name, "iocp_post") || str_eq(name, "__gat_iocp_post") ||
+       str_eq(name, "iocp_wait") || str_eq(name, "__gat_iocp_wait") ||
+       str_eq(name, "iocp_close") || str_eq(name, "__gat_iocp_close") ||
        str_eq(name, "crypto_random_bytes") || str_eq(name, "__gat_crypto_random_bytes") ||
        str_eq(name, "strong_retain_if_nonzero") || str_eq(name, "__gat_strong_retain_if_nonzero") ||
        str_eq(name, "fd_read") || str_eq(name, "fd_write") ||
@@ -701,6 +720,20 @@ fn tc_get_field_type(ti: TypeInfo, field_name: string) -> string {
 // Type Checking Passes
 // ----------------------------------------------------------------------------
 
+fn tc_priv_mangle(dotted: string) -> string {
+    let len = str_len(dotted);
+    let i: i64 = 0;
+    while i < len {
+        if str_char(dotted, i) == 46 { // '.'
+            let ns = str_sub(dotted, 0, i);
+            let rest = str_sub(dotted, i + 1, len - (i + 1));
+            return str_concat("__priv_", str_concat(ns, str_concat("__", rest)));
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
 fn tc_has_dot(s: string) -> bool {
     let len = str_len(s);
     let i = 0;
@@ -820,6 +853,16 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
                 let msg = str_concat("'?' on Result requires enclosing function to return Result, got '", tc.cur_ret_type);
                 msg = str_concat(msg, "' [E0012]");
                 tc_report_error_node(tc, expr, msg);
+            } else {
+                let e_in = tc_result_err_type(inner_t);
+                let e_ret = tc_result_err_type(tc.cur_ret_type);
+                if !str_eq(e_in, e_ret) {
+                    let msg = str_concat("'?' error type mismatch: got '", e_in);
+                    msg = str_concat(msg, "', expected '");
+                    msg = str_concat(msg, e_ret);
+                    msg = str_concat(msg, "' [E0012]");
+                    tc_report_error_node(tc, expr, msg);
+                }
             }
             let ok_t = tc_result_ok_type(inner_t);
             return tc_set_expr_type(tc, expr, ok_t);
@@ -918,6 +961,13 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
                 let msg = str_concat("call to undeclared function '", fn_name);
                 msg = str_concat(msg, "' [E0003]");
                 tc_report_error_node(tc, expr, msg);
+            } else {
+                let priv_fn = tc_priv_mangle(fn_name);
+                if str_len(priv_fn) > 0 && tc_find_func(tc, priv_fn) != nil {
+                    let msg = str_concat("cannot access private function '", fn_name);
+                    msg = str_concat(msg, "' [E0015]");
+                    tc_report_error_node(tc, expr, msg);
+                }
             }
             return tc_set_expr_type(tc, expr, "i64");
         } else if fn_sym != nil {
@@ -997,9 +1047,16 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
     if expr.kind == AST_NEW {
         let ti = tc_find_type(tc, expr.type_name);
         if ti == nil {
-            let msg = str_concat("unknown type in instantiation: '", expr.type_name);
-            msg = str_concat(msg, "' [E0009]");
-            tc_report_error_node(tc, expr, msg);
+            let priv_t = tc_priv_mangle(expr.type_name);
+            if str_len(priv_t) > 0 && tc_find_type(tc, priv_t) != nil {
+                let msg = str_concat("cannot access private type '", expr.type_name);
+                msg = str_concat(msg, "' [E0015]");
+                tc_report_error_node(tc, expr, msg);
+            } else {
+                let msg = str_concat("unknown type in instantiation: '", expr.type_name);
+                msg = str_concat(msg, "' [E0009]");
+                tc_report_error_node(tc, expr, msg);
+            }
         }
         let init = expr.child;
         while init != nil {
@@ -1014,6 +1071,15 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
     }
 
     if expr.kind == AST_MEMBER {
+        if expr.left != nil && expr.left.kind == AST_IDENT {
+            let dotted = str_concat(expr.left.str_val, str_concat(".", expr.str_val));
+            let priv_sym = tc_priv_mangle(dotted);
+            if str_len(priv_sym) > 0 && (tc_find_global(tc, priv_sym) != nil || tc_find_func(tc, priv_sym) != nil) {
+                let msg = str_concat("cannot access private item '", dotted);
+                msg = str_concat(msg, "' [E0015]");
+                tc_report_error_node(tc, expr, msg);
+            }
+        }
         let base_t = tc_check_expr(tc, expr.left, locals);
         let ti = tc_find_type(tc, base_t);
         if ti != nil {
@@ -1158,9 +1224,13 @@ fn tc_check_stmt(tc: TypeChecker, stmt: ASTNode, locals: Symbol, fn_name: string
     }
 
     if stmt.kind == AST_MATCH_STMT {
-        tc_check_expr(tc, stmt.left, locals);
+        let scrut_t = tc_check_expr(tc, stmt.left, locals);
+        let has_catchall = false;
         let arm = stmt.child;
         while arm != nil {
+            if arm.child == nil && (arm.int_val == 1 || arm.int_val == 4) {
+                has_catchall = true;
+            }
             let arm_locals = locals;
             let b_var = arm.left;
             let arm_ti = tc_find_type(tc, arm.type_name);
@@ -1193,6 +1263,30 @@ fn tc_check_stmt(tc: TypeChecker, stmt: ASTNode, locals: Symbol, fn_name: string
             }
             tc_check_block(tc, arm.right, arm_locals, fn_name, ret_type);
             arm = arm.next;
+        }
+        if !has_catchall {
+            let scrut_ti = tc_find_type(tc, scrut_t);
+            if scrut_ti != nil && scrut_ti.fields != nil {
+                let vf = scrut_ti.fields;
+                while vf != nil {
+                    let covered = false;
+                    let ca = stmt.child;
+                    while ca != nil {
+                        if ca.int_val == 0 && str_eq(ca.str_val, vf.name) {
+                            covered = true;
+                        }
+                        ca = ca.next;
+                    }
+                    if !covered {
+                        let msg = str_concat("non-exhaustive match on enum '", scrut_t);
+                        msg = str_concat(msg, "': missing variant '");
+                        msg = str_concat(msg, vf.name);
+                        msg = str_concat(msg, "' [E0016]");
+                        tc_report_error_node(tc, stmt, msg);
+                    }
+                    vf = vf.next;
+                }
+            }
         }
         return locals;
     }

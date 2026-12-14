@@ -206,6 +206,51 @@ fn elf_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> boo
     }
     let entry_vaddr = code_vaddr + entry_offset;
 
+    let has_debug = (ir_ctx.debug_info != 0) || (cg.debug_info != 0);
+    let dline: ByteBuffer = nil;
+    let dabbrev: ByteBuffer = nil;
+    let dinfo: ByteBuffer = nil;
+    let dstr: ByteBuffer = nil;
+    let shstrtab: ByteBuffer = nil;
+    let dline_off: i64 = rdata_file_off + rdata_raw_size;
+    let dabbrev_off: i64 = 0;
+    let dinfo_off: i64 = 0;
+    let dstr_off: i64 = 0;
+    let shstr_off: i64 = 0;
+    let shoff: i64 = 0;
+    let shentsize: i64 = 0;
+    let shnum: i64 = 0;
+    let shstrndx: i64 = 0;
+    let sh_text_name: i64 = 0;
+    let sh_line_name: i64 = 0;
+    let sh_abbrev_name: i64 = 0;
+    let sh_info_name: i64 = 0;
+    let sh_str_name: i64 = 0;
+    let sh_shstr_name: i64 = 0;
+    if has_debug {
+        dline = macho_build_debug_line(cg, code_vaddr, code_size);
+        dabbrev = bb_new(256);
+        dinfo = bb_new(4096);
+        dstr = bb_new(1024);
+        dwarf_build_sections(ir_ctx, cg, code_vaddr, code_size, dabbrev, dinfo, dstr);
+        shstrtab = bb_new(128);
+        bb_write_u8(shstrtab, 0);
+        sh_text_name = shstrtab.size; bb_write_str(shstrtab, ".text"); bb_write_u8(shstrtab, 0);
+        sh_line_name = shstrtab.size; bb_write_str(shstrtab, ".debug_line"); bb_write_u8(shstrtab, 0);
+        sh_abbrev_name = shstrtab.size; bb_write_str(shstrtab, ".debug_abbrev"); bb_write_u8(shstrtab, 0);
+        sh_info_name = shstrtab.size; bb_write_str(shstrtab, ".debug_info"); bb_write_u8(shstrtab, 0);
+        sh_str_name = shstrtab.size; bb_write_str(shstrtab, ".debug_str"); bb_write_u8(shstrtab, 0);
+        sh_shstr_name = shstrtab.size; bb_write_str(shstrtab, ".shstrtab"); bb_write_u8(shstrtab, 0);
+        dabbrev_off = align_val(dline_off + dline.size, 8);
+        dinfo_off = align_val(dabbrev_off + dabbrev.size, 8);
+        dstr_off = align_val(dinfo_off + dinfo.size, 8);
+        shstr_off = align_val(dstr_off + dstr.size, 8);
+        shoff = align_val(shstr_off + shstrtab.size, 8);
+        shentsize = 64;
+        shnum = 7;
+        shstrndx = 6;
+    }
+
     // --- ELF64 Header (64 bytes) ---
     // e_ident (16 bytes)
     bb_write_u8(out_buf, 0x7F);
@@ -228,14 +273,14 @@ fn elf_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> boo
     bb_write_u32(out_buf, 1);          // e_version = EV_CURRENT
     bb_write_u64(out_buf, entry_vaddr);// e_entry
     bb_write_u64(out_buf, 64);         // e_phoff (immediately follows Ehdr)
-    bb_write_u64(out_buf, 0);          // e_shoff (no section headers)
+    bb_write_u64(out_buf, shoff);      // e_shoff
     bb_write_u32(out_buf, 0);          // e_flags
     bb_write_u16(out_buf, 64);         // e_ehsize
     bb_write_u16(out_buf, 56);         // e_phentsize (Elf64_Phdr size)
     bb_write_u16(out_buf, 2);          // e_phnum (2 load segments: RX code, RW data)
-    bb_write_u16(out_buf, 0);          // e_shentsize
-    bb_write_u16(out_buf, 0);          // e_shnum
-    bb_write_u16(out_buf, 0);          // e_shstrndx
+    bb_write_u16(out_buf, shentsize);  // e_shentsize
+    bb_write_u16(out_buf, shnum);      // e_shnum
+    bb_write_u16(out_buf, shstrndx);   // e_shstrndx
 
     // --- Program Header 1: RX Segment (Headers + Code) ---
     bb_write_u32(out_buf, 1);      // p_type = PT_LOAD
@@ -276,6 +321,52 @@ fn elf_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> boo
     // Pad to multiple of 4KB
     while out_buf.size < rdata_file_off + rdata_raw_size {
         bb_write_u8(out_buf, 0);
+    }
+
+    if has_debug {
+        bb_write_bytes(out_buf, dline.data, dline.size);
+        while out_buf.size < dabbrev_off { bb_write_u8(out_buf, 0); }
+        bb_write_bytes(out_buf, dabbrev.data, dabbrev.size);
+        while out_buf.size < dinfo_off { bb_write_u8(out_buf, 0); }
+        bb_write_bytes(out_buf, dinfo.data, dinfo.size);
+        while out_buf.size < dstr_off { bb_write_u8(out_buf, 0); }
+        bb_write_bytes(out_buf, dstr.data, dstr.size);
+        while out_buf.size < shstr_off { bb_write_u8(out_buf, 0); }
+        bb_write_bytes(out_buf, shstrtab.data, shstrtab.size);
+        while out_buf.size < shoff { bb_write_u8(out_buf, 0); }
+
+        // Section 0: SHT_NULL
+        bb_write_zeros(out_buf, 64);
+
+        // Section 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+        bb_write_u32(out_buf, sh_text_name); bb_write_u32(out_buf, 1); bb_write_u64(out_buf, 6);
+        bb_write_u64(out_buf, code_vaddr); bb_write_u64(out_buf, code_file_off); bb_write_u64(out_buf, code_size);
+        bb_write_u32(out_buf, 0); bb_write_u32(out_buf, 0); bb_write_u64(out_buf, 16); bb_write_u64(out_buf, 0);
+
+        // Section 2: .debug_line (SHT_PROGBITS=1, flags=0)
+        bb_write_u32(out_buf, sh_line_name); bb_write_u32(out_buf, 1); bb_write_u64(out_buf, 0);
+        bb_write_u64(out_buf, 0); bb_write_u64(out_buf, dline_off); bb_write_u64(out_buf, dline.size);
+        bb_write_u32(out_buf, 0); bb_write_u32(out_buf, 0); bb_write_u64(out_buf, 1); bb_write_u64(out_buf, 0);
+
+        // Section 3: .debug_abbrev
+        bb_write_u32(out_buf, sh_abbrev_name); bb_write_u32(out_buf, 1); bb_write_u64(out_buf, 0);
+        bb_write_u64(out_buf, 0); bb_write_u64(out_buf, dabbrev_off); bb_write_u64(out_buf, dabbrev.size);
+        bb_write_u32(out_buf, 0); bb_write_u32(out_buf, 0); bb_write_u64(out_buf, 1); bb_write_u64(out_buf, 0);
+
+        // Section 4: .debug_info
+        bb_write_u32(out_buf, sh_info_name); bb_write_u32(out_buf, 1); bb_write_u64(out_buf, 0);
+        bb_write_u64(out_buf, 0); bb_write_u64(out_buf, dinfo_off); bb_write_u64(out_buf, dinfo.size);
+        bb_write_u32(out_buf, 0); bb_write_u32(out_buf, 0); bb_write_u64(out_buf, 1); bb_write_u64(out_buf, 0);
+
+        // Section 5: .debug_str
+        bb_write_u32(out_buf, sh_str_name); bb_write_u32(out_buf, 1); bb_write_u64(out_buf, 0);
+        bb_write_u64(out_buf, 0); bb_write_u64(out_buf, dstr_off); bb_write_u64(out_buf, dstr.size);
+        bb_write_u32(out_buf, 0); bb_write_u32(out_buf, 0); bb_write_u64(out_buf, 1); bb_write_u64(out_buf, 0);
+
+        // Section 6: .shstrtab (SHT_STRTAB=3)
+        bb_write_u32(out_buf, sh_shstr_name); bb_write_u32(out_buf, 3); bb_write_u64(out_buf, 0);
+        bb_write_u64(out_buf, 0); bb_write_u64(out_buf, shstr_off); bb_write_u64(out_buf, shstrtab.size);
+        bb_write_u32(out_buf, 0); bb_write_u32(out_buf, 0); bb_write_u64(out_buf, 1); bb_write_u64(out_buf, 0);
     }
 
     let written = write_file(out_path, out_buf.data, out_buf.size);

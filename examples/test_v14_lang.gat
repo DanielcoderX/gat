@@ -1,0 +1,112 @@
+import "std/option.gat";
+import "std/result.gat";
+import "std/net.gat";
+import "examples/modules/v14_pub_mod.gat" as pm;
+
+trait Summarizable {
+    fn summary(self) -> i64;
+}
+
+trait Container {
+    type Item;
+    fn first(self) -> Self.Item;
+}
+
+struct BoxedInt {
+    v: i64;
+}
+
+impl Summarizable for BoxedInt {
+    fn summary(self) -> i64 { return self.v * 2; }
+}
+
+impl Container for BoxedInt {
+    type Item = i64;
+    fn first(self) -> Self.Item { return self.v; }
+}
+
+struct BoundHolder<T: Summarizable> {
+    inner: T;
+}
+
+fn read_first<C: Container>(c: C) -> C.Item {
+    return c.first();
+}
+
+enum Color {
+    Red,
+    Green,
+    Blue(i64)
+}
+
+fn color_score(c: Color) -> i64 {
+    match c {
+        Color.Red => return 10,
+        Color.Green => return 20,
+        Color.Blue(x) => return x
+    }
+    return 0;
+}
+
+fn try_opt_chain(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    let x = a?;
+    let y = b?;
+    return Option.Some(x + y);
+}
+
+fn try_res_chain(ok_flag: bool) -> Result<i64, string> {
+    let r = tcp_listen_result("127.0.0.1", 0);
+    if ok_flag {
+        return Result.Ok(42);
+    }
+    let _l = r?;
+    return Result.Ok(1);
+}
+
+fn main() -> i64 {
+    let fails: i64 = 0;
+
+    // 1. pub + namespaced import
+    let s = pm.make_sum(4, 5);
+    if s != 17 { fails = fails + 1; }
+    let pp = new pm.PubPair { x: 3, y: 7 };
+    if pp.x + pp.y != 10 { fails = fails + 1; }
+
+    // 2. Trait bounds on struct + associated types
+    let bi = new BoxedInt { v: 21 };
+    let bh = new BoundHolder<BoxedInt> { inner: bi };
+    if bh.inner.summary() != 42 { fails = fails + 1; }
+    if read_first<BoxedInt>(bi) != 21 { fails = fails + 1; }
+
+    // 3. Tuples + nested destructuring + exhaustive match
+    let t: (i64, (i64, string)) = (10, (32, "ok"));
+    if t.0 != 10 || t.1.0 != 32 { fails = fails + 1; }
+    let (a, (b, msg)) = t;
+    if a + b != 42 || !str_eq(msg, "ok") { fails = fails + 1; }
+
+    let pair = (3, 4);
+    let m_res: i64 = 0;
+    match pair {
+        (0, y) => m_res = y,
+        (x, y) => m_res = x * 10 + y
+    }
+    if m_res != 34 { fails = fails + 1; }
+    if color_score(Color.Blue(12)) != 12 { fails = fails + 1; }
+
+    // 4. Option/Result combinators + ?
+    let o1 = option_expect(try_opt_chain(Option.Some(19), Option.Some(23)), "opt");
+    if o1 != 42 { fails = fails + 1; }
+    let o2 = option_and_then(Option.Some(5), |v: i64| Option.Some(v * 2));
+    if option_unwrap_or(o2, 0) != 10 { fails = fails + 1; }
+    let r1 = result_expect(try_res_chain(true), "res");
+    if r1 != 42 { fails = fails + 1; }
+    let r2 = result_map_err(Result.Err(7), |e: i64| str_from_int(e));
+    if !str_eq(result_unwrap_err(r2), "7") { fails = fails + 1; }
+
+    if fails == 0 {
+        print("V14 LANG PASS\n");
+        return 0;
+    }
+    print("V14 LANG FAIL: ", fails, "\n");
+    return 1;
+}

@@ -20,6 +20,7 @@ class IRContext {
     debug_info: i64;
     cur_line: i64;
     cur_fn_ret_type: string;
+    source_file: string;
 }
 
 fn ir_new(tc: TypeChecker) -> IRContext {
@@ -36,7 +37,8 @@ fn ir_new(tc: TypeChecker) -> IRContext {
         locals: nil,
         debug_info: 0,
         cur_line: 0,
-        cur_fn_ret_type: ""
+        cur_fn_ret_type: "",
+        source_file: ""
     };
 }
 
@@ -220,9 +222,10 @@ fn ir_f64_bits_to_f32_bits(bits64: i64) -> i64 {
 }
 
 fn ir_set_local(ctx: IRContext, name: string, val_id: i64, is_ref: i64, type_name: string) {
+    let tk = ir_type_kind(ctx, type_name);
     let s = new Symbol {
         name: name,
-        type_kind: ir_type_kind(ctx, type_name),
+        type_kind: tk,
         type_name: type_name,
         is_ref: is_ref,
         size: 8,
@@ -230,6 +233,21 @@ fn ir_set_local(ctx: IRContext, name: string, val_id: i64, is_ref: i64, type_nam
         next: ctx.locals
     };
     ctx.locals = s;
+    if ctx.debug_info != 0 && ctx.cur_fn != nil && str_len(name) > 0 && !str_starts_with_prefix(name, "__") {
+        let dl = ctx.cur_line;
+        if dl <= 0 { dl = ctx.cur_fn.decl_line; }
+        let dv = new DebugVar {
+            name: name,
+            type_name: type_name,
+            type_kind: tk,
+            val_id: val_id,
+            reg_id: 0 - 1,
+            is_param: 0,
+            line: dl,
+            next: ctx.cur_fn.debug_vars
+        };
+        ctx.cur_fn.debug_vars = dv;
+    }
 }
 
 fn ir_get_local(ctx: IRContext, name: string) -> Symbol {
@@ -296,6 +314,12 @@ fn ir_get_expr_type(ctx: IRContext, expr: ASTNode) -> string {
                   str_eq(callee, "net_bind") || str_eq(callee, "net_listen") ||
                   str_eq(callee, "net_accept") || str_eq(callee, "net_send") ||
                   str_eq(callee, "net_recv") || str_eq(callee, "net_close") ||
+                  str_eq(callee, "net_set_nonblock") || str_eq(callee, "__gat_net_set_nonblock") ||
+                  str_eq(callee, "iocp_create") || str_eq(callee, "__gat_iocp_create") ||
+                  str_eq(callee, "iocp_associate") || str_eq(callee, "__gat_iocp_associate") ||
+                  str_eq(callee, "iocp_post") || str_eq(callee, "__gat_iocp_post") ||
+                  str_eq(callee, "iocp_wait") || str_eq(callee, "__gat_iocp_wait") ||
+                  str_eq(callee, "iocp_close") || str_eq(callee, "__gat_iocp_close") ||
                   str_eq(callee, "event_poll_create") || str_eq(callee, "event_poll_wait") || str_eq(callee, "event_poll_close") ||
                   str_eq(callee, "__gat_event_poll_create") || str_eq(callee, "__gat_event_poll_wait") || str_eq(callee, "__gat_event_poll_close") ||
                   str_eq(callee, "crypto_random_bytes") || str_eq(callee, "__gat_crypto_random_bytes") ||
@@ -423,6 +447,8 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "TOK_IMPL") { return 69; }
     if str_eq(name, "TOK_DYN") { return 70; }
     if str_eq(name, "TOK_ILLEGAL") { return 71; }
+    if str_eq(name, "TOK_PUB") { return 72; }
+    if str_eq(name, "TOK_TYPE") { return 73; }
 
     if str_eq(name, "AST_PROGRAM") { return 1; }
     if str_eq(name, "AST_FN_DECL") { return 2; }
@@ -468,6 +494,7 @@ fn get_const_val(name: string) -> i64 {
     if str_eq(name, "AST_IMPL_DECL") { return 43; }
     if str_eq(name, "AST_DESTRUCT_LET") { return 44; }
     if str_eq(name, "AST_COMPILE_ERR") { return 45; }
+    if str_eq(name, "AST_ASSOC_TYPE_DECL") { return 46; }
 
     if str_eq(name, "IR_OP_ALLOC_HEAP") { return 1; }
     if str_eq(name, "IR_OP_ALLOC_STACK") { return 2; }
@@ -1684,7 +1711,11 @@ fn ir_build_function(ctx: IRContext, fn_decl: ASTNode) {
         next: nil,
         ret_type_kind: ret_k,
         param_float_mask: 0,
-        param_extra_float_mask: 0
+        param_extra_float_mask: 0,
+        decl_line: fn_decl.line,
+        code_start: 0,
+        code_end: 0,
+        debug_vars: nil
     };
     ctx.cur_fn = fn_obj;
     ctx.cur_fn_ret_type = fn_decl.type_name;
@@ -1699,6 +1730,9 @@ fn ir_build_function(ctx: IRContext, fn_decl: ASTNode) {
     while p != nil {
         let pid = ir_alloc_val(ctx);
         ir_set_local(ctx, p.str_val, pid, 0, p.type_name);
+        if ctx.debug_info != 0 && fn_obj.debug_vars != nil && str_eq(fn_obj.debug_vars.name, p.str_val) {
+            fn_obj.debug_vars.is_param = 1;
+        }
         let p_fc = ir_float_code(ir_type_kind(ctx, p.type_name));
         if p_idx < 8 && p_fc > 0 {
             p_fmask = p_fmask + p_fc * ir_pow4(p_idx);

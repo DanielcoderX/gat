@@ -70,6 +70,8 @@ let TOK_TRAIT: i64 = 68;
 let TOK_IMPL: i64 = 69;
 let TOK_DYN: i64 = 70;
 let TOK_ILLEGAL: i64 = 71;
+let TOK_PUB: i64 = 72;
+let TOK_TYPE: i64 = 73;
 
 fn token_kind_name(kind: i64) -> string {
     if kind == TOK_EOF { return "end of file"; }
@@ -106,6 +108,8 @@ fn token_kind_name(kind: i64) -> string {
     if kind == TOK_TRAIT { return "trait"; }
     if kind == TOK_IMPL { return "impl"; }
     if kind == TOK_DYN { return "dyn"; }
+    if kind == 72 /* TOK_PUB */ { return "pub"; }
+    if kind == 73 /* TOK_TYPE */ { return "type"; }
     if kind == TOK_ILLEGAL { return "illegal character"; }
     if kind == TOK_DOTDOT { return ".."; }
     if kind == TOK_PLUS { return "+"; }
@@ -183,6 +187,7 @@ let AST_TRAIT_DECL: i64 = 42;
 let AST_IMPL_DECL: i64 = 43;
 let AST_DESTRUCT_LET: i64 = 44;
 let AST_COMPILE_ERR: i64 = 45;
+let AST_ASSOC_TYPE_DECL: i64 = 46;
 
 // IR Opcode Kinds
 let IR_OP_ALLOC_HEAP: i64 = 1;

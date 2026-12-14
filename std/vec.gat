@@ -1,6 +1,8 @@
 // ============================================================================
-// std/vec.gat - Dynamic Vector
+// std/vec.gat - Dynamic Vector (Legacy Vector + Generic Vec<T>)
 // ============================================================================
+
+import "std/option.gat";
 
 class Vector {
     data: raw i64;
@@ -81,4 +83,86 @@ fn vec_len(v: Vector) -> i64 {
 
 fn vec_clear(v: Vector) {
     v.size = 0;
+}
+
+// Generic Vec<T>
+class Vec<T> {
+    data: raw T;
+    size: i64;
+    cap: i64;
+
+    fn len(self) -> i64 {
+        return self.size;
+    }
+
+    fn capacity(self) -> i64 {
+        return self.cap;
+    }
+
+    fn push(self, item: T) {
+        if self.size >= self.cap {
+            let new_cap = self.cap * 2;
+            if new_cap < 4 { new_cap = 4; }
+            let new_buf: raw i8 = alloc_mem(new_cap * 8);
+            let new_ptr: raw T = new_buf;
+            let i: i64 = 0;
+            while i < self.size {
+                new_ptr[i] = self.data[i];
+                i = i + 1;
+            }
+            if self.data != nil {
+                free_mem(self.data);
+            }
+            self.data = new_ptr;
+            self.cap = new_cap;
+        }
+        self.data[self.size] = item;
+        self.size = self.size + 1;
+    }
+
+    fn get(self, index: i64) -> Option<T> {
+        if index < 0 || index >= self.size {
+            return Option.None;
+        }
+        return Option.Some(self.data[index]);
+    }
+
+    fn set(self, index: i64, val: T) -> bool {
+        if index < 0 || index >= self.size {
+            return false;
+        }
+        self.data[index] = val;
+        return true;
+    }
+
+    fn pop(self) -> Option<T> {
+        if self.size == 0 {
+            return Option.None;
+        }
+        self.size = self.size - 1;
+        return Option.Some(self.data[self.size]);
+    }
+
+    fn clear(self) {
+        self.size = 0;
+    }
+
+    deinit {
+        if self.data != nil {
+            free_mem(self.data);
+            self.data = nil;
+        }
+    }
+}
+
+fn vec_with_capacity<T>(initial_cap: i64) -> Vec<T> {
+    let capacity = initial_cap;
+    if capacity < 4 { capacity = 4; }
+    let buf: raw i8 = alloc_mem(capacity * 8);
+    let ptr: raw T = buf;
+    return new Vec<T> {
+        data: ptr,
+        size: 0,
+        cap: capacity
+    };
 }

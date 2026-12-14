@@ -71,3 +71,27 @@ fn option_map<T, U>(opt: Option<T>, f: fn(T) -> U) -> Option<U> {
         }
     }
 }
+
+fn option_expect<T>(opt: Option<T>, msg: string) -> T {
+    match opt {
+        Option.Some(val) => {
+            return val;
+        },
+        Option.None => {
+            print("[Panic] ", msg, "\n");
+            exit_process(1);
+            return nil;
+        }
+    }
+}
+
+fn option_and_then<T, U>(opt: Option<T>, f: fn(T) -> Option<U>) -> Option<U> {
+    match opt {
+        Option.Some(val) => {
+            return f(val);
+        },
+        Option.None => {
+            return option_none();
+        }
+    }
+}

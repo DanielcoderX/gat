@@ -6,6 +6,8 @@
 // targeting direct kernel syscalls on Linux and Winsock on Windows.
 
 import "std/str.gat";
+import "std/result.gat";
+import "std/dns.gat";
 
 // Socket domain / address family
 fn net_af_inet() -> i64 { return 2; }
@@ -51,6 +53,18 @@ fn net_ip_to_u32(ip: string) -> i64 {
     return b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216);
 }
 
+fn net_resolve_u32(host: string) -> i64 {
+    if str_eq(host, "") || str_eq(host, "0.0.0.0") { return 0; }
+    if dns_is_ipv4_literal(host) {
+        return net_ip_to_u32(host);
+    }
+    let res = dns_resolve(host);
+    if result_is_ok(res) {
+        return net_ip_to_u32(result_unwrap(res));
+    }
+    return 0;
+}
+
 // ============================================================================
 // High-Level TCP Stream (Client Socket)
 // ============================================================================
@@ -73,7 +87,11 @@ fn tcp_connect(ip: string, port: i64) -> TcpStream {
     if sock < 0 {
         return nil;
     }
-    let ip_u32 = net_ip_to_u32(ip);
+    let ip_u32 = net_resolve_u32(ip);
+    if ip_u32 == 0 {
+        net_close(sock);
+        return nil;
+    }
     let res = net_connect(sock, ip_u32, port);
     if res < 0 {
         net_close(sock);
@@ -194,4 +212,28 @@ fn tcp_listener_close(listener: TcpListener) {
         net_close(listener.fd);
         listener.fd = 0 - 1;
     }
+}
+
+fn tcp_connect_result(host: string, port: i64) -> Result<TcpStream, string> {
+    let s = tcp_connect(host, port);
+    if s == nil {
+        return Result.Err(str_concat("tcp_connect failed: ", host));
+    }
+    return Result.Ok(s);
+}
+
+fn tcp_listen_result(ip: string, port: i64) -> Result<TcpListener, string> {
+    let l = tcp_listen(ip, port);
+    if l == nil {
+        return Result.Err(str_concat("tcp_listen failed on ", ip));
+    }
+    return Result.Ok(l);
+}
+
+fn tcp_accept_result(listener: TcpListener) -> Result<TcpStream, string> {
+    let s = tcp_accept(listener);
+    if s == nil {
+        return Result.Err("tcp_accept failed");
+    }
+    return Result.Ok(s);
 }

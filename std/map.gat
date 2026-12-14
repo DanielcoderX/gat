@@ -1,6 +1,8 @@
 // ============================================================================
-// std/map.gat - Hash Map (String -> i64 / object)
+// std/map.gat - Hash Map (Legacy Map + Generic HashMap<K, V> with Rehashing)
 // ============================================================================
+
+import "std/option.gat";
 
 class MapEntry {
     key: string;
@@ -120,4 +122,212 @@ fn map_remove(m: Map, key: string) -> bool {
         cur = cur.next;
     }
     return false;
+}
+
+// Generic open-addressing HashMap<K, V> with dynamic 2x rehashing
+// states: 0 = empty, 1 = occupied, 2 = tombstone
+class HashMap<K, V> {
+    keys: raw K;
+    vals: raw V;
+    states: raw i8;
+    cap: i64;
+    size: i64;
+    used: i64;
+    hash_fn: fn(K) -> i64;
+    eq_fn: fn(K, K) -> bool;
+
+    fn len(self) -> i64 {
+        return self.size;
+    }
+
+    fn _rehash(self, new_cap: i64) {
+        let old_keys = self.keys;
+        let old_vals = self.vals;
+        let old_states = self.states;
+        let old_cap = self.cap;
+
+        let nk_buf: raw i8 = alloc_mem(new_cap * 8);
+        let nv_buf: raw i8 = alloc_mem(new_cap * 8);
+        let ns: raw i8 = alloc_mem(new_cap);
+        let z: i64 = 0;
+        while z < new_cap {
+            ns[z] = 0;
+            z = z + 1;
+        }
+        self.keys = nk_buf;
+        self.vals = nv_buf;
+        self.states = ns;
+        self.cap = new_cap;
+        self.size = 0;
+        self.used = 0;
+
+        let i: i64 = 0;
+        while i < old_cap {
+            if old_states[i] == 1 {
+                self.insert(old_keys[i], old_vals[i]);
+            }
+            i = i + 1;
+        }
+        if old_keys != nil { free_mem(old_keys); }
+        if old_vals != nil { free_mem(old_vals); }
+        if old_states != nil { free_mem(old_states); }
+    }
+
+    fn insert(self, key: K, val: V) {
+        if (self.used + 1) * 4 >= self.cap * 3 {
+            let next_cap = self.cap * 2;
+            if next_cap < 16 { next_cap = 16; }
+            self._rehash(next_cap);
+        }
+        let hf = self.hash_fn;
+        let ef = self.eq_fn;
+        let h = hf(key);
+        if h < 0 { h = 0 - h; }
+        let idx = h % self.cap;
+        let first_tomb: i64 = 0 - 1;
+        let probes: i64 = 0;
+        while probes < self.cap {
+            let st = self.states[idx];
+            if st == 0 {
+                let target = idx;
+                if first_tomb >= 0 {
+                    target = first_tomb;
+                } else {
+                    self.used = self.used + 1;
+                }
+                self.keys[target] = key;
+                self.vals[target] = val;
+                self.states[target] = 1;
+                self.size = self.size + 1;
+                return;
+            }
+            if st == 1 && ef(self.keys[idx], key) {
+                self.vals[idx] = val;
+                return;
+            }
+            if st == 2 && first_tomb < 0 {
+                first_tomb = idx;
+            }
+            idx = (idx + 1) % self.cap;
+            probes = probes + 1;
+        }
+    }
+
+    fn get(self, key: K) -> Option<V> {
+        let hf = self.hash_fn;
+        let ef = self.eq_fn;
+        let h = hf(key);
+        if h < 0 { h = 0 - h; }
+        let idx = h % self.cap;
+        let probes: i64 = 0;
+        while probes < self.cap {
+            let st = self.states[idx];
+            if st == 0 { return Option.None; }
+            if st == 1 && ef(self.keys[idx], key) {
+                return Option.Some(self.vals[idx]);
+            }
+            idx = (idx + 1) % self.cap;
+            probes = probes + 1;
+        }
+        return Option.None;
+    }
+
+    fn contains(self, key: K) -> bool {
+        let hf = self.hash_fn;
+        let ef = self.eq_fn;
+        let h = hf(key);
+        if h < 0 { h = 0 - h; }
+        let idx = h % self.cap;
+        let probes: i64 = 0;
+        while probes < self.cap {
+            let st = self.states[idx];
+            if st == 0 { return false; }
+            if st == 1 && ef(self.keys[idx], key) {
+                return true;
+            }
+            idx = (idx + 1) % self.cap;
+            probes = probes + 1;
+        }
+        return false;
+    }
+
+    fn remove(self, key: K) -> Option<V> {
+        let hf = self.hash_fn;
+        let ef = self.eq_fn;
+        let h = hf(key);
+        if h < 0 { h = 0 - h; }
+        let idx = h % self.cap;
+        let probes: i64 = 0;
+        while probes < self.cap {
+            let st = self.states[idx];
+            if st == 0 { return Option.None; }
+            if st == 1 && ef(self.keys[idx], key) {
+                let v = self.vals[idx];
+                self.states[idx] = 2;
+                self.size = self.size - 1;
+                return Option.Some(v);
+            }
+            idx = (idx + 1) % self.cap;
+            probes = probes + 1;
+        }
+        return Option.None;
+    }
+
+    deinit {
+        if self.keys != nil { free_mem(self.keys); self.keys = nil; }
+        if self.vals != nil { free_mem(self.vals); self.vals = nil; }
+        if self.states != nil { free_mem(self.states); self.states = nil; }
+    }
+}
+
+fn hashmap_hash_str(s: string) -> i64 {
+    let len = str_len(s);
+    let h: i64 = 5381;
+    let i: i64 = 0;
+    while i < len {
+        h = (h * 33 + str_char(s, i)) % 2147483647;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn hashmap_eq_str(a: string, b: string) -> bool {
+    return str_eq(a, b);
+}
+
+fn hashmap_hash_i64(x: i64) -> i64 {
+    let v = x;
+    if v < 0 { v = 0 - v; }
+    return (v * 2654435761) % 2147483647;
+}
+
+fn hashmap_eq_i64(a: i64, b: i64) -> bool {
+    return a == b;
+}
+
+fn hashmap_new<K, V>(hash_fn: fn(K) -> i64, eq_fn: fn(K, K) -> bool) -> HashMap<K, V> {
+    let cap: i64 = 16;
+    let k_buf: raw i8 = alloc_mem(cap * 8);
+    let v_buf: raw i8 = alloc_mem(cap * 8);
+    let st: raw i8 = alloc_mem(cap);
+    let i: i64 = 0;
+    while i < cap { st[i] = 0; i = i + 1; }
+    return new HashMap<K, V> {
+        keys: k_buf,
+        vals: v_buf,
+        states: st,
+        cap: cap,
+        size: 0,
+        used: 0,
+        hash_fn: hash_fn,
+        eq_fn: eq_fn
+    };
+}
+
+fn hashmap_str<V>() -> HashMap<string, V> {
+    return hashmap_new<string, V>(hashmap_hash_str, hashmap_eq_str);
+}
+
+fn hashmap_i64<V>() -> HashMap<i64, V> {
+    return hashmap_new<i64, V>(hashmap_hash_i64, hashmap_eq_i64);
 }

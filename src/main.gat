@@ -121,6 +121,7 @@ fn main() -> i64 {
 
     let ir_ctx = ir_new(tc);
     ir_ctx.debug_info = is_debug;
+    ir_ctx.source_file = src_path;
     ir_build_program(ir_ctx, prog);
     opt_optimize_program(ir_ctx);
 
@@ -132,6 +133,7 @@ fn main() -> i64 {
 
         let cg: CodeGen = cg_new_target(target_backend);
         cg.debug_info = is_debug;
+        cg.source_file = src_path;
         if is_aarch64 {
             cg_arm64_emit_runtime(cg);
         } else {
