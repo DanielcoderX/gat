@@ -1141,6 +1141,43 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     let linkedit_vaddr: i64 = dwarf_vaddr + dwarf_raw_size;
     let linkedit_file_off: i64 = dwarf_file_off + dwarf_raw_size;
 
+    // 4b. Build LC_DYLD_CHAINED_FIXUPS (64 bytes, 8-byte aligned)
+    let seg_count: i64 = 4;
+    if has_debug {
+        seg_count = 5;
+    }
+    let fixups_buf = bb_new(64);
+    bb_write_u32(fixups_buf, 0);   // fixups_version = 0
+    bb_write_u32(fixups_buf, 32);  // starts_offset = 32
+    bb_write_u32(fixups_buf, 56);  // imports_offset = 56
+    bb_write_u32(fixups_buf, 56);  // symbols_offset = 56
+    bb_write_u32(fixups_buf, 0);   // imports_count = 0
+    bb_write_u32(fixups_buf, 1);   // imports_format = DYLD_CHAINED_IMPORT
+    bb_write_u32(fixups_buf, 0);   // symbols_format = 0
+    bb_write_u32(fixups_buf, 0);   // pad to offset 32
+    bb_write_u32(fixups_buf, seg_count); // dyld_chained_starts_in_image.seg_count
+    let si: i64 = 0;
+    while si < 5 {
+        bb_write_u32(fixups_buf, 0); // seg_info_offset[i] = 0 (+ pad to 56)
+        si = si + 1;
+    }
+    bb_write_u64(fixups_buf, 0);   // pad to 64 bytes
+    let fixups_file_off = linkedit_file_off;
+    let fixups_size = fixups_buf.size;
+
+    // 4c. Build LC_DYLD_EXPORTS_TRIE (32 bytes, exports __mh_execute_header)
+    let exports_buf = bb_new(32);
+    bb_write_u8(exports_buf, 0);
+    bb_write_u8(exports_buf, 1);
+    bb_write_str(exports_buf, "__mh_execute_header");
+    bb_write_u8(exports_buf, 0);
+    bb_write_u8(exports_buf, 27);
+    bb_write_zeros(exports_buf, 4);
+    bb_write_u8(exports_buf, 2);
+    bb_write_zeros(exports_buf, 4);
+    let exports_file_off = fixups_file_off + fixups_size;
+    let exports_size = exports_buf.size;
+
     // 5. Build LC_SYMTAB (nlist_64 entries + string table)
     let strtab = bb_new(4096);
     bb_write_u8(strtab, 0); // initial null byte at offset 0
@@ -1179,7 +1216,7 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     }
     bb_align_up(strtab, 8);
 
-    let sym_file_off = linkedit_file_off;
+    let sym_file_off = exports_file_off + exports_size;
     let sym_size_aligned = align_val(symtab_buf.size, 8);
     let str_file_off = sym_file_off + sym_size_aligned;
     let str_size = strtab.size;
@@ -1208,13 +1245,17 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     let cmd_dylib_size: i64 = 56;
     let cmd_bld_size: i64 = 24;
     let cmd_uuid_size: i64 = 24;
+    let cmd_fixups_size: i64 = 16;
+    let cmd_exports_size: i64 = 16;
     let cmd_symtab_size: i64 = 24;
+    let cmd_dysymtab_size: i64 = 80;
     let cmd_codesig_size: i64 = 16;
 
-    let ncmds: i64 = 11;
+    let ncmds: i64 = 14;
     let sizeofcmds: i64 = seg_pagezero_size + seg_text_size + seg_data_size + seg_linkedit_size +
-                          cmd_dyld_size + cmd_main_size + cmd_dylib_size + cmd_bld_size +
-                          cmd_uuid_size + cmd_symtab_size + cmd_codesig_size;
+                          cmd_fixups_size + cmd_exports_size + cmd_symtab_size + cmd_dysymtab_size +
+                          cmd_dyld_size + cmd_uuid_size + cmd_bld_size + cmd_main_size +
+                          cmd_dylib_size + cmd_codesig_size;
     if has_debug {
         ncmds = ncmds + 1;
         sizeofcmds = sizeofcmds + seg_dwarf_size;
@@ -1339,11 +1380,60 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     bb_write_u32(out_buf, 0);
     bb_write_u32(out_buf, 0);
 
+    // LC_DYLD_CHAINED_FIXUPS
+    bb_write_u32(out_buf, 2147483700); // 0x80000034
+    bb_write_u32(out_buf, cmd_fixups_size);
+    bb_write_u32(out_buf, fixups_file_off);
+    bb_write_u32(out_buf, fixups_size);
+
+    // LC_DYLD_EXPORTS_TRIE
+    bb_write_u32(out_buf, 2147483699); // 0x80000033
+    bb_write_u32(out_buf, cmd_exports_size);
+    bb_write_u32(out_buf, exports_file_off);
+    bb_write_u32(out_buf, exports_size);
+
+    // LC_SYMTAB
+    bb_write_u32(out_buf, 2);          // cmd: 0x02 (LC_SYMTAB)
+    bb_write_u32(out_buf, cmd_symtab_size);
+    bb_write_u32(out_buf, sym_file_off);
+    bb_write_u32(out_buf, nsyms);
+    bb_write_u32(out_buf, str_file_off);
+    bb_write_u32(out_buf, str_size);
+
+    // LC_DYSYMTAB
+    bb_write_u32(out_buf, 11);         // cmd: 0x0b (LC_DYSYMTAB)
+    bb_write_u32(out_buf, cmd_dysymtab_size);
+    bb_write_u32(out_buf, 0);          // ilocalsym
+    bb_write_u32(out_buf, 0);          // nlocalsym
+    bb_write_u32(out_buf, 0);          // iextdefsym
+    bb_write_u32(out_buf, nsyms);      // nextdefsym
+    bb_write_u32(out_buf, nsyms);      // iundefsym
+    bb_write_u32(out_buf, 0);          // nundefsym
+    let dsi: i64 = 0;
+    while dsi < 12 {
+        bb_write_u32(out_buf, 0);
+        dsi = dsi + 1;
+    }
+
     // LC_LOAD_DYLINKER
     bb_write_u32(out_buf, 14);         // 0x0e
     bb_write_u32(out_buf, cmd_dyld_size);
     bb_write_u32(out_buf, 12);         // name offset
     bb_write_fixed_str(out_buf, "/usr/lib/dyld", 20);
+
+    // LC_UUID
+    bb_write_u32(out_buf, 27);         // 0x1b
+    bb_write_u32(out_buf, cmd_uuid_size);
+    bb_write_u64(out_buf, 80846443212345678);
+    bb_write_u64(out_buf, 91827364512345678);
+
+    // LC_BUILD_VERSION
+    bb_write_u32(out_buf, 50);         // 0x32
+    bb_write_u32(out_buf, cmd_bld_size);
+    bb_write_u32(out_buf, 1);          // platform: 1 (macOS)
+    bb_write_u32(out_buf, 917504);     // minos: 14.0.0
+    bb_write_u32(out_buf, 917504);     // sdk: 14.0.0
+    bb_write_u32(out_buf, 0);          // ntools: 0
 
     // LC_MAIN
     bb_write_u32(out_buf, 2147483688); // 0x80000028
@@ -1356,31 +1446,9 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
     bb_write_u32(out_buf, cmd_dylib_size);
     bb_write_u32(out_buf, 24);         // offset
     bb_write_u32(out_buf, 2);          // timestamp
-    bb_write_u32(out_buf, 88866816);   // current_version: 0x054c0000
-    bb_write_u32(out_buf, 65536);      // compatibility_version: 0x00010000
+    bb_write_u32(out_buf, 65536);      // current_version: 1.0.0
+    bb_write_u32(out_buf, 65536);      // compatibility_version: 1.0.0
     bb_write_fixed_str(out_buf, "/usr/lib/libSystem.B.dylib", 32);
-
-    // LC_BUILD_VERSION
-    bb_write_u32(out_buf, 50);         // 0x32
-    bb_write_u32(out_buf, cmd_bld_size);
-    bb_write_u32(out_buf, 1);          // platform: 1 (macOS)
-    bb_write_u32(out_buf, 917504);     // minos: 14.0.0
-    bb_write_u32(out_buf, 917504);     // sdk: 14.0.0
-    bb_write_u32(out_buf, 0);          // ntools: 0
-
-    // LC_UUID
-    bb_write_u32(out_buf, 27);         // 0x1b
-    bb_write_u32(out_buf, cmd_uuid_size);
-    bb_write_u64(out_buf, 80846443212345678);
-    bb_write_u64(out_buf, 91827364512345678);
-
-    // LC_SYMTAB
-    bb_write_u32(out_buf, 2);          // cmd: 0x02 (LC_SYMTAB)
-    bb_write_u32(out_buf, cmd_symtab_size);
-    bb_write_u32(out_buf, sym_file_off);
-    bb_write_u32(out_buf, nsyms);
-    bb_write_u32(out_buf, str_file_off);
-    bb_write_u32(out_buf, str_size);
 
     // LC_CODE_SIGNATURE (final load command)
     bb_write_u32(out_buf, 29);         // cmd: 0x1d (LC_CODE_SIGNATURE)
@@ -1399,6 +1467,12 @@ fn macho_build_native_executable(ir_ctx: IRContext, cg: CodeGen, out_path: strin
         bb_write_zeros(out_buf, dwarf_file_off - out_buf.size);
         bb_write_bytes(out_buf, dwarf_buf.data, dwarf_buf.size);
     }
+
+    bb_write_zeros(out_buf, fixups_file_off - out_buf.size);
+    bb_write_bytes(out_buf, fixups_buf.data, fixups_buf.size);
+
+    bb_write_zeros(out_buf, exports_file_off - out_buf.size);
+    bb_write_bytes(out_buf, exports_buf.data, exports_buf.size);
 
     bb_write_zeros(out_buf, sym_file_off - out_buf.size);
     bb_write_bytes(out_buf, symtab_buf.data, symtab_buf.size);
