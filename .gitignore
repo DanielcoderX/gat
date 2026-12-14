@@ -11,3 +11,4 @@ tmp_*
 .gat/
 dist/
 output.exe
+*.log

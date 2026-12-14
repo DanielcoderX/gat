@@ -299,13 +299,11 @@ jobs:
             `gat` is a self-hosted, statically typed systems programming language featuring automatic reference counting (ARC), direct machine code emission, and 100% bitwise-reproducible self-hosting across Windows, Linux, and macOS.
 
             ## Highlights & Features in this Release
-            - **Native macOS Apple Silicon (ARM64) Support**: Direct Mach-O 64-bit object emission (`MH_OBJECT`, `CPU_TYPE_ARM64`), native Darwin syscall dispatch via `SVC #0x80`, and 100% bitwise-reproducible self-hosting on macOS.
-            - **100% Self-Hosting on Windows, Linux, and macOS**: Native bitwise-reproducible compiler bootstraps identically across Windows (PE32+), Linux (ELF64 x86-64 & ARM64), and macOS (Mach-O ARM64).
-            - **Zero-Dependency Direct Syscall Linux Target**: Emits static ELF64 executables utilizing direct Linux kernel syscalls (`mmap`, `nanosleep`, `open`, `read`, `write`, `fork`, `execve`, `clone`), requiring no libc or external linker on x86-64 and aarch64.
-            - **Direct Windows Native Target**: Direct PE executable emission using `KERNEL32.dll` dynamic imports without external toolchain dependencies.
-            - **Dual Memory Model**: Value `struct`s, ARC reference-counted `class`es with `deinit` destructors, non-owning `weak T` references, and unsafe `raw T` pointers.
-            - **Linear-Scan Register Allocation & Optimization**: Live-interval register allocator combined with constant folding, dead-code elimination (DCE), and ARC retain/release elision.
-            - **Package Management & Tooling**: Built-in `gat init`, `gat fetch` (Git dependency resolution), and Language Server Protocol (LSP 3.17) support for VS Code.
+            - **Native macOS Apple Silicon (ARM64) Support**: Direct Mach-O 64-bit `MH_EXECUTE` emission, native `LC_CODE_SIGNATURE` (pure-Gat SHA-256), `LC_DYLD_CHAINED_FIXUPS`/`LC_DYLD_EXPORTS_TRIE`/`LC_DYSYMTAB` (macOS 15 & 26), and DWARF `.debug_line`.
+            - **100% Self-Hosting Across 4 Backends**: Bitwise-reproducible self-hosting on Windows (PE32+), Linux (ELF64 x86-64 & ARM64), macOS (Mach-O ARM64), plus WASM 1.0 backend.
+            - **Language Ergonomics & Types**: IEEE-754 `f64`/`f32` floats, generic functions/methods, traits/interfaces, capturing closures, slices (`[]T`), `?` error propagation, and match guards/destructuring.
+            - **Async I/O & Pure-Gat TLS 1.3**: Real async/await (`kqueue`/`epoll`/`WSAPoll`) and pure-Gat TLS 1.3 (X25519 + ChaCha20-Poly1305 + X.509 Ed25519).
+            - **Zero-Node Tooling**: Pure-Gat LSP 3.17 server, interactive REPL, built-in `gat init` / `gat fetch`, and linear-scan register allocation + ARC elision.
 
             ## Checksums (SHA-256)
             See attached `SHA256SUMS.txt`.
