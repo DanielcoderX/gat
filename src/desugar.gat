@@ -3106,7 +3106,11 @@ fn desugar_lower_async_fn(prog: ASTNode, async_rets: DesugarSym, fn_decl: ASTNod
     let ft: ASTNode = nil;
     let f1 = desugar_new_node(AST_FIELD_DECL); f1.str_val = "__step_fn"; f1.type_name = "fn(raw i8)->i64";
     let f2 = desugar_new_node(AST_FIELD_DECL); f2.str_val = "__state"; f2.type_name = "i64";
-    let f3 = desugar_new_node(AST_FIELD_DECL); f3.str_val = "__result"; f3.type_name = "i64";
+    let res_field_type = "i64";
+    if str_len(b.ret_type) > 0 && !str_eq(b.ret_type, "void") && !str_eq(b.ret_type, "f64") && !str_eq(b.ret_type, "f32") {
+        res_field_type = b.ret_type;
+    }
+    let f3 = desugar_new_node(AST_FIELD_DECL); f3.str_val = "__result"; f3.type_name = res_field_type;
     let f4 = desugar_new_node(AST_FIELD_DECL); f4.str_val = "__wait_fd"; f4.type_name = "i64";
     let f5 = desugar_new_node(AST_FIELD_DECL); f5.str_val = "__wait_kind"; f5.type_name = "i64";
     f1.next = f2; f2.next = f3; f3.next = f4; f4.next = f5;
