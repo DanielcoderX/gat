@@ -1339,6 +1339,7 @@ fn cg_emit_net_windows(cg: CodeGen) {
     bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x50); bb_write_u8(cg.code, 72); // r10 = table[72] (closesocket)
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xF8);
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x63); bb_write_u8(cg.code, 0xC0); // movsxd rax, eax
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
 
     // 3. __gat_net_listen(rcx: fd, rdx: backlog) -> rax
@@ -1353,6 +1354,7 @@ fn cg_emit_net_windows(cg: CodeGen) {
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0xF8);
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xF0);
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x63); bb_write_u8(cg.code, 0xC0); // movsxd rax, eax
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
 
     // 4. __gat_net_accept(rcx: fd) -> rax
@@ -1384,6 +1386,7 @@ fn cg_emit_net_windows(cg: CodeGen) {
     bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xE8);
     bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC9); // r9 = 0
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x63); bb_write_u8(cg.code, 0xC0); // movsxd rax, eax
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
 
     // 6. __gat_net_recv(rcx: fd, rdx: buf, r8: max_len) -> rax
@@ -1401,6 +1404,7 @@ fn cg_emit_net_windows(cg: CodeGen) {
     bb_write_u8(cg.code, 0x4C); bb_write_u8(cg.code, 0x8B); bb_write_u8(cg.code, 0x45); bb_write_u8(cg.code, 0xE8);
     bb_write_u8(cg.code, 0x4D); bb_write_u8(cg.code, 0x31); bb_write_u8(cg.code, 0xC9); // r9 = 0
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x63); bb_write_u8(cg.code, 0xC0); // movsxd rax, eax
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
 
     // 7. __gat_net_connect(rcx: fd, rdx: ip_u32, r8: port) -> rax
@@ -1430,6 +1434,7 @@ fn cg_emit_net_windows(cg: CodeGen) {
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xD0); // rdx = [rbp-48]
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0xC0); bb_write_u32(cg.code, 16); // r8 = 16
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2); // call r10
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x63); bb_write_u8(cg.code, 0xC0); // movsxd rax, eax
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
 
     // 8. __gat_net_bind(rcx: fd, rdx: ip_u32, r8: port) -> rax
@@ -1457,6 +1462,7 @@ fn cg_emit_net_windows(cg: CodeGen) {
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x8D); bb_write_u8(cg.code, 0x55); bb_write_u8(cg.code, 0xD0);
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xC7); bb_write_u8(cg.code, 0xC0); bb_write_u32(cg.code, 16);
     bb_write_u8(cg.code, 0x41); bb_write_u8(cg.code, 0xFF); bb_write_u8(cg.code, 0xD2);
+    bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x63); bb_write_u8(cg.code, 0xC0); // movsxd rax, eax
     bb_write_u8(cg.code, 0x48); bb_write_u8(cg.code, 0x89); bb_write_u8(cg.code, 0xEC); bb_write_u8(cg.code, 0x5D); bb_write_u8(cg.code, 0xC3);
 
     // 9. __gat_event_poll_create() -> rax (1)
