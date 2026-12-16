@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v1.4.0] - 2026-12-16
+
+### Added
+- **Language v1.4.0**:
+  - **Module Visibility & Namespaced Imports**: `pub` visibility modifier on declarations and `import "path" as alias` namespaced module access.
+  - **Trait Bounds & Associated Types**: Generic trait bounds (`fn f<T: Display>`) and associated types (`type Item;`) in `trait` / `impl` blocks.
+  - **Exhaustive Match & Destructuring**: Compile-time exhaustiveness checks on `match` expressions plus nested and tuple destructuring patterns.
+  - **Unified `Option<T>` / `Result<T, E>`**: Standardized across `std/*` with full `?` error propagation.
+- **Stdlib & Runtime**:
+  - **Pure-Gat DNS & OS CA Store**: RFC 1035 DNS resolver (`std/dns.gat`) and automatic OS root CA discovery (`std/ca.gat`) for real-world HTTPS/TLS 1.3 (`std/tls.gat`) without manual CA configuration.
+  - **Unified Async I/O**: Cross-platform non-blocking async TCP reactor (`std/async.gat`) backed by `kqueue` (macOS), `epoll` (Linux), and `IOCP` + `WSAPoll` (Windows).
+  - **Generic Collections & JSON**: Generic `Vec<T>` (`std/vec.gat`), `HashMap<K, V>` (`std/map.gat`), UTF-8 `String` helpers (`std/str.gat`), and `f64`-capable `std/json.gat`.
+- **Compiler & Tooling**:
+  - **DWARF `.debug_info`**: Full variable and type debug metadata (`__debug_info`, `__debug_abbrev`, `__debug_str`) emitted into Mach-O (macOS) and ELF64 (Linux) binaries for `lldb`/`gdb` inspection.
+  - **CLI Tooling**: `gat test` (`*_test.gat` discovery + `--filter`), `gat fmt` (`--check` + multi-file string/comment-aware formatting), and `gat.lock` transitive dependency resolution + `gat verify` / `--locked`.
+  - **Pure-Gat LSP Enhancements**: Incremental document sync (`textDocumentSync: 2`), `prepareRename` / `rename` (`WorkspaceEdit`), and `semanticTokens/full`.
+
+### Fixed
+- **Win64 Async & Winsock2**: Retained ARC `Result`/`Option` payloads in `__AsyncFrame_<fn>.__result` and sign-extended 32-bit `int` returns (`movsxd rax, eax`) in Win64 Winsock2 wrappers.
+
+---
+
 ## [v1.3.0] - 2026-12-08
 
 ### Added
