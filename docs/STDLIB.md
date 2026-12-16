@@ -26,6 +26,11 @@ Comprehensive documentation of all built-in modules in the Gat Standard Library.
 11. [`std/crypto.gat` - Cryptography, Hashing & Base64](#11-stdcryptogat---cryptography-hashing--base64)
 12. [`std/event.gat` - Asynchronous Event Loop & Polling](#12-stdeventgat---asynchronous-event-loop--polling)
 13. [`std/tls.gat` - Transport Layer Security & HTTPS Client](#13-stdtlsgat---transport-layer-security--https-client)
+14. [`std/vec.gat` - Dynamic Arrays (`Vector` & Generic `Vec<T>`)](#14-stdvecgat---dynamic-arrays-vector--generic-vect)
+15. [`std/map.gat` - Hash Maps (`Map` & Generic `HashMap<K, V>`)](#15-stdmapgat---hash-maps-map--generic-hashmapk-v)
+16. [`std/dns.gat` - Pure-Gat RFC 1035 DNS Resolver](#16-stddnsgat---pure-gat-rfc-1035-dns-resolver)
+17. [`std/ca.gat` - OS Root CA Trust Store & X.509 Chain Verification](#17-stdcagat---os-root-ca-trust-store--x509-chain-verification)
+18. [`std/async.gat` - Unified Async TCP Reactor (`kqueue` / `epoll` / `IOCP`)](#18-stdasyncgat---unified-async-tcp-reactor-kqueue--epoll--iocp)
 
 ---
 
@@ -59,6 +64,15 @@ Returns the wrapped value if `Some`, panics and aborts process if `None`.
 
 #### `option_unwrap_or<T>(opt: Option<T>, default_val: T) -> T`
 Returns the wrapped value if `Some`, otherwise returns `default_val`.
+
+#### `option_map<T, U>(opt: Option<T>, f: fn(T) -> U) -> Option<U>`
+Maps `Option.Some(v)` via `f(v)` or preserves `Option.None`.
+
+#### `option_expect<T>(opt: Option<T>, msg: string) -> T`
+Unwraps `Option.Some(v)` or prints `msg` and exits with code 1.
+
+#### `option_and_then<T, U>(opt: Option<T>, f: fn(T) -> Option<U>) -> Option<U>`
+Chains fallible/optional computations on `Option.Some(v)`.
 
 ---
 
@@ -96,6 +110,18 @@ Unwraps the `Ok` value, or returns `default_val` on `Err`.
 #### `result_unwrap_err<T, E>(res: Result<T, E>) -> E`
 Unwraps the `Err` payload; panics if called on `Result.Ok`.
 
+#### `result_map<T, E, U>(res: Result<T, E>, f: fn(T) -> U) -> Result<U, E>`
+Transforms `Result.Ok(v)` via `f(v)` while preserving `Result.Err(e)`.
+
+#### `result_expect<T, E>(res: Result<T, E>, msg: string) -> T`
+Unwraps `Result.Ok(v)` or prints `msg` and exits with code 1.
+
+#### `result_map_err<T, E, F>(res: Result<T, E>, f: fn(E) -> F) -> Result<T, F>`
+Transforms `Result.Err(e)` via `f(e)` while preserving `Result.Ok(v)`.
+
+#### `result_and_then<T, E, U>(res: Result<T, E>, f: fn(T) -> Result<U, E>) -> Result<U, E>`
+Monadic bind across `Result<T, E>` computations.
+
 ---
 
 ## 3. `std/str.gat` - String, Formatted Output & StringBuilder
@@ -128,6 +154,12 @@ Returns `true` if `s` begins with `prefix`.
 #### `str_ends_with(s: string, suffix: string) -> bool`
 Returns `true` if `s` ends with `suffix`.
 
+#### `str_find(s: string, sub: string) -> i64` / `str_contains(s: string, sub: string) -> bool`
+Substring search returning 0-based byte offset (`-1` if missing) or boolean presence.
+
+#### `str_to_lower(s: string) -> string`
+Returns an ASCII-lowercased copy of `s`.
+
 ### StringBuilder
 
 #### `sb_new(capacity: i64) -> StringBuilder`
@@ -139,8 +171,24 @@ Appends string `s` to the builder buffer.
 #### `sb_append_char(sb: StringBuilder, ch: i64)`
 Appends ASCII character `ch` to the builder buffer.
 
+#### `sb_append_int(sb: StringBuilder, n: i64)`
+Formats and appends integer `n` to the builder buffer.
+
 #### `sb_to_string(sb: StringBuilder) -> string`
 Constructs and returns an immutable `string` from the buffer contents.
+
+#### `sb_clear(sb: StringBuilder)`
+Resets the builder length to 0 while keeping capacity.
+
+### UTF-8 Strings (`Utf8String`)
+
+* `utf8_seq_len(lead_byte: i64) -> i64` - Expected UTF-8 byte sequence length (`1..4`).
+* `utf8_is_valid(s: string) -> bool` - Validates UTF-8 encoding of `s`.
+* `utf8_char_count(s: string) -> i64` - Counts Unicode scalar codepoints.
+* `utf8_decode_at(s: string, byte_pos: i64) -> i64` - Decodes codepoint at byte offset.
+* `utf8_encode_char(cp: i64) -> string` - Encodes a Unicode codepoint into a UTF-8 `string`.
+* `utf8_slice_chars(s: string, start_char: i64, char_count: i64) -> string` - Codepoint-indexed substring slice.
+* `utf8_from(s: string) -> Utf8String` - Wraps `s` in `Utf8String` with `.is_valid()`, `.char_len()`, `.byte_len()`, `.slice(start, count)`, and `.as_str()`.
 
 ---
 
@@ -258,8 +306,14 @@ Manages a listening TCP server socket. Automatically invokes `net_close` on deal
 #### `tcp_connect(ip: string, port: i64) -> TcpStream`
 Connects to remote IPv4 host `ip` on `port`. Returns an owning `TcpStream` on success, or `nil` on failure.
 
+#### `tcp_connect_result(host: string, port: i64) -> Result<TcpStream, string>`
+`Result`-returning variant of `tcp_connect` designed for `?` error propagation.
+
 #### `tcp_listen(ip: string, port: i64) -> TcpListener`
 Binds to IPv4 host `ip` on `port` and starts listening for connections with a backlog queue of 128. If `ip` is `""` or `"0.0.0.0"`, binds to all interfaces (`INADDR_ANY`). Returns `TcpListener` on success, or `nil` on failure.
+
+#### `tcp_listen_result(ip: string, port: i64) -> Result<TcpListener, string>`
+`Result`-returning variant of `tcp_listen` designed for `?` error propagation.
 
 #### `tcp_accept(listener: TcpListener) -> TcpStream`
 Accepts the next incoming connection from `listener`. Returns a new `TcpStream` for bidirectional communication, or `nil` on error.
@@ -302,6 +356,7 @@ enum JsonValue {
     Null,
     Bool(bool),
     Number(i64),
+    Float(f64),
     String(string),
     Array(Vector<JsonValue>),
     Object(JsonObject)
@@ -313,6 +368,7 @@ enum JsonValue {
 * `json_null() -> JsonValue` - Returns JSON `null`.
 * `json_bool(b: bool) -> JsonValue` - Returns JSON boolean (`true` or `false`).
 * `json_number(n: i64) -> JsonValue` - Returns JSON integer/number.
+* `json_float(f: f64) -> JsonValue` - Returns JSON `f64` floating-point number.
 * `json_string(s: string) -> JsonValue` - Returns JSON string.
 * `json_array() -> JsonValue` - Returns a new empty JSON array.
 * `json_object() -> JsonValue` - Returns a new empty JSON key-value object.
@@ -327,6 +383,7 @@ enum JsonValue {
 * `json_is_object(v: JsonValue) -> bool`
 * `json_as_bool(v: JsonValue) -> bool`
 * `json_as_int(v: JsonValue) -> i64`
+* `json_as_f64(v: JsonValue) -> f64` (supports integer, decimal, and scientific-notation JSON numbers)
 * `json_as_string(v: JsonValue) -> string`
 * `json_as_array(v: JsonValue) -> Vector<JsonValue>`
 * `json_as_object(v: JsonValue) -> JsonObject`
@@ -618,7 +675,7 @@ let total = event_loop_run(loop);
 
 Import: `import "std/tls.gat";`
 
-Pure-Gat TLS 1.3 (RFC 8446) client implementation over TCP featuring X25519 key exchange, HKDF-SHA256 key schedule, ChaCha20-Poly1305 AEAD encryption/decryption, OS CSPRNG (`crypto_random_bytes`), SNI, and X.509 Ed25519 certificate + SAN/CN verification (`tls_connect_with_ca`), powering `std/http.gat` `https_get()`.
+Pure-Gat TLS 1.3 (RFC 8446) client implementation over TCP featuring X25519 key exchange, HKDF-SHA256 key schedule, ChaCha20-Poly1305 AEAD encryption/decryption, OS CSPRNG (`crypto_random_bytes`), SNI, automatic pure-Gat DNS resolution (`std/dns.gat`), OS root CA trust store verification (`std/ca.gat`), and explicit X.509 Ed25519 certificate + SAN/CN verification (`tls_connect_with_ca`), powering `std/http.gat` `https_get()`.
 
 ```gat
 import "std/tls.gat";
@@ -634,10 +691,86 @@ let reply = tls_recv(stream, 4096);
 tls_close(stream);
 ```
 
-* `tls_connect(host: string, port: i64) -> TlsStream` - Connects to remote host on specified port (default 443) and performs TLS ClientHello handshake.
+* `tls_connect(host: string, port: i64) -> TlsStream` - Resolves `host` via `std/dns.gat`, connects TCP, loads OS CA certificates via `std/ca.gat`, and completes TLS 1.3 handshake.
+* `tls_connect_result(host: string, port: i64) -> Result<TlsStream, string>` - `Result`-returning variant for `?` error propagation.
+* `tls_connect_with_ca(host: string, port: i64, ca_pubkey32: raw i8) -> TlsStream` - Connects and verifies against a pinned 32-byte Ed25519 CA public key.
 * `tls_send(stream: TlsStream, data: string) -> i64` - Frames data in a TLS Application Data record (ContentType 23) and transmits over socket.
 * `tls_recv(stream: TlsStream, max_len: i64) -> string` - Reads and decrypts/unwraps application data from TLS stream.
 * `tls_close(stream: TlsStream)` - Sends TLS CloseNotify alert and cleanly shuts down TCP socket.
 * `https_get(url: string) -> Result<HttpResponse, string>` - Convenience HTTP GET function with automatic TLS negotiation when URL scheme is `https://`.
+
+---
+
+## 14. `std/vec.gat` - Dynamic Arrays (`Vector` & Generic `Vec<T>`)
+
+Import: `import "std/vec.gat";`
+
+Provides both untyped `Vector` (`vec_new`, `vec_push`, `vec_get`, `vec_set`, `vec_pop`, `vec_remove_at`, `vec_len`, `vec_clear`) and generic type-safe `Vec<T>`:
+
+* `vec_with_capacity<T>(initial_cap: i64) -> Vec<T>` - Allocates a typed dynamic array.
+* `v.len() -> i64` / `v.capacity() -> i64`
+* `v.push(item: T)` - Appends `item`, growing capacity automatically.
+* `v.get(index: i64) -> Option<T>` - Bounds-checked element lookup.
+* `v.set(index: i64, val: T) -> bool` - Bounds-checked element update.
+* `v.pop() -> Option<T>` - Removes and returns the last element, or `Option.None`.
+* `v.clear()` - Resets length to 0.
+
+---
+
+## 15. `std/map.gat` - Hash Maps (`Map` & Generic `HashMap<K, V>`)
+
+Import: `import "std/map.gat";`
+
+Provides string-keyed `Map` (`map_new`, `map_put`, `map_get`, `map_has`, `map_len`, `map_remove`) and generic open-addressing/bucketed `HashMap<K, V>` with automatic rehashing:
+
+* `hashmap_new<K, V>(hash_fn: fn(K) -> i64, eq_fn: fn(K, K) -> bool) -> HashMap<K, V>`
+* `hashmap_str<V>() -> HashMap<string, V>` - Preconfigured string-keyed `HashMap`.
+* `hashmap_i64<V>() -> HashMap<i64, V>` - Preconfigured integer-keyed `HashMap`.
+* `hm.len() -> i64`
+* `hm.insert(key: K, val: V)`
+* `hm.get(key: K) -> Option<V>`
+* `hm.contains(key: K) -> bool`
+* `hm.remove(key: K) -> Option<V>`
+
+---
+
+## 16. `std/dns.gat` - Pure-Gat RFC 1035 DNS Resolver
+
+Import: `import "std/dns.gat";`
+
+Zero-libc UDP DNS A-record resolver reading `/etc/resolv.conf` (with public resolver fallback on Windows/unconfigured hosts):
+
+* `dns_resolve(host: string) -> Result<string, string>` - Resolves `host` (or passes through IPv4 literals) to a dotted-quad IPv4 string.
+* `dns_query_server(host: string, server_ip: string) -> Result<string, string>` - Queries a specific DNS server IP over UDP port 53.
+* `dns_is_ipv4_literal(host: string) -> bool` - Checks whether `host` is already an IPv4 address literal.
+
+---
+
+## 17. `std/ca.gat` - OS Root CA Trust Store & X.509 Chain Verification
+
+Import: `import "std/ca.gat";`
+
+Discovers and parses system PEM root CA bundles across Linux (`/etc/ssl/certs/ca-certificates.crt`, etc.), macOS (`/etc/ssl/cert.pem`), and Windows (`certutil`/system bundle paths) and verifies X.509 ECDSA P-256 (`SHA-256`), RSA (`PKCS#1 v1.5 SHA-256`), and Ed25519 certificate chains:
+
+* `ca_load_os_pem() -> string` - Loads raw PEM trust bundle from the host OS.
+* `ca_store_load_os() -> CaStore` - Parses OS root certificates into an in-memory `CaStore`.
+* `ca_store_verify_chain(store: CaStore, certs_buf: raw i8, offs: raw i64, lens: raw i64, n_certs: i64) -> bool` - Verifies a DER certificate chain against `store`.
+
+---
+
+## 18. `std/async.gat` - Unified Async TCP Reactor (`kqueue` / `epoll` / `IOCP`)
+
+Import: `import "std/async.gat";`
+
+High-level non-blocking async TCP client/server primitives powered by `AsyncReactor` (`kqueue` on macOS, `epoll` on Linux, `IOCP` + `WSAPoll` on Windows) and `async fn` / `await`:
+
+* `async_reactor_new() -> AsyncReactor` - Creates a platform-native async I/O reactor.
+* `async_reactor_post_wakeup(r: AsyncReactor, key: i64) -> bool` - Wakes the reactor loop (e.g. via `PostQueuedCompletionStatus` on Windows).
+* `async_tcp_listen(r: AsyncReactor, ip: string, port: i64) -> Result<AsyncTcpListener, string>`
+* `async fn async_tcp_accept(listener: AsyncTcpListener) -> Result<AsyncTcpStream, string>`
+* `async fn async_tcp_connect(r: AsyncReactor, host: string, port: i64) -> Result<AsyncTcpStream, string>`
+* `async fn async_tcp_write(stream: AsyncTcpStream, data: string) -> Result<i64, string>`
+* `async fn async_tcp_read(stream: AsyncTcpStream, max_bytes: i64) -> Result<string, string>`
+* `async_tcp_close(stream: AsyncTcpStream)` / `async_listener_close(listener: AsyncTcpListener)`
 
 

@@ -8,7 +8,7 @@ permalink: /LANGUAGE_SPEC.html
 
 # Gat Language Specification
 
-**Version:** 1.3.0  
+**Version:** 1.4.0  
 **Target:** Native 64-bit (Windows PE32+ x86-64, Linux ELF64 x86-64 & ARM64, macOS Mach-O Apple Silicon ARM64) & WebAssembly 1.0 (WASI)  
 **Memory Model:** Atomic Automatic Reference Counting (ARC)  
 **Stability Promise:** See [STABILITY.md](STABILITY.html) | [DIAGNOSTICS.md](DIAGNOSTICS.html)  
@@ -40,13 +40,18 @@ Identifiers start with an ASCII letter or underscore, followed by letters, digit
 `[a-zA-Z_][a-zA-Z0-9_]*`
 
 ### 2.2 Keywords
-`fn`, `let`, `if`, `else`, `while`, `for`, `in`, `return`, `match`, `struct`, `class`, `enum`, `trait`, `impl`, `dyn`, `async`, `await`, `as`, `weak`, `raw`, `deinit`, `import`, `new`, `nil`, `true`, `false`
+`fn`, `let`, `if`, `else`, `while`, `for`, `in`, `return`, `match`, `struct`, `class`, `enum`, `trait`, `impl`, `dyn`, `type`, `pub`, `async`, `await`, `as`, `weak`, `raw`, `deinit`, `import`, `new`, `nil`, `true`, `false`
 
 ### 2.3 Literals
 - **Integer**: Decimal literals (`42`, `0`, `1000000`). Stored as 64-bit signed integers (`i64`).
 - **Floating-Point**: IEEE 754 decimal literals (`3.14`, `0.5`, `-2.25`). Default to `f64` and narrow to `f32` when typed.
 - **Boolean**: `true`, `false`.
 - **String**: Enclosed in double quotes (`"hello\n"`). Supports escape sequences `\n`, `\r`, `\t`, `\\`, `\"`.
+- **Error Propagation (`?`)**: Unwraps `Option.Some(v)` / `Result.Ok(v)` or early-returns `Option.None` / `Result.Err(e)` from enclosing `Option`/`Result`-returning functions:
+  ```gat
+  let x = maybe_val?;
+  let stream = tcp_connect_result("127.0.0.1", 8080)?;
+  ```
 - **String Interpolation**: Expressions enclosed in `{}` within double quotes (`"count: {x + 1}"`).
 - **Slice Literals**: Bracketed comma-separated items (`[10, 20, 30]`) producing heap-backed first-class slices `[]T` (`Slice<T>` with `.ptr`, `.len`, `s[i]`, zero-copy sub-slicing `s[lo..hi]`, and `for x in s`).
 - **Closures**: `|x: i64| x + 1`, `|| { ... }`, and `fn(x: i64) -> i64 { ... }` with environment capture and mutable shared capture cells.
@@ -61,9 +66,11 @@ Identifiers start with an ASCII letter or underscore, followed by letters, digit
 
 ### 3.1 Primitive Types
 - `i64`: 64-bit signed integer.
+- `f64`, `f32`: IEEE 754 64-bit and 32-bit floating-point numbers (`as` casts supported).
 - `bool`: Boolean value (`true` or `false`).
-- `string`: Immutable reference-counted byte buffer.
+- `string`: Immutable reference-counted byte buffer (with UTF-8 helpers in `std/str.gat`).
 - `void`: Return type for procedures with no return value.
+- `[]T`: Heap-backed first-class slices (`Slice<T>` with `.ptr`, `.len`, indexing `s[i]`, sub-slicing `s[lo..hi]`, and `for x in s`).
 - `array`: Dynamic array of reference-counted elements.
 
 ### 3.2 Composite Types
@@ -210,15 +217,40 @@ enum Result<T, E> {
 }
 ```
 
-### 5.4 Modules & Namespaces (`import ... as ...`)
+### 5.4 Traits, Generic Bounds & Associated Types
+```gat
+trait Summarizable {
+    fn summary(self) -> i64;
+}
+
+trait Container {
+    type Item;
+    fn first(self) -> Self.Item;
+}
+
+struct BoundHolder<T: Summarizable> {
+    inner: T;
+}
+
+fn read_first<C: Container>(c: C) -> C.Item {
+    return c.first();
+}
+```
+Trait methods may provide default implementations, and `dyn Trait` enables dynamic dispatch.
+
+### 5.5 Modules, Visibility (`pub`) & Namespaces (`import ... as ...`)
 ```gat
 import "std/str.gat";                 // Spliced relative import
 import "pkg/math.gat" as math;        // Namespaced module import
 import "dep_json" as json;            // Cached dependency in .gat/deps/
 
+pub fn add(a: i64, b: i64) -> i64 { return a + b; }
+pub struct Point { x: i64; y: i64; }
+
 let res = math.add(1, 2);
 let pt = new math.Point { x: 10, y: 20 };
 ```
+In namespaced imports (`import "..." as alias;`), declarations without `pub` are module-private; `pub` exports `fn`, `struct`, `class`, `enum`, and `trait` symbols for qualified access (`alias.Symbol`).
 
 ---
 
@@ -262,17 +294,21 @@ if x > 10 {
   }
   ```
 
-### 6.4 Pattern Matching (`match`)
+### 6.4 Pattern Matching (`match`) & Exhaustiveness
 ```gat
 match opt {
-    Option::Some(v) => {
-        print("Value: {v}\n");
+    Option.Some(v) if v > 0 => {
+        print("Positive: {v}\n");
     }
-    Option::None => {
+    Option.Some(_) => {
+        print("Non-positive\n");
+    }
+    Option.None => {
         print("None\n");
     }
 }
 ```
+The typechecker verifies `match` arm exhaustiveness across enum variants (unless a wildcard `_` catch-all is present) and supports nested enum/tuple destructuring as well as `if` guards.
 
 ---
 
@@ -285,6 +321,11 @@ match opt {
 - **Instantiation**:
   ```gat
   let pt = new Point { x: 10, y: 20 };
+  ```
+- **Error Propagation (`?`)**: Unwraps `Option.Some(v)` / `Result.Ok(v)` or early-returns `Option.None` / `Result.Err(e)` from enclosing `Option`/`Result`-returning functions:
+  ```gat
+  let x = maybe_val?;
+  let stream = tcp_connect_result("127.0.0.1", 8080)?;
   ```
 - **String Interpolation**:
   ```gat
@@ -309,14 +350,16 @@ Imports are resolved transitively and deduplicated at compile-time.
 
 ```ebnf
 Program         ::= ( ImportDecl | TopLevelDecl )*
-ImportDecl      ::= 'import' StringLit ';'
-TopLevelDecl    ::= FnDecl | StructDecl | ClassDecl | EnumDecl
+ImportDecl      ::= 'import' StringLit [ 'as' Ident ] ';'
+TopLevelDecl    ::= [ 'pub' ] ( FnDecl | StructDecl | ClassDecl | EnumDecl | TraitDecl ) | ImplDecl
 
-FnDecl          ::= 'fn' Ident [ TypeParams ] '(' [ ParamList ] ')' [ '->' Type ] Block
+FnDecl          ::= [ 'async' ] 'fn' Ident [ TypeParams ] '(' [ ParamList ] ')' [ '->' Type ] Block
 StructDecl      ::= 'struct' Ident [ TypeParams ] '{' ( Ident ':' Type ';' )* '}'
 ClassDecl       ::= 'class' Ident [ TypeParams ] '{' ( Ident ':' Type ';' )* '}'
 EnumDecl        ::= 'enum' Ident [ TypeParams ] '{' ( EnumVariant ( ',' EnumVariant )* )? '}'
-EnumVariant     ::= Ident [ '(' Type ')' ]
+TraitDecl       ::= 'trait' Ident [ TypeParams ] '{' ( 'type' Ident ';' | FnSig ';' | FnDecl )* '}'
+ImplDecl        ::= 'impl' [ Ident 'for' ] Ident '{' ( 'type' Ident '=' Type ';' | FnDecl )* '}'
+EnumVariant     ::= Ident [ '(' TypeList ')' ]
 
 Block           ::= '{' Stmt* '}'
 Stmt            ::= LetStmt | IfStmt | WhileStmt | ForStmt | MatchStmt | ReturnStmt | ExprStmt
@@ -325,13 +368,14 @@ IfStmt          ::= 'if' Expr Block [ 'else' ( IfStmt | Block ) ]
 WhileStmt       ::= 'while' Expr Block
 ForStmt         ::= 'for' Ident 'in' ( Expr '..' Expr | Expr ) Block
 MatchStmt       ::= 'match' Expr '{' MatchArm* '}'
-MatchArm        ::= Ident '::' Ident [ '(' Ident ')' ] '=>' Block
+MatchArm        ::= Pattern [ 'if' Expr ] '=>' ( Block | Stmt )
 ReturnStmt      ::= 'return' [ Expr ] ';'
 ExprStmt        ::= Expr ';'
 
 Expr            ::= BinaryExpr
 BinaryExpr      ::= UnaryExpr ( BinaryOp UnaryExpr )*
-UnaryExpr       ::= ( '-' | '!' ) UnaryExpr | PrimaryExpr
-PrimaryExpr     ::= IntLit | StrLit | BoolLit | 'nil' | Ident | MemberExpr | CallExpr | NewExpr | '(' Expr ')'
+UnaryExpr       ::= ( '-' | '!' ) UnaryExpr | PostfixExpr
+PostfixExpr     ::= PrimaryExpr ( '?' | '[' Expr [ '..' Expr ] ']' )*
+PrimaryExpr     ::= IntLit | FloatLit | StrLit | BoolLit | 'nil' | Ident | MemberExpr | CallExpr | NewExpr | SliceLit | ClosureExpr | '(' Expr ')'
 NewExpr         ::= 'new' Ident [ TypeParams ] '{' ( Ident ':' Expr ( ',' Ident ':' Expr )* )? '}'
 ```

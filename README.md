@@ -17,14 +17,14 @@
 
 | Feature | Why It Matters |
 |---|---|
-| **Zero-Dependency Direct Syscalls** | On Linux, `gat` emits direct `syscall` (x86-64) or `svc #0` (ARM64) instructions (`sys_read`, `sys_write`, `sys_mmap`, `sys_clone` on x86-64, `sys_nanosleep`). **Zero libc, musl, or dynamic linker dependencies.** On macOS, emits native Mach-O 64-bit ARM64 objects with direct Darwin syscalls (`svc #0x80`). On Windows, it links directly to `kernel32.dll` with no C runtime (`MSVCRT`) requirement. |
-| **Dual Memory Model, Generics & Traits** | Choose between stack-allocated value types (`struct`, zero heap/refcount overhead) and heap-allocated reference types (`class`, managed via deterministic atomic ARC). Supports `f64`/`f32`, full monomorphization (generic structs, functions, nested generics, methods), traits with default methods & `dyn Trait`, slices (`[]T`), capturing closures, `?` error propagation, and match guards/destructuring. |
+| **Zero-Dependency Direct Syscalls** | On Linux, `gat` emits direct `syscall` (x86-64) or `svc #0` (ARM64) instructions (`sys_read`, `sys_write`, `sys_mmap`, `sys_clone` on x86-64 & ARM64, `sys_nanosleep`). **Zero libc, musl, or dynamic linker dependencies.** On macOS, emits native Mach-O 64-bit ARM64 executables/objects with direct Darwin syscalls (`svc #0x80`). On Windows, it links directly to `kernel32.dll` with no C runtime (`MSVCRT`) requirement. |
+| **Dual Memory Model, Generics & Traits** | Choose between stack-allocated value types (`struct`, zero heap/refcount overhead) and heap-allocated reference types (`class`, managed via deterministic atomic ARC). Supports `f64`/`f32`, full monomorphization (generic structs, functions, nested generics, methods), `pub` visibility, traits with default methods, bounds, associated types & `dyn Trait`, slices (`[]T`), capturing closures, `?` error propagation, and exhaustive `match` guards/destructuring. |
 | **Deterministic RAII Destructors** | `deinit` blocks execute the exact instant an object's reference count hits zero. No stop-the-world garbage collection pauses. |
 | **Cycle Breaking via `weak T`** | Native non-owning `weak T` references prevent reference cycles from leaking memory. |
-| **Resumable Async / Await & OS Event Loop** | `async fn` and `await` lower to resumable state-machine coroutines driven by native OS multiplexing (`kqueue` on macOS, `epoll` on Linux, `WSAPoll` on Windows) in `std/event.gat`. |
-| **Pure-Gat TLS 1.3 & HTTPS** | RFC 8446 TLS 1.3 (`X25519`, `ChaCha20-Poly1305`, `HKDF-SHA256`, Ed25519 X.509 verification, OS CSPRNG) and `https_get()` verified against OpenSSL 3.x with zero OpenSSL/C library linkage. |
+| **Resumable Async / Await & OS Event Loop** | `async fn` and `await` lower to resumable state-machine coroutines driven by native OS multiplexing (`kqueue` on macOS, `epoll` on Linux, `IOCP` + `WSAPoll` on Windows) in `std/event.gat` and `std/async.gat`. |
+| **Pure-Gat TLS 1.3, DNS & HTTPS** | RFC 8446 TLS 1.3 (`X25519`, `ChaCha20-Poly1305`, `HKDF-SHA256`, Ed25519/ECDSA/RSA X.509 verification, OS CSPRNG), pure-Gat RFC 1035 DNS (`std/dns.gat`), OS root CA store (`std/ca.gat`), and `https_get()` with zero OpenSSL/C library linkage. |
 | **SIMD Vector Intrinsics** | 128-bit SIMD intrinsics via `std/simd.gat` (`simd_add_i32`, `simd_mul_i32`, `simd_add_i64`, `simd_add_f32`, `simd_add_f64`) emitting ARM64 NEON and x86_64 SSE instructions directly. |
-| **Zero-Node Interactive REPL & LSP** | Pure-Gat interactive REPL (`gat repl`), full CLI driver (`gat run`, `gat build`, `gat check`, `gat lint`, `gat test`), package manager (`gat.mod`), and native LSP 3.17 server (`gat lsp`). |
+| **Zero-Node Interactive REPL & LSP** | Pure-Gat interactive REPL (`gat repl`), full CLI driver (`gat run`, `gat build`, `gat check`, `gat lint`, `gat test`, `gat fmt`, `gat verify`), DWARF `-g` `.debug_info`, `gat.lock` SHA-256 verification, and native LSP 3.17 server (`gat lsp` with incremental sync, rename, semantic tokens). |
 | **100% Bitwise Self-Hosting** | `src/compiler.gat` compiles itself across stages (`stage2 == stage3`) with **100% exact bitwise identity** across Windows, Linux, and macOS. |
 
 ---
@@ -106,7 +106,7 @@ Explore our beginner-friendly tutorial gallery in [`examples/showcase/`](example
     - Heap: `sys_mmap` and `sys_munmap`
     - File & Console I/O: `sys_read`, `sys_write`, `sys_open`, `sys_close`, `sys_stat`
     - Sockets & Networking: `sys_socket`, `sys_connect`, `sys_bind`, `sys_listen`, `sys_accept`, `sys_sendto`, `sys_recvfrom`
-    - Concurrency: `sys_clone` with native atomic CAS mutexes (Linux x86-64; ARM64 concurrency is experimental)
+    - Concurrency: `sys_clone` with native atomic CAS mutexes (Linux x86-64 & ARM64)
     - Lifecycle: `sys_exit_group`, `sys_getpid`, `sys_nanosleep`
   - Zero shared library dependencies (`ldd` reports "not a dynamic executable").
 

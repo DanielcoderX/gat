@@ -21,7 +21,7 @@ gat build main.gat -o main --target=macos-arm64
 ```
 
 ### Architecture & Format
-- **Format**: Mach-O 64-bit Relocatable Object (`MH_OBJECT`, `CPU_TYPE_ARM64`).
+- **Format**: Mach-O 64-bit Standalone Executable (`MH_EXECUTE`, `CPU_TYPE_ARM64`) or Relocatable Object (`MH_OBJECT` via `-o file.o`), with optional `-g` DWARF v4 debug sections (`.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_str`).
 - **ABI & Syscalls**: Darwin AArch64 ABI calling convention:
   - Register argument passing: `X0` through `X7`.
   - Direct kernel syscall invocation via `SVC #0x80`, syscall number in `X16`:
@@ -44,7 +44,7 @@ gat build main.gat -o main --target=linux-arm64
 ```
 
 ### Architecture & Format
-- **Format**: Executable and Linkable Format 64-bit (ELF64), static executable (`ET_EXEC`).
+- **Format**: Executable and Linkable Format 64-bit (ELF64), static executable (`ET_EXEC`), with optional `-g` DWARF v4 debug sections (`.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_str`).
 - **Zero Libc Dependency**: Emits direct `syscall` (x86-64) or `svc #0` (ARM64) kernel instructions:
 
 | Syscall Name | x86-64 (`rax`) | ARM64 (`x8`) | Purpose in Gat Runtime |

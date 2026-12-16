@@ -1,5 +1,5 @@
 title: "Gat Language"
-description: "A fast, self-hosted systems programming language targeting direct x86-64 machine code for Windows & Linux."
+description: "A fast, self-hosted systems programming language targeting native machine code for Windows, Linux (x86-64 & ARM64), macOS ARM64, and WebAssembly."
 remote_theme: "just-the-docs/just-the-docs"
 
 plugins:
@@ -11,7 +11,7 @@ baseurl: "/gat"
 # Repository and aux links
 aux_links:
   "GitHub Repository": "https://github.com/DanielcoderX/gat"
-  "Latest Release (v0.1.0)": "https://github.com/DanielcoderX/gat/releases/latest"
+  "Latest Release (v1.4.0)": "https://github.com/DanielcoderX/gat/releases/latest"
 
 # Color scheme & UI
 color_scheme: "dark"

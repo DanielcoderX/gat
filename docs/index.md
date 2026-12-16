@@ -37,7 +37,7 @@ Gat provides precise control over data placement:
 Unlike languages that require `glibc`, `musl`, or dynamic linkers, Gat's Linux backend emits raw `syscall` instructions directly for:
 - Memory allocation (`sys_mmap` / `sys_munmap`)
 - File and console I/O (`sys_read`, `sys_write`, `sys_open`, `sys_close`, `sys_stat`)
-- Multithreading (`sys_clone` on x86-64; ARM64 concurrency is experimental) and process lifecycle (`sys_exit_group`, `sys_getpid`, `sys_nanosleep`)
+- Multithreading (`sys_clone` on x86-64 and ARM64) and process lifecycle (`sys_exit_group`, `sys_exit`, `sys_wait4`, `sys_getpid`, `sys_nanosleep`)
 - Futex-backed or atomic CAS synchronization primitives
 - Sockets & TCP Networking (`sys_socket`, `sys_connect`, `sys_bind`, `sys_listen`, `sys_accept`, `sys_sendto`, `sys_recvfrom`)
 
@@ -50,10 +50,11 @@ Gat is 100% written in Gat (`src/compiler.gat`). Every build is validated via a 
 3. A bitwise comparison (`fc /b` or `cmp`) proves that `gatc-stage2` and `gatc-stage3` are **100% bitwise identical**, proving compiler determinism and self-hosting correctness on Windows, Linux, and macOS.
 
 ### 4. Zero-Friction Native Toolchain
-- **Built-in Package Manager**: `gat init`, `gat add`, `gat install` with lockfile verification (`gat.mod` & `gat.lock`).
-- **Language Server Protocol (LSP)**: Complete editor support with diagnostics, hover inspection, go-to-definition, and autocomplete.
-- **Cross-Platform Networking**: `std/net.gat` for TCP client/server streaming, high-level listeners, and automatic RAII socket lifecycles.
-- **Modern Optimizing Pipeline**: AST type inference, uniform word-sized generics erasure, dead-code elimination (DCE), SSA-inspired IR, constant folding, and linear-scan register allocation.
+- **Built-in Package Manager**: `gat init`, `gat fetch`, `gat verify`, and `--locked` builds with transitive `gat.lock` SHA-256 verification.
+- **Testing, Formatting & Linting**: Built-in `gat test [--filter=...]`, `gat fmt [--check]`, `gat lint`, and interactive `gat repl`.
+- **Language Server Protocol (LSP 3.17)**: Pure-Gat `gat lsp` with incremental sync, rename, semantic tokens, diagnostics, hover, go-to-definition, and autocomplete.
+- **Debug Info & Cross-Platform Networking**: `-g` DWARF v4 `.debug_line`/`.debug_info` emission (Mach-O & ELF64), pure-Gat TLS 1.3 + DNS (`std/tls.gat`, `std/dns.gat`, `std/ca.gat`), and unified async TCP (`std/async.gat` over `kqueue`/`epoll`/`IOCP`).
+- **Modern Optimizing Pipeline**: AST type inference, traits & associated types, exhaustive `match`, monomorphized generics, dead-code elimination (DCE), SSA-inspired IR, constant folding, and linear-scan register allocation.
 
 ---
 
@@ -61,10 +62,10 @@ Gat is 100% written in Gat (`src/compiler.gat`). Every build is validated via a 
 
 ### Download Pre-Built Binaries
 Grab the latest release archive from [GitHub Releases](https://github.com/DanielcoderX/gat/releases/latest):
-- **Windows x86-64**: `gat-v1.1.0-windows-x64.zip`
-- **Linux x86-64**: `gat-v1.1.0-linux-x64.tar.gz`
-- **Linux ARM64**: `gat-v1.1.0-linux-arm64.tar.gz`
-- **macOS ARM64**: `gat-v1.1.0-macos-arm64.tar.gz`
+- **Windows x86-64**: `gat-v1.4.0-windows-x64.zip`
+- **Linux x86-64**: `gat-v1.4.0-linux-x64.tar.gz`
+- **Linux ARM64**: `gat-v1.4.0-linux-arm64.tar.gz`
+- **macOS ARM64**: `gat-v1.4.0-macos-arm64.tar.gz`
 
 ### Run Your First Program
 ```powershell

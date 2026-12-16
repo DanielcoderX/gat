@@ -8,7 +8,7 @@ permalink: /STABILITY.html
 
 # Gat v1.0 Stability Promise & Versioning Policy
 
-**Version:** 1.0.0  
+**Version:** 1.4.0 (v1.x Series)  
 **Effective Date:** September 2026  
 **Status:** Active  
 
@@ -54,8 +54,8 @@ To earn this promise honestly, this document outlines the exact boundaries of wh
 | **Flat Imports** (`import "path.gat";`) | **Stable** | Transitive file resolution and deduplication are frozen. |
 | **Namespaced Imports** (`import "path.gat" as alias;`) | **Stable** | Symbol prefixing and collision isolation are frozen. |
 | **Package Dependency System** (`.gat/deps/`, `gat.mod`, `gat.lock`) | **Stable** | Manifest schema and dependency directory layout are frozen. |
-| **CLI Interface** (`gat run`, `gat build`, `gat check`, `gat explain`) | **Stable** | Core CLI flags (`-o`, `--target`, `--check`, `--explain`) are frozen. |
-| **LSP Protocol Support** (LSP 3.17) | **Stable** | Hover, definition, symbols, autocomplete, and diagnostics protocol interfaces are frozen. |
+| **CLI Interface** (`gat run`, `gat build`, `gat check`, `gat lint`, `gat test`, `gat fmt`, `gat verify`, `gat explain`, `gat repl`) | **Stable** | Core CLI commands and flags (`-o`, `--target`, `-g`, `--check`, `--filter`, `--locked`, `--explain`) are frozen. |
+| **LSP Protocol Support** (LSP 3.17) | **Stable** | Incremental sync, rename, semantic tokens, hover, definition, symbols, autocomplete, and diagnostics protocol interfaces are frozen. |
 
 ---
 
@@ -100,7 +100,9 @@ To earn this promise honestly, this document outlines the exact boundaries of wh
 - **`std/net.gat`**: Low-level TCP socket primitives (`socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `close`) and `TcpStream`/`TcpListener` abstractions.
 - **`std/simd.gat`**: 128-bit vector arithmetic intrinsics (`simd_add_i32`, `simd_mul_i32`, `simd_add_i64`) for ARM64 NEON and x86_64 SSE.
 - **`std/json.gat`**: Streaming JSON tokenizer, AST parser, and serializer.
-- **`std/http.gat`**: HTTP/1.1 client request parser, router, sequential server (`http_server_handle_one`), and response serializers.
+- **`std/http.gat`**: HTTP/1.1 client request parser, router, sequential server (`http_server_handle_one`), `https_get()`, and response serializers.
+- **`std/crypto.gat`**, **`std/tls.gat`**, **`std/dns.gat`**, **`std/ca.gat`**: Pure-Gat cryptography (SHA-256, HKDF-SHA256, X25519, ChaCha20-Poly1305, Ed25519), RFC 1035 DNS, OS root CA store, and TLS 1.3 client.
+- **`std/event.gat`** & **`std/async.gat`**: OS event-loop polling and unified non-blocking async TCP reactor (`kqueue` on macOS, `epoll` on Linux, `IOCP` + `WSAPoll` on Windows).
 
 ### Conditionally Stable Modules
 - **`std/thread.gat`** and **`std/sync.gat`**: **Stable on Windows x86-64, Linux x86-64, Linux ARM64, and macOS ARM64** (with retained `[E0006]` compile-time capture checks and atomic ARC).
