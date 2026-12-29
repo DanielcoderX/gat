@@ -1,0 +1,129 @@
+// ============================================================================
+// std/time.gat - Wall Clock, Monotonic Instant, Duration & UTC ISO-8601
+// ============================================================================
+import "std/str.gat";
+import "std/result.gat";
+
+struct Duration {
+    nanos: i64;
+}
+
+struct Instant {
+    mono_ns: i64;
+}
+
+struct DateTime {
+    year: i64;
+    month: i64;
+    day: i64;
+    hour: i64;
+    minute: i64;
+    second: i64;
+    millis: i64;
+}
+
+fn duration_from_nanos(ns: i64) -> Duration {
+    return new Duration { nanos: ns };
+}
+
+fn duration_from_ms(ms: i64) -> Duration {
+    return new Duration { nanos: ms * 1000000 };
+}
+
+fn duration_from_secs(s: i64) -> Duration {
+    return new Duration { nanos: s * 1000000000 };
+}
+
+fn duration_as_nanos(d: Duration) -> i64 { return d.nanos; }
+fn duration_as_ms(d: Duration) -> i64 { return d.nanos / 1000000; }
+fn duration_as_secs(d: Duration) -> i64 { return d.nanos / 1000000000; }
+
+fn instant_now() -> Instant {
+    return new Instant { mono_ns: time_mono_ns() };
+}
+
+fn instant_elapsed(start: Instant) -> Duration {
+    let now = time_mono_ns();
+    let diff = now - start.mono_ns;
+    if diff < 0 { diff = 0; }
+    return new Duration { nanos: diff };
+}
+
+fn time_pad2(n: i64) -> string {
+    if n < 10 { return str_concat("0", str_from_int(n)); }
+    return str_from_int(n);
+}
+
+fn time_pad4(n: i64) -> string {
+    let s = str_from_int(n);
+    while str_len(s) < 4 { s = str_concat("0", s); }
+    return s;
+}
+
+// Howard Hinnant civil-from-days algorithm (UTC)
+fn datetime_from_unix_ms(unix_ms: i64) -> DateTime {
+    let secs = unix_ms / 1000;
+    let ms = unix_ms % 1000;
+    if ms < 0 { ms = ms + 1000; secs = secs - 1; }
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    if rem < 0 { rem = rem + 86400; days = days - 1; }
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719468;
+    let era: i64 = 0;
+    if z >= 0 { era = z / 146097; } else { era = (z - 146096) / 146097; }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m: i64 = 0;
+    if mp < 10 { m = mp + 3; } else { m = mp - 9; }
+    if m <= 2 { y = y + 1; }
+
+    return new DateTime {
+        year: y, month: m, day: d,
+        hour: hour, minute: minute, second: second, millis: ms
+    };
+}
+
+fn datetime_now_utc() -> DateTime {
+    return datetime_from_unix_ms(time_now_ms());
+}
+
+fn datetime_format_iso8601(dt: DateTime) -> string {
+    let sb = sb_new(32);
+    sb_append(sb, time_pad4(dt.year));
+    sb_append(sb, "-");
+    sb_append(sb, time_pad2(dt.month));
+    sb_append(sb, "-");
+    sb_append(sb, time_pad2(dt.day));
+    sb_append(sb, "T");
+    sb_append(sb, time_pad2(dt.hour));
+    sb_append(sb, ":");
+    sb_append(sb, time_pad2(dt.minute));
+    sb_append(sb, ":");
+    sb_append(sb, time_pad2(dt.second));
+    sb_append(sb, "Z");
+    return sb_to_string(sb);
+}
+
+fn datetime_parse_iso8601(s: string) -> Result<DateTime, string> {
+    if str_len(s) < 19 {
+        return Result.Err("ISO-8601 string too short");
+    }
+    let y = str_parse_int(str_sub(s, 0, 4))?;
+    let mo = str_parse_int(str_sub(s, 5, 2))?;
+    let d = str_parse_int(str_sub(s, 8, 2))?;
+    let h = str_parse_int(str_sub(s, 11, 2))?;
+    let mi = str_parse_int(str_sub(s, 14, 2))?;
+    let se = str_parse_int(str_sub(s, 17, 2))?;
+    return Result.Ok(new DateTime {
+        year: y, month: mo, day: d,
+        hour: h, minute: mi, second: se, millis: 0
+    });
+}

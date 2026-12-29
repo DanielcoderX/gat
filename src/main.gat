@@ -134,6 +134,7 @@ fn main() -> i64 {
         let cg: CodeGen = cg_new_target(target_backend);
         cg.debug_info = is_debug;
         cg.source_file = src_path;
+        cg.has_ffi = ir_ctx.has_ffi;
         if is_aarch64 {
             cg_arm64_emit_runtime(cg);
         } else {

@@ -417,6 +417,10 @@ fn http_parse_response(raw_data: string) -> Result<HttpResponse, string> {
     if body_start < len {
         body = str_sub(raw_data, body_start, len - body_start);
     }
+    let te = str_to_lower(http_headers_get(headers, "Transfer-Encoding", ""));
+    if str_contains(te, "chunked") {
+        body = http_decode_chunked(body);
+    }
 
     return Result.Ok(new HttpResponse {
         status_code: status_code,
@@ -424,6 +428,47 @@ fn http_parse_response(raw_data: string) -> Result<HttpResponse, string> {
         headers: headers,
         body: body
     });
+}
+
+fn http_hex_val(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48; }
+    if ch >= 97 && ch <= 102 { return ch - 87; }
+    if ch >= 65 && ch <= 70 { return ch - 55; }
+    return 0 - 1;
+}
+
+fn http_decode_chunked(raw_body: string) -> string {
+    let blen = str_len(raw_body);
+    let sb = sb_new(blen);
+    let pos: i64 = 0;
+    let done = false;
+    while pos < blen && !done {
+        let eol = http_find_line_end(raw_body, pos);
+        if eol < 0 { done = true; }
+        else {
+            let line_len = eol - pos;
+            if line_len > 0 && str_char(raw_body, eol - 1) == 13 { line_len = line_len - 1; }
+            let csz: i64 = 0;
+            let k: i64 = 0;
+            let parsing_hex = true;
+            while k < line_len && parsing_hex {
+                let d = http_hex_val(str_char(raw_body, pos + k));
+                if d < 0 { parsing_hex = false; }
+                else { csz = csz * 16 + d; }
+                k = k + 1;
+            }
+            pos = eol + 1;
+            if csz <= 0 { done = true; }
+            else {
+                if pos + csz > blen { csz = blen - pos; }
+                sb_append(sb, str_sub(raw_body, pos, csz));
+                pos = pos + csz;
+                if pos < blen && str_char(raw_body, pos) == 13 { pos = pos + 1; }
+                if pos < blen && str_char(raw_body, pos) == 10 { pos = pos + 1; }
+            }
+        }
+    }
+    return sb_to_string(sb);
 }
 
 // ============================================================================
@@ -494,7 +539,13 @@ fn http_request(method: string, url: string, custom_headers: HttpHeaders, body: 
     let u: HttpUrl = result_unwrap(url_res);
 
     let req = http_request_new(method, u.path);
-    http_headers_set(req.headers, "Host", str_concat(u.host, str_concat(":", str_from_int(u.port))));
+    let is_def_port = (!u.is_tls && u.port == 80) || (u.is_tls && u.port == 443);
+    if is_def_port {
+        http_headers_set(req.headers, "Host", u.host);
+    } else {
+        http_headers_set(req.headers, "Host", str_concat(u.host, str_concat(":", str_from_int(u.port))));
+    }
+    http_headers_set(req.headers, "User-Agent", "gat-http/1.5");
     http_headers_set(req.headers, "Connection", "close");
 
     if custom_headers != nil {

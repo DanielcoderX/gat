@@ -2398,12 +2398,20 @@ fn bn_mul_mod(out: raw i64, a: raw i64, b: raw i64, m: raw i64, n: i64) {
     while i < n {
         let ai = a[i];
         if ai != 0 {
+            let a_lo = ai % 65536;
+            let a_hi = ai / 65536;
             let carry: i64 = 0;
             let j: i64 = 0;
             while j < n {
-                let cur = prod[i + j] + ai * b[j] + carry;
-                prod[i + j] = cur % 4294967296;
-                carry = cur / 4294967296;
+                let bj = b[j];
+                let b_lo = bj % 65536;
+                let b_hi = bj / 65536;
+                let p0 = a_lo * b_lo;
+                let p1 = a_lo * b_hi + a_hi * b_lo;
+                let p2 = a_hi * b_hi;
+                let lo = prod[i + j] + carry + p0 + (p1 % 65536) * 65536;
+                prod[i + j] = lo % 4294967296;
+                carry = (lo / 4294967296) + (p1 / 65536) + p2;
                 j = j + 1;
             }
             prod[i + n] = prod[i + n] + carry;
@@ -2752,4 +2760,102 @@ fn p256_verify(pub65: raw i8, hash32: raw i8, r32: raw i8, s32: raw i8) -> bool 
     free_mem(qx); free_mem(qy); free_mem(gx); free_mem(gy); free_mem(z);
     free_mem(w); free_mem(u1); free_mem(u2); free_mem(rx); free_mem(ry); free_mem(rz);
     return ok;
+}
+
+// ============================================================================
+// SHA-1 (RFC 3174 — strictly for RFC 6455 WebSocket Sec-WebSocket-Accept)
+// ============================================================================
+
+fn sha1_rotl32(x: i64, n: i64) -> i64 {
+    let p: i64 = 1;
+    let i: i64 = 0;
+    while i < n { p = p * 2; i = i + 1; }
+    let q: i64 = 4294967296 / p;
+    return ((x * p) % 4294967296) + (x / q);
+}
+
+fn sha1_raw(data: raw i8, len: i64, out20: raw i8) {
+    let h0: i64 = 1732584193;
+    let h1: i64 = 4023233417;
+    let h2: i64 = 2562383102;
+    let h3: i64 = 271733878;
+    let h4: i64 = 3285377520;
+
+    let padded_len = ((len + 9 + 63) / 64) * 64;
+    let buf: raw i8 = alloc_mem(padded_len);
+    let zi: i64 = 0;
+    while zi < padded_len { buf[zi] = 0; zi = zi + 1; }
+    if len > 0 { crypto_copy(buf, data, len); }
+    buf[len] = 0 - 128;
+    let bit_len = len * 8;
+    let bi: i64 = 0;
+    while bi < 8 {
+        let shift = (7 - bi) * 8;
+        let v = bit_len;
+        let s: i64 = 0;
+        while s < shift { v = v / 2; s = s + 1; }
+        buf[padded_len - 8 + bi] = v % 256;
+        bi = bi + 1;
+    }
+
+    let w: raw i64 = alloc_mem(80 * 8);
+    let off: i64 = 0;
+    while off < padded_len {
+        let i: i64 = 0;
+        while i < 16 {
+            let b0 = crypto_get_u8(buf, off + i * 4);
+            let b1 = crypto_get_u8(buf, off + i * 4 + 1);
+            let b2 = crypto_get_u8(buf, off + i * 4 + 2);
+            let b3 = crypto_get_u8(buf, off + i * 4 + 3);
+            w[i] = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3;
+            i = i + 1;
+        }
+        while i < 80 {
+            let x = crypto_xor32(crypto_xor32(w[i - 3], w[i - 8]), crypto_xor32(w[i - 14], w[i - 16]));
+            w[i] = sha1_rotl32(x, 1);
+            i = i + 1;
+        }
+        let a = h0; let b = h1; let c = h2; let d = h3; let e = h4;
+        let t: i64 = 0;
+        while t < 80 {
+            let f: i64 = 0;
+            let k: i64 = 0;
+            if t < 20 {
+                f = crypto_or32(crypto_and32(b, c), crypto_and32(crypto_not32(b), d));
+                k = 1518500249;
+            } else if t < 40 {
+                f = crypto_xor32(crypto_xor32(b, c), d);
+                k = 1859775393;
+            } else if t < 60 {
+                f = crypto_or32(crypto_or32(crypto_and32(b, c), crypto_and32(b, d)), crypto_and32(c, d));
+                k = 2400959708;
+            } else {
+                f = crypto_xor32(crypto_xor32(b, c), d);
+                k = 3395469782;
+            }
+            let tmp = (sha1_rotl32(a, 5) + f + e + k + w[t]) % 4294967296;
+            e = d; d = c; c = sha1_rotl32(b, 30); b = a; a = tmp;
+            t = t + 1;
+        }
+        h0 = (h0 + a) % 4294967296;
+        h1 = (h1 + b) % 4294967296;
+        h2 = (h2 + c) % 4294967296;
+        h3 = (h3 + d) % 4294967296;
+        h4 = (h4 + e) % 4294967296;
+        off = off + 64;
+    }
+    free_mem(w);
+    free_mem(buf);
+    let hs: raw i64 = alloc_mem(5 * 8);
+    hs[0] = h0; hs[1] = h1; hs[2] = h2; hs[3] = h3; hs[4] = h4;
+    let hi: i64 = 0;
+    while hi < 5 {
+        let v = hs[hi];
+        out20[hi * 4 + 0] = (v / 16777216) % 256;
+        out20[hi * 4 + 1] = (v / 65536) % 256;
+        out20[hi * 4 + 2] = (v / 256) % 256;
+        out20[hi * 4 + 3] = v % 256;
+        hi = hi + 1;
+    }
+    free_mem(hs);
 }

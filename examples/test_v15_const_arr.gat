@@ -1,0 +1,42 @@
+const BASE: i64 = 3;
+const SIZE: i64 = BASE * 2 + 2; // 8
+const FLAG: bool = SIZE == 8 && BASE > 0;
+const LABEL: string = "gat-" + "v1.5";
+
+fn sum_arr(a: [i64; SIZE]) -> i64 {
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < a.len {
+        total = total + a[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main() -> i64 {
+    let fails: i64 = 0;
+    if SIZE != 8 { fails = fails + 1; }
+    if !FLAG { fails = fails + 1; }
+    if !str_eq(LABEL, "gat-v1.5") { fails = fails + 1; }
+
+    let arr: [i64; SIZE] = [7; SIZE];
+    if arr.len != 8 { fails = fails + 1; }
+    arr[0] = 10;
+    arr[7] = 20;
+    // 10 + 6*7 + 20 = 72
+    if arr[0] != 10 || arr[3] != 7 || arr[7] != 20 { fails = fails + 1; }
+    if sum_arr(arr) != 72 { fails = fails + 1; }
+
+    let fsum: i64 = 0;
+    for x in arr {
+        fsum = fsum + x;
+    }
+    if fsum != 72 { fails = fails + 1; }
+
+    if fails == 0 {
+        print("V15 CONST ARR PASS\n");
+        return 0;
+    }
+    print("V15 CONST ARR FAIL: ", fails, "\n");
+    return 1;
+}

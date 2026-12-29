@@ -190,3 +190,70 @@ fn async_listener_close(listener: AsyncTcpListener) {
         listener.fd = 0 - 1;
     }
 }
+
+// ----------------------------------------------------------------------------
+// v1.5 Async Combinators: async_join2, async_select2, async_timeout
+// ----------------------------------------------------------------------------
+
+fn async_frame_poll(frame_ptr: raw i8) -> i64 {
+    if frame_ptr == nil { return 1; }
+    let hdr: AsyncTaskFrame = frame_ptr;
+    if hdr.__state == 0 - 1 { return 1; }
+    let sfn: fn(raw i8) -> i64 = hdr.__step_fn;
+    return sfn(frame_ptr);
+}
+
+fn async_frame_result(frame_ptr: raw i8) -> i64 {
+    if frame_ptr == nil { return 0; }
+    let hdr: AsyncTaskFrame = frame_ptr;
+    return hdr.__result;
+}
+
+fn async_join2(f1: raw i8, f2: raw i8) -> raw i64 {
+    let d1: i64 = 0;
+    let d2: i64 = 0;
+    while d1 == 0 || d2 == 0 {
+        if d1 == 0 {
+            if async_frame_poll(f1) != 0 { d1 = 1; }
+        }
+        if d2 == 0 {
+            if async_frame_poll(f2) != 0 { d2 = 1; }
+        }
+    }
+    let out: raw i64 = alloc_mem(16);
+    out[0] = async_frame_result(f1);
+    out[1] = async_frame_result(f2);
+    return out;
+}
+
+fn async_select2(f1: raw i8, f2: raw i8) -> raw i64 {
+    let out: raw i64 = alloc_mem(16);
+    while true {
+        if async_frame_poll(f1) != 0 {
+            out[0] = 0;
+            out[1] = async_frame_result(f1);
+            return out;
+        }
+        if async_frame_poll(f2) != 0 {
+            out[0] = 1;
+            out[1] = async_frame_result(f2);
+            return out;
+        }
+    }
+    out[0] = 0 - 1;
+    out[1] = 0;
+    return out;
+}
+
+fn async_timeout(f: raw i8, timeout_ms: i64) -> Option<i64> {
+    let deadline_ns = time_mono_ns() + timeout_ms * 1000000;
+    while true {
+        if async_frame_poll(f) != 0 {
+            return Option.Some(async_frame_result(f));
+        }
+        if time_mono_ns() >= deadline_ns {
+            return Option.None;
+        }
+    }
+    return Option.None;
+}

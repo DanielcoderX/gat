@@ -1,0 +1,187 @@
+// ============================================================================
+// std/ws.gat - RFC 6455 WebSocket Client & Server
+// ============================================================================
+import "std/str.gat";
+import "std/net.gat";
+import "std/crypto.gat";
+import "std/result.gat";
+
+class WsFrame {
+    opcode: i64; // 1=text, 2=binary, 8=close, 9=ping, 10=pong
+    fin: bool;
+    payload: string;
+}
+
+class WsConn {
+    tcp: TcpStream;
+    is_client: bool;
+    closed: bool;
+}
+
+fn ws_compute_accept_key(client_key: string) -> string {
+    let combined = str_concat(client_key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let clen = str_len(combined);
+    let in_buf: raw i8 = alloc_mem(clen + 1);
+    let i: i64 = 0;
+    while i < clen { in_buf[i] = str_char(combined, i); i = i + 1; }
+    let digest: raw i8 = alloc_mem(20);
+    sha1_raw(in_buf, clen, digest);
+    free_mem(in_buf);
+    // Base64 encode 20 bytes -> 28 chars
+    let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let sb = sb_new(32);
+    let k: i64 = 0;
+    while k < 20 {
+        let b0 = crypto_get_u8(digest, k);
+        let b1: i64 = 0;
+        let b2: i64 = 0;
+        if k + 1 < 20 { b1 = crypto_get_u8(digest, k + 1); }
+        if k + 2 < 20 { b2 = crypto_get_u8(digest, k + 2); }
+        let triple = b0 * 65536 + b1 * 256 + b2;
+        sb_append_char(sb, str_char(tbl, (triple / 262144) % 64));
+        sb_append_char(sb, str_char(tbl, (triple / 4096) % 64));
+        if k + 1 < 20 { sb_append_char(sb, str_char(tbl, (triple / 64) % 64)); } else { sb_append(sb, "="); }
+        if k + 2 < 20 { sb_append_char(sb, str_char(tbl, triple % 64)); } else { sb_append(sb, "="); }
+        k = k + 3;
+    }
+    free_mem(digest);
+    return sb_to_string(sb);
+}
+
+fn ws_connect(host: string, port: i64, path: string) -> Result<WsConn, string> {
+    let tcp = tcp_connect(host, port);
+    if tcp == nil { return Result.Err("ws_connect: TCP connection failed"); }
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let expected = ws_compute_accept_key(key);
+    let req = str_concat("GET ", str_concat(path, " HTTP/1.1\r\nHost: "));
+    req = str_concat(req, str_concat(host, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "));
+    req = str_concat(req, str_concat(key, "\r\nSec-WebSocket-Version: 13\r\n\r\n"));
+    if tcp_send(tcp, req) <= 0 { tcp_close(tcp); return Result.Err("ws_connect: send handshake failed"); }
+    let resp = tcp_recv(tcp, 4096);
+    if !str_contains(resp, "101") || !str_contains(resp, expected) {
+        tcp_close(tcp);
+        return Result.Err("ws_connect: invalid 101 handshake");
+    }
+    return Result.Ok(new WsConn { tcp: tcp, is_client: true, closed: false });
+}
+
+fn ws_accept(tcp: TcpStream) -> Result<WsConn, string> {
+    if tcp == nil { return Result.Err("ws_accept: nil stream"); }
+    let req = tcp_recv(tcp, 4096);
+    let kidx = str_find(req, "Sec-WebSocket-Key:");
+    if kidx < 0 { return Result.Err("ws_accept: missing Sec-WebSocket-Key"); }
+    let start = kidx + 18;
+    let rlen = str_len(req);
+    while start < rlen && str_char(req, start) == 32 { start = start + 1; }
+    let end = start;
+    while end < rlen && str_char(req, end) != 13 && str_char(req, end) != 10 { end = end + 1; }
+    let ckey = str_sub(req, start, end - start);
+    let accept = ws_compute_accept_key(ckey);
+    let resp = str_concat("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+               str_concat(accept, "\r\n\r\n"));
+    tcp_send(tcp, resp);
+    return Result.Ok(new WsConn { tcp: tcp, is_client: false, closed: false });
+}
+
+fn ws_send_frame(conn: WsConn, opcode: i64, payload: string) -> i64 {
+    let plen = str_len(payload);
+    let hdr_sz: i64 = 2;
+    if plen >= 126 && plen < 65536 { hdr_sz = 4; }
+    else if plen >= 65536 { hdr_sz = 10; }
+    let mask_sz: i64 = 0;
+    if conn.is_client { mask_sz = 4; }
+    let total = hdr_sz + mask_sz + plen;
+    let buf: raw i8 = alloc_mem(total + 4);
+    buf[0] = (128 + (opcode % 16)) - 256; // FIN=1 | opcode
+    let mask_bit: i64 = 0;
+    if conn.is_client { mask_bit = 128; }
+    let off: i64 = 2;
+    if plen < 126 {
+        buf[1] = mask_bit + plen;
+    } else if plen < 65536 {
+        buf[1] = mask_bit + 126;
+        buf[2] = (plen / 256) % 256;
+        buf[3] = plen % 256;
+        off = 4;
+    } else {
+        buf[1] = mask_bit + 127;
+        let k: i64 = 0;
+        while k < 4 { buf[2 + k] = 0; k = k + 1; }
+        buf[6] = (plen / 16777216) % 256;
+        buf[7] = (plen / 65536) % 256;
+        buf[8] = (plen / 256) % 256;
+        buf[9] = plen % 256;
+        off = 10;
+    }
+    let mkey: raw i8 = alloc_mem(4);
+    if conn.is_client {
+        crypto_random_bytes(mkey, 4);
+        let m: i64 = 0;
+        while m < 4 { buf[off + m] = mkey[m]; m = m + 1; }
+        off = off + 4;
+    }
+    let i: i64 = 0;
+    while i < plen {
+        let ch = str_char(payload, i);
+        if conn.is_client {
+            let mk = crypto_get_u8(mkey, i % 4);
+            ch = crypto_xor32(ch, mk);
+        }
+        buf[off + i] = ch;
+        i = i + 1;
+    }
+    free_mem(mkey);
+    let sent = net_send(conn.tcp.fd, buf, total);
+    free_mem(buf);
+    return sent;
+}
+
+fn ws_send_text(conn: WsConn, text: string) -> i64 {
+    return ws_send_frame(conn, 1, text);
+}
+
+fn ws_recv_frame(conn: WsConn) -> Result<WsFrame, string> {
+    let hdr: raw i8 = alloc_mem(16);
+    let n = net_recv(conn.tcp.fd, hdr, 2);
+    if n < 2 { free_mem(hdr); return Result.Err("ws_recv: EOF"); }
+    let b0 = crypto_get_u8(hdr, 0);
+    let b1 = crypto_get_u8(hdr, 1);
+    let fin = (b0 / 128) != 0;
+    let opcode = b0 % 16;
+    let masked = (b1 / 128) != 0;
+    let plen = b1 % 128;
+    if plen == 126 {
+        net_recv(conn.tcp.fd, hdr, 2);
+        plen = crypto_get_u8(hdr, 0) * 256 + crypto_get_u8(hdr, 1);
+    } else if plen == 127 {
+        net_recv(conn.tcp.fd, hdr, 8);
+        plen = crypto_get_u8(hdr, 4) * 16777216 + crypto_get_u8(hdr, 5) * 65536 +
+               crypto_get_u8(hdr, 6) * 256 + crypto_get_u8(hdr, 7);
+    }
+    let mkey: raw i8 = alloc_mem(4);
+    if masked { net_recv(conn.tcp.fd, mkey, 4); }
+    let pbuf: raw i8 = alloc_mem(plen + 1);
+    let got: i64 = 0;
+    while got < plen {
+        let r = net_recv(conn.tcp.fd, pbuf + got, plen - got);
+        if r <= 0 { got = plen; } else { got = got + r; }
+    }
+    let sb = sb_new(plen + 1);
+    let i: i64 = 0;
+    while i < plen {
+        let b = crypto_get_u8(pbuf, i);
+        if masked { b = crypto_xor32(b, crypto_get_u8(mkey, i % 4)); }
+        sb_append_char(sb, b);
+        i = i + 1;
+    }
+    free_mem(hdr); free_mem(mkey); free_mem(pbuf);
+    return Result.Ok(new WsFrame { opcode: opcode, fin: fin, payload: sb_to_string(sb) });
+}
+
+fn ws_close(conn: WsConn) {
+    if !conn.closed {
+        ws_send_frame(conn, 8, "");
+        tcp_close(conn.tcp);
+        conn.closed = true;
+    }
+}

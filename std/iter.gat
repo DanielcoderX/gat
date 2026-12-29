@@ -1,0 +1,58 @@
+// ============================================================================
+// std/iter.gat - Iterator Trait & Core Iterators
+// ============================================================================
+
+import "std/option.gat";
+import "std/vec.gat";
+
+trait Iterator {
+    type Item;
+    fn next(self) -> Option<Self.Item>;
+}
+
+class RangeIter {
+    cur: i64;
+    end: i64;
+    step: i64;
+}
+
+impl Iterator for RangeIter {
+    type Item = i64;
+    fn next(self) -> Option<Self.Item> {
+        if self.step > 0 && self.cur < self.end {
+            let v = self.cur;
+            self.cur = self.cur + self.step;
+            return Option.Some(v);
+        }
+        if self.step < 0 && self.cur > self.end {
+            let v = self.cur;
+            self.cur = self.cur + self.step;
+            return Option.Some(v);
+        }
+        return Option.None;
+    }
+}
+
+fn iter_range(start: i64, end: i64) -> RangeIter {
+    return new RangeIter { cur: start, end: end, step: 1 };
+}
+
+fn iter_range_step(start: i64, end: i64, step: i64) -> RangeIter {
+    return new RangeIter { cur: start, end: end, step: step };
+}
+
+fn iter_sum_i64(it: RangeIter) -> i64 {
+    let total: i64 = 0;
+    for x in it {
+        total = total + x;
+    }
+    return total;
+}
+
+fn iter_count_i64(it: RangeIter) -> i64 {
+    let n: i64 = 0;
+    for x in it {
+        n = n + 1;
+    }
+    return n;
+}

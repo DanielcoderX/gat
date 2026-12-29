@@ -51,9 +51,54 @@ fn pe_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool
         i = i + 1;
     }
 
-    // Import Directory Descriptor
+    // Extra Win64 FFI imports (extern "C" [lib "foo.dll"])
+    let ext_ffi_cnt: i64 = 0;
+    let ext_ffi_head: FFIImport = nil;
+    let ext_ffi_tail: FFIImport = nil;
+    if ir_ctx.has_ffi != 0 {
+        let fc = ir_ctx.ffi_imports_head;
+        while fc != nil {
+            if !str_eq(fc.sym_name, "dlopen") && !str_eq(fc.sym_name, "dlsym") && !str_eq(fc.sym_name, "dlclose") {
+                let dll = fc.lib_name;
+                if str_len(dll) == 0 { dll = "KERNEL32.dll"; }
+                let copy_f = new FFIImport { sym_name: fc.sym_name, lib_name: dll, next: nil };
+                if ext_ffi_head == nil { ext_ffi_head = copy_f; ext_ffi_tail = copy_f; }
+                else { ext_ffi_tail.next = copy_f; ext_ffi_tail = copy_f; }
+                ext_ffi_cnt = ext_ffi_cnt + 1;
+            }
+            fc = fc.next;
+        }
+    }
+
+    // Import Directory Descriptors: 1 for KERNEL32.dll + ext_ffi_cnt (one per extern sym/dll) + 1 null terminator
     let import_dir_offset = rdata.size;
-    bb_write_zeros(rdata, 40);
+    let import_dir_size = (2 + ext_ffi_cnt) * 20;
+    bb_write_zeros(rdata, import_dir_size);
+
+    let ext_iat_offs: raw i64 = alloc_mem((ext_ffi_cnt + 1) * 8);
+    let ext_ilt_offs: raw i64 = alloc_mem((ext_ffi_cnt + 1) * 8);
+    let ext_dll_offs: raw i64 = alloc_mem((ext_ffi_cnt + 1) * 8);
+    let ext_hn_offs: raw i64 = alloc_mem((ext_ffi_cnt + 1) * 8);
+    if ext_ffi_cnt > 0 {
+        let fc = ext_ffi_head;
+        let ei: i64 = 0;
+        while fc != nil {
+            bb_align_up(rdata, 8);
+            ext_iat_offs[ei] = rdata.size;
+            bb_write_u64(rdata, 0); bb_write_u64(rdata, 0);
+            ext_ilt_offs[ei] = rdata.size;
+            bb_write_u64(rdata, 0); bb_write_u64(rdata, 0);
+            ext_dll_offs[ei] = rdata.size;
+            bb_write_str(rdata, fc.lib_name); bb_write_u8(rdata, 0);
+            bb_align_up(rdata, 2);
+            ext_hn_offs[ei] = rdata.size;
+            bb_write_u16(rdata, 0);
+            bb_write_str(rdata, fc.sym_name); bb_write_u8(rdata, 0);
+            bb_align_up(rdata, 2);
+            ei = ei + 1;
+            fc = fc.next;
+        }
+    }
 
     // DLL name string
     let dll_name_offset = rdata.size;
@@ -78,12 +123,51 @@ fn pe_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool
         i = i + 1;
     }
 
+    let has_debug = cg.debug_info != 0;
+    let cv_off: i64 = 0;
+    let cv_len: i64 = 0;
+    let debug_dir_off: i64 = 0;
+    let pdb_timestamp: i64 = 0;
+    let pdb_guid: ByteBuffer = nil;
+    let pdb_path = "";
+    if has_debug {
+        pdb_timestamp = 1734350000;
+        pdb_guid = pdb_compute_guid16(cg, cg.source_file);
+        // Strip .exe if present and append .pdb
+        let olen = str_len(out_path);
+        if olen > 4 && str_eq(str_sub(out_path, olen - 4, 4), ".exe") {
+            pdb_path = str_concat(str_sub(out_path, 0, olen - 4), ".pdb");
+        } else {
+            pdb_path = str_concat(out_path, ".pdb");
+        }
+        bb_align_up(rdata, 4);
+        cv_off = rdata.size;
+        bb_write_str(rdata, "RSDS");
+        bb_write_bytes(rdata, pdb_guid.data, 16);
+        bb_write_u32(rdata, 1); // Age
+        bb_write_str(rdata, pdb_path); bb_write_u8(rdata, 0);
+        cv_len = rdata.size - cv_off;
+        bb_align_up(rdata, 4);
+        debug_dir_off = rdata.size;
+        bb_write_zeros(rdata, 28); // IMAGE_DEBUG_DIRECTORY placeholder
+    }
+
     let header_size = 0x400;
     let text_rva = sec_align;
     let text_raw_size = align_val(cg.code.size, file_align);
     let text_size = align_val(cg.code.size, sec_align);
 
     let rdata_rva = text_rva + text_size;
+    if has_debug {
+        // Patch 28-byte IMAGE_DEBUG_DIRECTORY
+        bb_patch_u32(rdata, debug_dir_off + 0, 0);               // Characteristics
+        bb_patch_u32(rdata, debug_dir_off + 4, pdb_timestamp);   // TimeDateStamp
+        bb_patch_u32(rdata, debug_dir_off + 8, 0);               // Major/MinorVersion
+        bb_patch_u32(rdata, debug_dir_off + 12, 2);              // Type = IMAGE_DEBUG_TYPE_CODEVIEW
+        bb_patch_u32(rdata, debug_dir_off + 16, cv_len);         // SizeOfData
+        bb_patch_u32(rdata, debug_dir_off + 20, rdata_rva + cv_off); // AddressOfRawData
+        bb_patch_u32(rdata, debug_dir_off + 24, header_size + text_raw_size + cv_off); // PointerToRawData
+    }
     let rdata_raw_size = align_val(rdata.size, file_align);
     let rdata_size = align_val(rdata.size, sec_align);
 
@@ -136,6 +220,21 @@ fn pe_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool
     p_desc[import_dir_offset + 18] = d_iat / 65536;
     p_desc[import_dir_offset + 19] = (d_iat / 65536) / 256;
 
+    // Patch extra FFI Import Descriptors + ILT/IAT
+    if ext_ffi_cnt > 0 {
+        let ei: i64 = 0;
+        while ei < ext_ffi_cnt {
+            let hn_rva = rdata_rva + ext_hn_offs[ei];
+            bb_patch_u32(rdata, ext_iat_offs[ei], hn_rva);
+            bb_patch_u32(rdata, ext_ilt_offs[ei], hn_rva);
+            let desc_off = import_dir_offset + (1 + ei) * 20;
+            bb_patch_u32(rdata, desc_off + 0, rdata_rva + ext_ilt_offs[ei]);
+            bb_patch_u32(rdata, desc_off + 12, rdata_rva + ext_dll_offs[ei]);
+            bb_patch_u32(rdata, desc_off + 16, rdata_rva + ext_iat_offs[ei]);
+            ei = ei + 1;
+        }
+    }
+
     // Resolve Relocations
     let rel = cg.relocs_head;
     while rel != nil {
@@ -151,6 +250,17 @@ fn pe_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool
                 target_rva = rdata_rva + rdata_str_empty_off;
             } else if str_eq(rel.sym, "_gat_net_state") {
                 target_rva = rdata_rva + rdata_net_state_off;
+            } else if str_starts_with_prefix(rel.sym, "__gat_got_") {
+                let want_sym = str_sub(rel.sym, 10, str_len(rel.sym) - 10);
+                let fc = ext_ffi_head;
+                let ei: i64 = 0;
+                while fc != nil {
+                    if str_eq(fc.sym_name, want_sym) {
+                        target_rva = rdata_rva + ext_iat_offs[ei];
+                    }
+                    ei = ei + 1;
+                    fc = fc.next;
+                }
             } else {
                 let sym_cur = cg.syms_head;
                 let found: i64 = 0;
@@ -247,7 +357,7 @@ fn pe_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool
     // COFF Header (20 bytes)
     bb_write_u16(out_buf, 0x8664); // AMD64
     bb_write_u16(out_buf, 2);      // 2 sections
-    bb_write_u32(out_buf, 0);
+    bb_write_u32(out_buf, pdb_timestamp);
     bb_write_u32(out_buf, 0);
     bb_write_u32(out_buf, 0);
     bb_write_u16(out_buf, 0xF0);
@@ -285,10 +395,15 @@ fn pe_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool
     // Data Directories
     bb_write_u64(out_buf, 0); // Export
     bb_write_u32(out_buf, rdata_rva + import_dir_offset); // Import
-    bb_write_u32(out_buf, 40);
+    bb_write_u32(out_buf, import_dir_size);
     let dir_idx = 2;
     while dir_idx < 12 {
-        bb_write_u64(out_buf, 0);
+        if dir_idx == 6 && has_debug {
+            bb_write_u32(out_buf, rdata_rva + debug_dir_off);
+            bb_write_u32(out_buf, 28);
+        } else {
+            bb_write_u64(out_buf, 0);
+        }
         dir_idx = dir_idx + 1;
     }
     bb_write_u32(out_buf, rdata_rva + iat_start); // IAT
@@ -333,6 +448,9 @@ fn pe_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> bool
     }
 
     let written = write_file(out_path, out_buf.data, out_buf.size);
+    if has_debug && written > 0 {
+        pdb_build_file(pdb_path, cg, ir_ctx, pdb_guid, pdb_timestamp, rdata.size);
+    }
     if written > 0 {
         return true;
     }

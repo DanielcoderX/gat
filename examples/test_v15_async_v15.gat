@@ -1,0 +1,55 @@
+import "std/async.gat";
+import "std/option.gat";
+
+class Worker {
+    base: i64;
+}
+
+impl Worker {
+    async fn compute(self, x: i64) -> i64 {
+        return self.base + x * 2;
+    }
+}
+
+async fn double_val(v: i64) -> i64 {
+    return v * 2;
+}
+
+async fn add_val(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+fn main() -> i64 {
+    let fails: i64 = 0;
+
+    // 1. async method on impl
+    let w = new Worker { base: 10 };
+    let r_m = await w.compute(6);
+    if r_m != 22 { fails = fails + 1; }
+
+    // 2. async_join2
+    let f1: raw i8 = double_val(21);
+    let f2: raw i8 = add_val(15, 27);
+    let jres = async_join2(f1, f2);
+    if jres[0] != 42 || jres[1] != 42 { fails = fails + 1; }
+    free_mem(jres);
+
+    // 3. async_select2
+    let s1: raw i8 = double_val(50);
+    let s2: raw i8 = add_val(1, 2);
+    let sres = async_select2(s1, s2);
+    if sres[0] != 0 || sres[1] != 100 { fails = fails + 1; }
+    free_mem(sres);
+
+    // 4. async_timeout (completes within budget)
+    let tf: raw i8 = add_val(30, 12);
+    let to_opt = async_timeout(tf, 5000);
+    if !option_is_some(to_opt) || option_unwrap(to_opt) != 42 { fails = fails + 1; }
+
+    if fails == 0 {
+        print("V15 ASYNC PASS\n");
+        return 0;
+    }
+    print("V15 ASYNC FAIL: ", fails, "\n");
+    return 1;
+}

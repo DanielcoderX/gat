@@ -1,0 +1,464 @@
+// ============================================================================
+// src/pdb.gat - Win64 CodeView / MSF v7.00 PDB Debug Info Emitter
+// ============================================================================
+
+fn pdb_compute_guid16(cg: CodeGen, src_file: string) -> ByteBuffer {
+    let g = bb_new(16);
+    let h1: i64 = 2166136261;
+    let h2: i64 = 3735928559;
+    let i: i64 = 0;
+    let lim = cg.code.size;
+    if lim > 4096 { lim = 4096; }
+    while i < lim {
+        let b = cg.code.data[i];
+        if b < 0 { b = b + 256; }
+        h1 = ((h1 * 16777619) + b) % 4294967296;
+        h2 = ((h2 * 16777619) + b + i) % 4294967296;
+        i = i + 1;
+    }
+    let sl = str_len(src_file);
+    let j: i64 = 0;
+    while j < sl {
+        let ch = str_char(src_file, j);
+        h1 = ((h1 * 16777619) + ch) % 4294967296;
+        h2 = ((h2 * 16777619) + ch * 31) % 4294967296;
+        j = j + 1;
+    }
+    bb_write_u32(g, h1);
+    bb_write_u32(g, h2);
+    bb_write_u32(g, (h1 + cg.code.size) % 4294967296);
+    bb_write_u32(g, (h2 + sl) % 4294967296);
+    return g;
+}
+
+fn pdb_cv_type_index(type_kind: i64, type_name: string, tc: TypeChecker) -> i64 {
+    if type_kind == 0 { return 0x0003; } // T_VOID
+    if type_kind == 1 { return 0x0076; } // T_INT8 (64-bit signed)
+    if type_kind == 2 { return 0x0030; } // T_BOOL08
+    if type_kind == 3 { return 0x0670; } // T_64PCHAR
+    if type_kind == 9 { return 0x0041; } // T_REAL64
+    if type_kind == 10 { return 0x0040; } // T_REAL32
+    if type_kind == 6 || type_kind == 7 || type_kind == 8 { return 0x0603; } // T_64PVOID
+    if tc != nil && str_len(type_name) > 0 {
+        let ti = tc.types_head;
+        let idx: i64 = 0x1000;
+        while ti != nil {
+            if ti.kind == TYPE_STRUCT || ti.kind == TYPE_CLASS {
+                if str_eq(ti.name, type_name) {
+                    return idx + 1; // LF_FIELDLIST is idx, LF_STRUCTURE/CLASS is idx+1
+                }
+                idx = idx + 2;
+            }
+            ti = ti.next;
+        }
+    }
+    return 0x0603; // T_64PVOID
+}
+
+fn pdb_cv_reg_id(phys: i64) -> i64 {
+    if phys == 3 { return 331; }  // CV_AMD64_RBX
+    if phys == 12 { return 340; } // CV_AMD64_R12
+    if phys == 13 { return 341; } // CV_AMD64_R13
+    if phys == 14 { return 342; } // CV_AMD64_R14
+    if phys == 15 { return 343; } // CV_AMD64_R15
+    return 334; // CV_AMD64_RBP
+}
+
+fn pdb_pad4_rec(buf: ByteBuffer, rec_start: i64) {
+    let rem = (buf.size - rec_start) % 4;
+    if rem != 0 {
+        let pad = 4 - rem;
+        let p: i64 = 0;
+        while p < pad {
+            bb_write_u8(buf, 0xF4 - pad + p);
+            p = p + 1;
+        }
+    }
+    bb_patch_u16_le(buf, rec_start, buf.size - rec_start - 2);
+}
+
+fn bb_patch_u16_le(bb: ByteBuffer, pos: i64, w: i64) {
+    let u = w;
+    if u < 0 { u = u + 65536; }
+    bb.data[pos + 0] = u % 256;
+    bb.data[pos + 1] = (u / 256) % 256;
+}
+
+fn pdb_build_tpi_stream(ir_ctx: IRContext) -> ByteBuffer {
+    let recs = bb_new(512);
+    let n_types: i64 = 0;
+    let tc: TypeChecker = nil;
+    if ir_ctx != nil { tc = ir_ctx.tc; }
+    if tc != nil {
+        let ti = tc.types_head;
+        while ti != nil {
+            if ti.kind == TYPE_STRUCT || ti.kind == TYPE_CLASS {
+                // 1. LF_FIELDLIST (0x1203)
+                let fl_start = recs.size;
+                bb_write_u16(recs, 0);      // len
+                bb_write_u16(recs, 0x1203); // LF_FIELDLIST
+                let fcount: i64 = 0;
+                let fld = ti.fields;
+                while fld != nil {
+                    let fk = tc_type_kind_from_name(tc, fld.type_name);
+                    let fti = pdb_cv_type_index(fk, fld.type_name, nil);
+                    bb_write_u16(recs, 0x150D); // LF_MEMBER
+                    bb_write_u16(recs, 3);      // public access
+                    bb_write_u32(recs, fti);
+                    bb_write_u16(recs, fld.offset);
+                    bb_write_str(recs, fld.name);
+                    bb_write_u8(recs, 0);
+                    let rem = (recs.size - fl_start) % 4;
+                    if rem != 0 {
+                        let p = 4 - rem;
+                        let k: i64 = 0;
+                        while k < p { bb_write_u8(recs, 0xF4 - p + k); k = k + 1; }
+                    }
+                    fcount = fcount + 1;
+                    fld = fld.next;
+                }
+                bb_patch_u16_le(recs, fl_start, recs.size - fl_start - 2);
+                let fl_idx = 0x1000 + n_types;
+                n_types = n_types + 1;
+
+                // 2. LF_STRUCTURE (0x1505) / LF_CLASS (0x1504)
+                let st_start = recs.size;
+                bb_write_u16(recs, 0);
+                if ti.kind == TYPE_CLASS {
+                    bb_write_u16(recs, 0x1504);
+                } else {
+                    bb_write_u16(recs, 0x1505);
+                }
+                bb_write_u16(recs, fcount);
+                bb_write_u16(recs, 0);      // property
+                bb_write_u32(recs, fl_idx); // field list
+                bb_write_u32(recs, 0);      // derived
+                bb_write_u32(recs, 0);      // vshape
+                bb_write_u16(recs, ti.size);
+                bb_write_str(recs, ti.name);
+                bb_write_u8(recs, 0);
+                pdb_pad4_rec(recs, st_start);
+                n_types = n_types + 1;
+            }
+            ti = ti.next;
+        }
+    }
+
+    let out = bb_new(64 + recs.size);
+    bb_write_u32(out, 20040203);         // V80
+    bb_write_u32(out, 56);               // HeaderSize
+    bb_write_u32(out, 0x1000);           // TypeIndexBegin
+    bb_write_u32(out, 0x1000 + n_types); // TypeIndexEnd
+    bb_write_u32(out, recs.size);        // TypeRecordBytes
+    bb_write_u16(out, 0xFFFF);           // HashStreamIndex
+    bb_write_u16(out, 0xFFFF);           // HashAuxStreamIndex
+    bb_write_u32(out, 4);                // HashKeySize
+    bb_write_u32(out, 0x3FFFF);          // NumHashBuckets
+    bb_write_zeros(out, 24);             // HashValue/IndexOffset/HashAdj buffers
+    bb_write_bytes(out, recs.data, recs.size);
+    return out;
+}
+
+fn pdb_build_mod_stream(cg: CodeGen, ir_ctx: IRContext, src_file: string, sym_len_out: raw i64, c13_len_out: raw i64) -> ByteBuffer {
+    let buf = bb_new(4096);
+    bb_write_u32(buf, 4); // CV_SIGNATURE_C13
+
+    // S_OBJNAME (0x1101)
+    let r0 = buf.size;
+    bb_write_u16(buf, 0);
+    bb_write_u16(buf, 0x1101);
+    bb_write_u32(buf, 0);
+    bb_write_str(buf, src_file); bb_write_u8(buf, 0);
+    pdb_pad4_rec(buf, r0);
+
+    // S_COMPILE3 (0x113C)
+    let r1 = buf.size;
+    bb_write_u16(buf, 0);
+    bb_write_u16(buf, 0x113C);
+    bb_write_u32(buf, 0);      // flags (C)
+    bb_write_u16(buf, 0x00D0); // x64
+    bb_write_u16(buf, 1); bb_write_u16(buf, 5); bb_write_u16(buf, 0); bb_write_u16(buf, 0);
+    bb_write_u16(buf, 1); bb_write_u16(buf, 5); bb_write_u16(buf, 0); bb_write_u16(buf, 0);
+    bb_write_str(buf, "Gat Compiler v1.5"); bb_write_u8(buf, 0);
+    pdb_pad4_rec(buf, r1);
+
+    let tc: TypeChecker = nil;
+    if ir_ctx != nil { tc = ir_ctx.tc; }
+    if ir_ctx != nil {
+        let fn_cur = ir_ctx.funcs_head;
+        while fn_cur != nil {
+            if fn_cur.code_end > fn_cur.code_start {
+                let proc_len = fn_cur.code_end - fn_cur.code_start;
+                let rp = buf.size;
+                bb_write_u16(buf, 0);
+                bb_write_u16(buf, 0x1110); // S_GPROC32
+                bb_write_u32(buf, 0);      // pParent
+                bb_write_u32(buf, 0);      // pEnd
+                bb_write_u32(buf, 0);      // pNext
+                bb_write_u32(buf, proc_len);
+                bb_write_u32(buf, 0);      // DbgStart
+                bb_write_u32(buf, proc_len); // DbgEnd
+                bb_write_u32(buf, 0x0003); // T_VOID
+                bb_write_u32(buf, fn_cur.code_start);
+                bb_write_u16(buf, 1);      // seg .text
+                bb_write_u8(buf, 0);       // flags
+                bb_write_str(buf, fn_cur.name); bb_write_u8(buf, 0);
+                pdb_pad4_rec(buf, rp);
+
+                let dv = fn_cur.debug_vars;
+                while dv != nil {
+                    let vti = pdb_cv_type_index(dv.type_kind, dv.type_name, tc);
+                    if dv.reg_id >= 0 {
+                        let rr = buf.size;
+                        bb_write_u16(buf, 0);
+                        bb_write_u16(buf, 0x1106); // S_REGISTER
+                        bb_write_u32(buf, vti);
+                        bb_write_u16(buf, pdb_cv_reg_id(dv.reg_id));
+                        bb_write_str(buf, dv.name); bb_write_u8(buf, 0);
+                        pdb_pad4_rec(buf, rr);
+                    } else {
+                        let rl = buf.size;
+                        bb_write_u16(buf, 0);
+                        bb_write_u16(buf, 0x1111); // S_REGREL32
+                        bb_write_u32(buf, 0 - dv.val_id * 8);
+                        bb_write_u32(buf, vti);
+                        bb_write_u16(buf, 334); // CV_AMD64_RBP
+                        bb_write_str(buf, dv.name); bb_write_u8(buf, 0);
+                        pdb_pad4_rec(buf, rl);
+                    }
+                    dv = dv.next;
+                }
+
+                // S_END (0x0006)
+                bb_write_u16(buf, 2);
+                bb_write_u16(buf, 0x0006);
+            }
+            fn_cur = fn_cur.next;
+        }
+    }
+    sym_len_out[0] = buf.size;
+
+    // C13 Subsections: DEBUG_S_STRINGTABLE (0xF3), DEBUG_S_FILECHKSMS (0xF4), DEBUG_S_LINES (0xF2)
+    let c13_start = buf.size;
+    bb_write_u32(buf, 0xF3);
+    let st_len_pos = buf.size;
+    bb_write_u32(buf, 0);
+    let st_body = buf.size;
+    bb_write_u8(buf, 0);
+    bb_write_str(buf, src_file); bb_write_u8(buf, 0);
+    bb_patch_u32(buf, st_len_pos, buf.size - st_body);
+    bb_align_up(buf, 4);
+
+    bb_write_u32(buf, 0xF4);
+    bb_write_u32(buf, 8);
+    bb_write_u32(buf, 1); // offset in string table
+    bb_write_u8(buf, 0);  // cb = 0
+    bb_write_u8(buf, 0);  // kind = None
+    bb_write_u16(buf, 0);
+
+    let line_cnt: i64 = 0;
+    let le = cg.lines_head;
+    while le != nil {
+        line_cnt = line_cnt + 1;
+        le = le.next;
+    }
+    if line_cnt > 0 {
+        bb_write_u32(buf, 0xF2);
+        bb_write_u32(buf, 12 + 12 + line_cnt * 8);
+        bb_write_u32(buf, 0);            // offCon
+        bb_write_u16(buf, 1);            // segCon (.text)
+        bb_write_u16(buf, 0);            // flags
+        bb_write_u32(buf, cg.code.size); // cbCon
+        bb_write_u32(buf, 0);            // fileId (offset in DEBUG_S_FILECHKSMS)
+        bb_write_u32(buf, line_cnt);
+        bb_write_u32(buf, 12 + line_cnt * 8);
+        le = cg.lines_head;
+        while le != nil {
+            bb_write_u32(buf, le.code_offset);
+            // Bit 31 (0x80000000) = fStatement, bits 0..23 = lineStart
+            bb_write_u32(buf, le.line - 2147483648);
+            le = le.next;
+        }
+    }
+    c13_len_out[0] = buf.size - c13_start;
+    return buf;
+}
+
+fn pdb_build_file(pdb_path: string, cg: CodeGen, ir_ctx: IRContext, guid16: ByteBuffer, timestamp: i64, rdata_size: i64) -> bool {
+    let src_file = cg.source_file;
+    if str_len(src_file) == 0 { src_file = "main.gat"; }
+
+    // Stream 0: Old directory (empty)
+    let s0 = bb_new(4);
+
+    // Stream 1: PDB Info Stream
+    let s1 = bb_new(64);
+    bb_write_u32(s1, 20000404); // VC70
+    bb_write_u32(s1, timestamp);
+    bb_write_u32(s1, 1);        // Age
+    bb_write_bytes(s1, guid16.data, 16);
+    bb_write_u32(s1, 0);        // cbNames = 0
+    bb_write_u32(s1, 0);        // NameMap size = 0
+    bb_write_u32(s1, 0);        // Present bit vector words = 0
+    bb_write_u32(s1, 0);        // Deleted bit vector words = 0
+    bb_write_u32(s1, 20000404); // Feature sig
+
+    // Stream 2: TPI Stream
+    let s2 = pdb_build_tpi_stream(ir_ctx);
+
+    // Stream 5: Module Info Stream
+    let sym_len_ptr: raw i64 = alloc_mem(8);
+    let c13_len_ptr: raw i64 = alloc_mem(8);
+    let s5 = pdb_build_mod_stream(cg, ir_ctx, src_file, sym_len_ptr, c13_len_ptr);
+    let mod_sym_sz = sym_len_ptr[0];
+    let mod_c13_sz = c13_len_ptr[0];
+    free_mem(sym_len_ptr);
+    free_mem(c13_len_ptr);
+
+    // Stream 3: DBI Stream
+    let mod_info = bb_new(128);
+    bb_write_u32(mod_info, 0);            // Opened
+    bb_write_u16(mod_info, 1);            // Section 1 (.text)
+    bb_write_u16(mod_info, 0);
+    bb_write_u32(mod_info, 0);            // Offset
+    bb_write_u32(mod_info, cg.code.size); // Size
+    bb_write_u32(mod_info, 0x60000020);   // Chars
+    bb_write_u16(mod_info, 0);            // Mod index
+    bb_write_u16(mod_info, 0);
+    bb_write_u32(mod_info, 0);            // DataCrc
+    bb_write_u32(mod_info, 0);            // RelocCrc
+    bb_write_u16(mod_info, 0);            // Flags
+    bb_write_u16(mod_info, 5);            // ModuleSymStream = 5
+    bb_write_u32(mod_info, mod_sym_sz);
+    bb_write_u32(mod_info, 0);            // C11ByteSize
+    bb_write_u32(mod_info, mod_c13_sz);
+    bb_write_u16(mod_info, 1);            // SourceFileCount
+    bb_write_u16(mod_info, 0);
+    bb_write_u32(mod_info, 0);
+    bb_write_u32(mod_info, 0);
+    bb_write_u32(mod_info, 0);
+    bb_write_str(mod_info, src_file); bb_write_u8(mod_info, 0);
+    bb_write_str(mod_info, src_file); bb_write_u8(mod_info, 0);
+    bb_align_up(mod_info, 4);
+
+    let sec_map = bb_new(48);
+    bb_write_u16(sec_map, 2); // Count
+    bb_write_u16(sec_map, 2); // LogCount
+    // Seg 1 (.text)
+    bb_write_u16(sec_map, 0x010D); bb_write_u16(sec_map, 0); bb_write_u16(sec_map, 1); bb_write_u16(sec_map, 0);
+    bb_write_u16(sec_map, 0xFFFF); bb_write_u16(sec_map, 0xFFFF); bb_write_u32(sec_map, 0); bb_write_u32(sec_map, cg.code.size);
+    // Seg 2 (.rdata)
+    bb_write_u16(sec_map, 0x0109); bb_write_u16(sec_map, 0); bb_write_u16(sec_map, 2); bb_write_u16(sec_map, 0);
+    bb_write_u16(sec_map, 0xFFFF); bb_write_u16(sec_map, 0xFFFF); bb_write_u32(sec_map, 0); bb_write_u32(sec_map, rdata_size);
+
+    let s3 = bb_new(64 + mod_info.size + sec_map.size);
+    bb_write_u32(s3, 0 - 1);          // VersionSignature = -1
+    bb_write_u32(s3, 19990903);       // V70
+    bb_write_u32(s3, 1);              // Age
+    bb_write_u16(s3, 0xFFFF);         // GlobalStreamIndex
+    bb_write_u16(s3, 0x8E00);         // BuildNumber
+    bb_write_u16(s3, 0xFFFF);         // PublicStreamIndex
+    bb_write_u16(s3, 0);
+    bb_write_u16(s3, 0xFFFF);         // SymRecordStream
+    bb_write_u16(s3, 0);
+    bb_write_u32(s3, mod_info.size);  // ModInfoSize
+    bb_write_u32(s3, 0);              // SectionContributionSize
+    bb_write_u32(s3, sec_map.size);   // SectionMapSize
+    bb_write_u32(s3, 0);              // SourceInfoSize
+    bb_write_u32(s3, 0);              // TypeServerMapSize
+    bb_write_u32(s3, 0);              // MFCTypeServerIndex
+    bb_write_u32(s3, 0);              // OptionalDbgHeaderSize
+    bb_write_u32(s3, 0);              // ECSubstreamSize
+    bb_write_u16(s3, 0);              // Flags
+    bb_write_u16(s3, 0x8664);         // Machine = AMD64
+    bb_write_u32(s3, 0);              // Padding
+    bb_write_bytes(s3, mod_info.data, mod_info.size);
+    bb_write_bytes(s3, sec_map.data, sec_map.size);
+
+    // Stream 4: IPI Stream (empty valid header)
+    let s4 = bb_new(56);
+    bb_write_u32(s4, 20040203);
+    bb_write_u32(s4, 56);
+    bb_write_u32(s4, 0x1000);
+    bb_write_u32(s4, 0x1000);
+    bb_write_u32(s4, 0);
+    bb_write_u16(s4, 0xFFFF);
+    bb_write_u16(s4, 0xFFFF);
+    bb_write_u32(s4, 4);
+    bb_write_u32(s4, 0x3FFFF);
+    bb_write_zeros(s4, 24);
+
+    // Lay out MSF 4096-byte pages:
+    // Page 0: Superblock, Page 1: FPM1, Page 2: FPM2, Pages 3..: Streams 0..5, then Directory, then BlockMap
+    let blk: i64 = 4096;
+    let p0 = (s0.size + blk - 1) / blk;
+    let p1 = (s1.size + blk - 1) / blk;
+    let p2 = (s2.size + blk - 1) / blk;
+    let p3 = (s3.size + blk - 1) / blk;
+    let p4 = (s4.size + blk - 1) / blk;
+    let p5 = (s5.size + blk - 1) / blk;
+
+    let dir_buf = bb_new(256);
+    bb_write_u32(dir_buf, 6); // NumStreams
+    bb_write_u32(dir_buf, s0.size);
+    bb_write_u32(dir_buf, s1.size);
+    bb_write_u32(dir_buf, s2.size);
+    bb_write_u32(dir_buf, s3.size);
+    bb_write_u32(dir_buf, s4.size);
+    bb_write_u32(dir_buf, s5.size);
+
+    let cur_page: i64 = 3;
+    let k: i64 = 0;
+    while k < p0 { bb_write_u32(dir_buf, cur_page); cur_page = cur_page + 1; k = k + 1; }
+    k = 0; while k < p1 { bb_write_u32(dir_buf, cur_page); cur_page = cur_page + 1; k = k + 1; }
+    k = 0; while k < p2 { bb_write_u32(dir_buf, cur_page); cur_page = cur_page + 1; k = k + 1; }
+    k = 0; while k < p3 { bb_write_u32(dir_buf, cur_page); cur_page = cur_page + 1; k = k + 1; }
+    k = 0; while k < p4 { bb_write_u32(dir_buf, cur_page); cur_page = cur_page + 1; k = k + 1; }
+    k = 0; while k < p5 { bb_write_u32(dir_buf, cur_page); cur_page = cur_page + 1; k = k + 1; }
+
+    let dir_pages = (dir_buf.size + blk - 1) / blk;
+    let dir_start_page = cur_page;
+    let block_map_page = dir_start_page + dir_pages;
+    let total_pages = block_map_page + 1;
+
+    let pdb = bb_new(total_pages * blk);
+    // Page 0: MSF SuperBlock
+    bb_write_str(pdb, "Microsoft C/C++ MSF 7.00\r\n");
+    bb_write_u8(pdb, 0x1A);
+    bb_write_str(pdb, "DS");
+    bb_write_zeros(pdb, 3);
+    bb_write_u32(pdb, blk);
+    bb_write_u32(pdb, 1);
+    bb_write_u32(pdb, total_pages);
+    bb_write_u32(pdb, dir_buf.size);
+    bb_write_u32(pdb, 0);
+    bb_write_u32(pdb, block_map_page);
+    bb_write_zeros(pdb, blk - pdb.size);
+
+    // Pages 1 & 2: FPM1 & FPM2
+    let fpm_i: i64 = 0;
+    while fpm_i < blk * 2 { bb_write_u8(pdb, 0xFF); fpm_i = fpm_i + 1; }
+
+    // Stream pages
+    if p0 > 0 { bb_write_bytes(pdb, s0.data, s0.size); bb_align_up(pdb, blk); }
+    if p1 > 0 { bb_write_bytes(pdb, s1.data, s1.size); bb_align_up(pdb, blk); }
+    if p2 > 0 { bb_write_bytes(pdb, s2.data, s2.size); bb_align_up(pdb, blk); }
+    if p3 > 0 { bb_write_bytes(pdb, s3.data, s3.size); bb_align_up(pdb, blk); }
+    if p4 > 0 { bb_write_bytes(pdb, s4.data, s4.size); bb_align_up(pdb, blk); }
+    if p5 > 0 { bb_write_bytes(pdb, s5.data, s5.size); bb_align_up(pdb, blk); }
+
+    // Directory pages
+    bb_write_bytes(pdb, dir_buf.data, dir_buf.size);
+    bb_align_up(pdb, blk);
+
+    // Block map page
+    let dp: i64 = 0;
+    while dp < dir_pages {
+        bb_write_u32(pdb, dir_start_page + dp);
+        dp = dp + 1;
+    }
+    bb_align_up(pdb, blk);
+
+    let ok = write_file(pdb_path, pdb.data, pdb.size);
+    return ok > 0;
+}

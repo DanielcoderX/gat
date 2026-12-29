@@ -33,3 +33,79 @@ fn simd_add_f32(a: raw i8, b: raw i8, out: raw i8) {
 fn simd_add_f64(a: raw i8, b: raw i8, out: raw i8) {
     simd_f64x2_add(a, b, out);
 }
+
+fn simd_sub_i32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_i32x4_sub(a, b, out);
+}
+
+fn simd_sub_i64(a: raw i8, b: raw i8, out: raw i8) {
+    simd_i64x2_sub(a, b, out);
+}
+
+fn simd_min_i32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_i32x4_min(a, b, out);
+}
+
+fn simd_max_i32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_i32x4_max(a, b, out);
+}
+
+fn simd_splat_i32(val: i64, out: raw i8) {
+    simd_i32x4_splat(val, out);
+}
+
+fn simd_sub_f32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f32x4_sub(a, b, out);
+}
+
+fn simd_mul_f32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f32x4_mul(a, b, out);
+}
+
+fn simd_div_f32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f32x4_div(a, b, out);
+}
+
+fn simd_min_f32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f32x4_min(a, b, out);
+}
+
+fn simd_max_f32(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f32x4_max(a, b, out);
+}
+
+fn simd_sqrt_f32(a: raw i8, out: raw i8) {
+    simd_f32x4_sqrt(a, out);
+}
+
+fn simd_sub_f64(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f64x2_sub(a, b, out);
+}
+
+fn simd_mul_f64(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f64x2_mul(a, b, out);
+}
+
+fn simd_div_f64(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f64x2_div(a, b, out);
+}
+
+fn simd_min_f64(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f64x2_min(a, b, out);
+}
+
+fn simd_max_f64(a: raw i8, b: raw i8, out: raw i8) {
+    simd_f64x2_max(a, b, out);
+}
+
+fn simd_sqrt_f64(a: raw i8, out: raw i8) {
+    simd_f64x2_sqrt(a, out);
+}
+
+fn simd_splat_f64(val: f64, out: raw i8) {
+    simd_f64x2_splat(val, out);
+}
+
+fn simd_hadd_f64(a: raw i8) -> f64 {
+    return simd_f64x2_hadd(a);
+}

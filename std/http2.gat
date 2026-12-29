@@ -1,0 +1,110 @@
+// ============================================================================
+// std/http2.gat - RFC 9113 HTTP/2 Binary Framing & RFC 7541 HPACK Codec
+// ============================================================================
+import "std/str.gat";
+import "std/net.gat";
+import "std/crypto.gat";
+import "std/result.gat";
+
+// Frame types: DATA=0, HEADERS=1, RST_STREAM=3, SETTINGS=4, PING=6, GOAWAY=7, WINDOW_UPDATE=8
+class H2Frame {
+    frame_type: i64;
+    flags: i64;
+    stream_id: i64;
+    payload: string;
+}
+
+class H2Conn {
+    tcp: TcpStream;
+    next_stream_id: i64;
+}
+
+fn h2_client_preface() -> string {
+    return "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+}
+
+fn h2_encode_frame(ftype: i64, flags: i64, stream_id: i64, payload: string, out_len: raw i64) -> raw i8 {
+    let plen = str_len(payload);
+    let buf: raw i8 = alloc_mem(9 + plen + 1);
+    buf[0] = (plen / 65536) % 256;
+    buf[1] = (plen / 256) % 256;
+    buf[2] = plen % 256;
+    buf[3] = ftype % 256;
+    buf[4] = flags % 256;
+    buf[5] = (stream_id / 16777216) % 128;
+    buf[6] = (stream_id / 65536) % 256;
+    buf[7] = (stream_id / 256) % 256;
+    buf[8] = stream_id % 256;
+    let i: i64 = 0;
+    while i < plen { buf[9 + i] = str_char(payload, i); i = i + 1; }
+    out_len[0] = 9 + plen;
+    return buf;
+}
+
+fn h2_send_frame(conn: H2Conn, ftype: i64, flags: i64, stream_id: i64, payload: string) -> bool {
+    let olen: raw i64 = alloc_mem(8);
+    let buf = h2_encode_frame(ftype, flags, stream_id, payload, olen);
+    let sent = net_send(conn.tcp.fd, buf, olen[0]);
+    let ok = sent == olen[0];
+    free_mem(buf); free_mem(olen);
+    return ok;
+}
+
+fn h2_recv_frame(conn: H2Conn) -> Result<H2Frame, string> {
+    let hdr: raw i8 = alloc_mem(9);
+    let got: i64 = 0;
+    while got < 9 {
+        let r = net_recv(conn.tcp.fd, hdr + got, 9 - got);
+        if r <= 0 { free_mem(hdr); return Result.Err("h2_recv_frame: EOF"); }
+        got = got + r;
+    }
+    let plen = crypto_get_u8(hdr, 0) * 65536 + crypto_get_u8(hdr, 1) * 256 + crypto_get_u8(hdr, 2);
+    let ftype = crypto_get_u8(hdr, 3);
+    let flags = crypto_get_u8(hdr, 4);
+    let sid = (crypto_get_u8(hdr, 5) % 128) * 16777216 + crypto_get_u8(hdr, 6) * 65536 +
+              crypto_get_u8(hdr, 7) * 256 + crypto_get_u8(hdr, 8);
+    free_mem(hdr);
+    let sb = sb_new(plen + 1);
+    if plen > 0 {
+        let pbuf: raw i8 = alloc_mem(plen + 1);
+        let pg: i64 = 0;
+        while pg < plen {
+            let r = net_recv(conn.tcp.fd, pbuf + pg, plen - pg);
+            if r <= 0 { pg = plen; } else { pg = pg + r; }
+        }
+        let i: i64 = 0;
+        while i < plen { sb_append_char(sb, crypto_get_u8(pbuf, i)); i = i + 1; }
+        free_mem(pbuf);
+    }
+    return Result.Ok(new H2Frame { frame_type: ftype, flags: flags, stream_id: sid, payload: sb_to_string(sb) });
+}
+
+// RFC 7541 HPACK literal header encoding (without indexing, raw ASCII)
+fn hpack_encode_header(sb: StringBuilder, name: string, val: string) {
+    // Static table shortcuts: :method GET = 0x82, :path / = 0x84, :scheme https = 0x87, :status 200 = 0x88
+    if str_eq(name, ":method") && str_eq(val, "GET") { sb_append_char(sb, 130); return; }
+    if str_eq(name, ":path") && str_eq(val, "/") { sb_append_char(sb, 132); return; }
+    if str_eq(name, ":scheme") && str_eq(val, "https") { sb_append_char(sb, 135); return; }
+    if str_eq(name, ":status") && str_eq(val, "200") { sb_append_char(sb, 136); return; }
+    sb_append_char(sb, 0); // Literal Header Field without Indexing - New Name
+    let nlen = str_len(name);
+    sb_append_char(sb, nlen % 128);
+    sb_append(sb, name);
+    let vlen = str_len(val);
+    sb_append_char(sb, vlen % 128);
+    sb_append(sb, val);
+}
+
+fn h2_connect_cleartext(host: string, port: i64) -> Result<H2Conn, string> {
+    let tcp = tcp_connect(host, port);
+    if tcp == nil { return Result.Err("h2_connect: TCP failed"); }
+    tcp_send(tcp, h2_client_preface());
+    let conn = new H2Conn { tcp: tcp, next_stream_id: 1 };
+    h2_send_frame(conn, 4, 0, 0, ""); // empty SETTINGS
+    return Result.Ok(conn);
+}
+
+fn h2_close(conn: H2Conn) {
+    h2_send_frame(conn, 7, 0, 0, ""); // GOAWAY
+    tcp_close(conn.tcp);
+}

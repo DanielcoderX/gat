@@ -45,7 +45,7 @@ fn opt_constant_fold(fn_obj: IRFunc) {
     while inst != nil {
         if inst.op == 0 {
             // NOP
-        } else if inst.op == IR_OP_LABEL || inst.op == IR_OP_CALL || inst.op == IR_OP_CALL_INDIRECT || inst.op == IR_OP_JUMP || inst.op == IR_OP_BRANCH {
+        } else if inst.op == IR_OP_LABEL || inst.op == IR_OP_CALL || inst.op == IR_OP_CALL_INDIRECT || inst.op == 30 || inst.op == IR_OP_JUMP || inst.op == IR_OP_BRANCH {
             // Reset known constants across control flow and call boundaries
             let j: i64 = 0;
             while j < max_v {
@@ -308,7 +308,7 @@ fn opt_copy_prop(fn_obj: IRFunc) {
                 if inst.src2 > 0 && inst.src2 < max_v {
                     inst.src2 = opt_canonical_copy(copy_src, inst.src2, max_v);
                 }
-            } else if op == IR_OP_CALL {
+            } else if op == IR_OP_CALL || op == 30 {
                 if inst.arg_count >= 1 && inst.src1 > 0 && inst.src1 < max_v {
                     inst.src1 = opt_canonical_copy(copy_src, inst.src1, max_v);
                 }
@@ -375,7 +375,7 @@ fn opt_copy_prop(fn_obj: IRFunc) {
                 inst.dest = 0;
                 inst.src1 = 0;
             } else if op == IR_OP_LABEL || op == IR_OP_JUMP || op == IR_OP_BRANCH ||
-                      op == IR_OP_CALL || op == IR_OP_CALL_INDIRECT {
+                      op == IR_OP_CALL || op == 30 || op == IR_OP_CALL_INDIRECT {
                 // 3. Invalidate all mappings at control-flow / call boundaries
                 let j: i64 = 0;
                 while j < max_v {
@@ -457,7 +457,7 @@ fn opt_dse_visit_reads(inst: IRInst, arr: raw i64, max_v: i64, mode: i64) {
         opt_dse_mark_read(arr, inst.dest, max_v, mode);
         opt_dse_mark_read(arr, inst.src1, max_v, mode);
         opt_dse_mark_read(arr, inst.src2, max_v, mode);
-    } else if op == IR_OP_CALL {
+    } else if op == IR_OP_CALL || op == 29 || op == 30 {
         if inst.arg_count >= 1 { opt_dse_mark_read(arr, inst.src1, max_v, mode); }
         if inst.arg_count >= 2 { opt_dse_mark_read(arr, inst.src2, max_v, mode); }
         if inst.arg_count >= 3 { opt_dse_mark_read(arr, inst.offset, max_v, mode); }
@@ -593,6 +593,58 @@ fn opt_dead_store_eliminate(fn_obj: IRFunc) {
             idx = idx + 1;
         }
 
+        // (b2) Block-local dead IR_OP_STORE elimination to same (base, offset)
+        let st_cap: i64 = 64;
+        let st_base: raw i64 = alloc_mem(st_cap * 8);
+        let st_off: raw i64 = alloc_mem(st_cap * 8);
+        let st_inst: raw i64 = alloc_mem(st_cap * 8);
+        let st_cnt: i64 = 0;
+        let st_idx: i64 = 1;
+        let s_inst = fn_obj.inst_head;
+        while s_inst != nil {
+            let sop = s_inst.op;
+            if sop == IR_OP_LABEL || sop == IR_OP_JUMP || sop == IR_OP_BRANCH ||
+               sop == IR_OP_RETURN || sop == IR_OP_CALL || sop == IR_OP_CALL_INDIRECT ||
+               sop == 29 || sop == 30 || sop == IR_OP_LOAD || sop == IR_OP_LOAD_INDEX || sop == IR_OP_STORE_INDEX {
+                st_cnt = 0;
+            } else if sop == IR_OP_STORE {
+                let matched: i64 = -1;
+                let si: i64 = 0;
+                while si < st_cnt {
+                    if st_base[si] == s_inst.src1 && st_off[si] == s_inst.offset {
+                        matched = si;
+                    }
+                    si = si + 1;
+                }
+                if matched >= 0 {
+                    dead_flag[st_inst[matched]] = 1;
+                    st_inst[matched] = st_idx;
+                } else if st_cnt < st_cap {
+                    st_base[st_cnt] = s_inst.src1;
+                    st_off[st_cnt] = s_inst.offset;
+                    st_inst[st_cnt] = st_idx;
+                    st_cnt = st_cnt + 1;
+                }
+            }
+            s_inst = s_inst.next;
+            st_idx = st_idx + 1;
+        }
+        s_inst = fn_obj.inst_head;
+        st_idx = 1;
+        while s_inst != nil {
+            if dead_flag[st_idx] == 1 && s_inst.op == IR_OP_STORE {
+                s_inst.op = 0;
+                s_inst.src1 = 0;
+                s_inst.src2 = 0;
+                changed = 1;
+            }
+            s_inst = s_inst.next;
+            st_idx = st_idx + 1;
+        }
+        free_mem(st_base);
+        free_mem(st_off);
+        free_mem(st_inst);
+
         pass = pass + 1;
     }
 
@@ -650,7 +702,7 @@ fn opt_branch_fold(fn_obj: IRFunc) {
     while inst != nil {
         if inst.op == 0 {
             // NOP
-        } else if inst.op == IR_OP_LABEL || inst.op == IR_OP_JUMP || inst.op == IR_OP_CALL || inst.op == IR_OP_CALL_INDIRECT {
+        } else if inst.op == IR_OP_LABEL || inst.op == IR_OP_JUMP || inst.op == IR_OP_CALL || inst.op == 30 || inst.op == IR_OP_CALL_INDIRECT {
             // Invalidate constants on label / call / jump boundaries
             let j: i64 = 0;
             while j < max_v {
@@ -826,7 +878,7 @@ fn opt_max_used_local(fn_obj: IRFunc) -> i64 {
             if cur.dest > m { m = cur.dest; }
             if cur.src1 > m { m = cur.src1; }
             if cur.src2 > m { m = cur.src2; }
-            if cur.op == IR_OP_CALL {
+            if cur.op == IR_OP_CALL || cur.op == 30 {
                 if cur.arg_count >= 3 && cur.offset > m { m = cur.offset; }
                 if cur.arg_count >= 4 && cur.int_val > m { m = cur.int_val; }
                 if cur.arg_count >= 5 && cur.extra > m { m = cur.extra; }
@@ -835,7 +887,7 @@ fn opt_max_used_local(fn_obj: IRFunc) -> i64 {
                 if cur.arg_count >= 3 && cur.int_val > m { m = cur.int_val; }
                 if cur.arg_count >= 4 && cur.extra > m { m = cur.extra; }
             }
-            if (cur.op == IR_OP_CALL || cur.op == IR_OP_CALL_INDIRECT) && cur.extra_args != nil {
+            if (cur.op == IR_OP_CALL || cur.op == 30 || cur.op == IR_OP_CALL_INDIRECT) && cur.extra_args != nil {
                 let k: i64 = 0;
                 while k < cur.arg_count {
                     if cur.extra_args[k] > m { m = cur.extra_args[k]; }
@@ -956,7 +1008,7 @@ fn opt_inline_calls(ir_ctx: IRContext) {
                                             cl.offset = cinst.offset;
                                             cl.int_val = cinst.int_val;
                                             cl.extra = cinst.extra;
-                                            if cinst.op == IR_OP_CALL {
+                                            if cinst.op == IR_OP_CALL || cinst.op == 30 {
                                                 if cinst.arg_count >= 3 { cl.offset = opt_remap_id(cinst.offset, caller_base); }
                                                 if cinst.arg_count >= 4 { cl.int_val = opt_remap_id(cinst.int_val, caller_base); }
                                                 if cinst.arg_count >= 5 { cl.extra = opt_remap_id(cinst.extra, caller_base); }
@@ -1041,12 +1093,482 @@ fn opt_inline_calls(ir_ctx: IRContext) {
 }
 
 // ----------------------------------------------------------------------------
-// 6. Function & Program Optimization Pipeline
+// 6. Common Subexpression Elimination (CSE)
+// ----------------------------------------------------------------------------
+
+fn opt_op_code(op_s: string) -> i64 {
+    if str_eq(op_s, "+") { return 1; }
+    if str_eq(op_s, "-") { return 2; }
+    if str_eq(op_s, "*") { return 3; }
+    if str_eq(op_s, "/") { return 4; }
+    if str_eq(op_s, "%") { return 5; }
+    if str_eq(op_s, "==") { return 6; }
+    if str_eq(op_s, "!=") { return 7; }
+    if str_eq(op_s, "<") { return 8; }
+    if str_eq(op_s, "<=") { return 9; }
+    if str_eq(op_s, ">") { return 10; }
+    if str_eq(op_s, ">=") { return 11; }
+    if str_eq(op_s, "&&") { return 12; }
+    if str_eq(op_s, "||") { return 13; }
+    if str_eq(op_s, "!") { return 14; }
+    return 0;
+}
+
+fn opt_cse(fn_obj: IRFunc) {
+    let max_v = fn_obj.max_local + 64;
+    if max_v <= 1 { return; }
+    let ver: raw i64 = alloc_mem(max_v * 8);
+    let i: i64 = 0;
+    while i < max_v { ver[i] = 0; i = i + 1; }
+
+    let cap: i64 = 128;
+    let t_op: raw i64 = alloc_mem(cap * 8);
+    let t_sub: raw i64 = alloc_mem(cap * 8);
+    let t_s1: raw i64 = alloc_mem(cap * 8);
+    let t_v1: raw i64 = alloc_mem(cap * 8);
+    let t_s2: raw i64 = alloc_mem(cap * 8);
+    let t_v2: raw i64 = alloc_mem(cap * 8);
+    let t_dst: raw i64 = alloc_mem(cap * 8);
+    let t_dv: raw i64 = alloc_mem(cap * 8);
+    let cnt: i64 = 0;
+
+    let inst = fn_obj.inst_head;
+    while inst != nil {
+        let op = inst.op;
+        if op == 0 {
+        } else if op == IR_OP_LABEL || op == IR_OP_JUMP || op == IR_OP_BRANCH ||
+                  op == IR_OP_CALL || op == IR_OP_CALL_INDIRECT || op == 29 || op == 30 || op == IR_OP_RETURN {
+            cnt = 0;
+        } else {
+            if op == IR_OP_STORE || op == IR_OP_STORE_INDEX {
+                // Invalidate cached IR_OP_LOAD entries on any memory write
+                let k: i64 = 0;
+                while k < cnt {
+                    if t_op[k] == IR_OP_LOAD { t_op[k] = 0; }
+                    k = k + 1;
+                }
+            }
+            let eligible = (op == IR_OP_BIN_OP || op == IR_OP_UN_OP || op == IR_OP_LOAD) &&
+                           inst.type_kind != 9 && inst.type_kind != 10 &&
+                           inst.dest > 0 && inst.dest < max_v;
+            let found: i64 = -1;
+            if eligible {
+                let s1 = inst.src1;
+                let s2 = inst.src2;
+                let sub: i64 = 0;
+                if op == IR_OP_LOAD {
+                    s2 = 0;
+                    sub = inst.offset;
+                } else {
+                    sub = opt_op_code(inst.str_val);
+                    if op == IR_OP_UN_OP { s2 = 0; }
+                }
+                if op != IR_OP_LOAD && sub == 0 {
+                    if opt_writes_dest_reg(inst.op) && inst.dest > 0 && inst.dest < max_v {
+                        ver[inst.dest] = ver[inst.dest] + 1;
+                    }
+                    inst = inst.next;
+                } else {
+                let v1: i64 = 0;
+                let v2: i64 = 0;
+                if s1 > 0 && s1 < max_v { v1 = ver[s1]; }
+                if s2 > 0 && s2 < max_v { v2 = ver[s2]; }
+
+                let k: i64 = 0;
+                while k < cnt {
+                    if t_op[k] == op && t_sub[k] == sub && t_s1[k] == s1 && t_v1[k] == v1 &&
+                       t_s2[k] == s2 && t_v2[k] == v2 {
+                        let pd = t_dst[k];
+                        if pd > 0 && pd < max_v && ver[pd] == t_dv[k] {
+                            found = pd;
+                        }
+                    }
+                    k = k + 1;
+                }
+                if found > 0 {
+                    if found == inst.dest {
+                        inst.op = 0;
+                    } else {
+                        inst.op = IR_OP_COPY;
+                        inst.src1 = found;
+                        inst.src2 = 0;
+                        inst.int_val = 0;
+                    }
+                    ver[inst.dest] = ver[inst.dest] + 1;
+                } else {
+                    ver[inst.dest] = ver[inst.dest] + 1;
+                    if cnt < cap && inst.dest != s1 && inst.dest != s2 {
+                        t_op[cnt] = op;
+                        t_sub[cnt] = sub;
+                        t_s1[cnt] = s1;
+                        t_v1[cnt] = v1;
+                        t_s2[cnt] = s2;
+                        t_v2[cnt] = v2;
+                        t_dst[cnt] = inst.dest;
+                        t_dv[cnt] = ver[inst.dest];
+                        cnt = cnt + 1;
+                    }
+                }
+                }
+            } else if opt_writes_dest_reg(inst.op) && inst.dest > 0 && inst.dest < max_v {
+                ver[inst.dest] = ver[inst.dest] + 1;
+            }
+        }
+        inst = inst.next;
+    }
+
+    free_mem(ver);
+    free_mem(t_op);
+    free_mem(t_sub);
+    free_mem(t_s1);
+    free_mem(t_v1);
+    free_mem(t_s2);
+    free_mem(t_v2);
+    free_mem(t_dst);
+    free_mem(t_dv);
+}
+
+// ----------------------------------------------------------------------------
+// 7. Loop-Invariant Code Motion (LICM)
+// ----------------------------------------------------------------------------
+
+fn opt_licm(fn_obj: IRFunc) {
+    let max_v = fn_obj.max_local + 64;
+    if max_v <= 1 { return; }
+    let written_in_loop: raw i64 = alloc_mem(max_v * 8);
+    let read_in_loop: raw i64 = alloc_mem(max_v * 8);
+
+    // Find LABEL -> backward JUMP natural loops
+    let prev_lbl: IRInst = nil;
+    let lbl = fn_obj.inst_head;
+    while lbl != nil {
+        if lbl.op == IR_OP_LABEL && str_len(lbl.label) > 0 {
+            let cur = lbl.next;
+            let back_jump: IRInst = nil;
+            let seen_nested_jump_out = false;
+            while cur != nil && back_jump == nil {
+                if cur.op == IR_OP_JUMP && str_eq(cur.label, lbl.label) {
+                    back_jump = cur;
+                }
+                cur = cur.next;
+            }
+            if back_jump != nil && prev_lbl != nil &&
+               prev_lbl.op != IR_OP_JUMP && prev_lbl.op != IR_OP_RETURN {
+                // Verify no other JUMP/BRANCH in function targets lbl.label (guarantees fallthrough preheader dominance)
+                let other_refs: i64 = 0;
+                let chk = fn_obj.inst_head;
+                while chk != nil {
+                    if chk != back_jump && (chk.op == IR_OP_JUMP || chk.op == IR_OP_BRANCH) && str_eq(chk.label, lbl.label) {
+                        other_refs = other_refs + 1;
+                    }
+                    chk = chk.next;
+                }
+                if other_refs == 0 {
+                let z: i64 = 0;
+                while z < max_v {
+                    written_in_loop[z] = 0;
+                    read_in_loop[z] = 0;
+                    z = z + 1;
+                }
+                // Count writes & reads in [lbl.next .. back_jump]
+                let scan = lbl.next;
+                while scan != nil && scan != back_jump {
+                    if scan.op != 0 {
+                        if opt_writes_dest_reg(scan.op) && scan.dest > 0 && scan.dest < max_v {
+                            written_in_loop[scan.dest] = written_in_loop[scan.dest] + 1;
+                        }
+                        if scan.src1 > 0 && scan.src1 < max_v { read_in_loop[scan.src1] = read_in_loop[scan.src1] + 1; }
+                        if scan.src2 > 0 && scan.src2 < max_v { read_in_loop[scan.src2] = read_in_loop[scan.src2] + 1; }
+                    }
+                    scan = scan.next;
+                }
+                // Only hoist instructions in the loop header/pre-branch region so dominance is guaranteed
+                let prev_c = lbl;
+                let c = lbl.next;
+                let stop_hoist = false;
+                while c != nil && c != back_jump && !stop_hoist {
+                    if c.op == IR_OP_BRANCH || c.op == IR_OP_JUMP || c.op == IR_OP_LABEL {
+                        stop_hoist = true;
+                    } else {
+                        let hoist = false;
+                        if (c.op == IR_OP_CONST_INT || c.op == IR_OP_CONST_BOOL ||
+                            c.op == IR_OP_BIN_OP || c.op == IR_OP_UN_OP) &&
+                           c.type_kind != 9 && c.type_kind != 10 &&
+                           c.dest > 0 && c.dest < max_v && written_in_loop[c.dest] == 1 {
+                            let safe_op = true;
+                            if c.op == IR_OP_BIN_OP && (str_eq(c.str_val, "/") || str_eq(c.str_val, "%")) {
+                                safe_op = false;
+                            }
+                            let inv1 = (c.src1 <= 0 || c.src1 >= max_v || written_in_loop[c.src1] == 0);
+                            let inv2 = (c.src2 <= 0 || c.src2 >= max_v || written_in_loop[c.src2] == 0);
+                            if safe_op && inv1 && inv2 {
+                                hoist = true;
+                            }
+                        }
+                        let nxt = c.next;
+                        if hoist {
+                            prev_c.next = nxt;
+                            prev_lbl.next = c;
+                            c.next = lbl;
+                            prev_lbl = c;
+                        } else {
+                            prev_c = c;
+                        }
+                        c = nxt;
+                    }
+                }
+                }
+            }
+        }
+        prev_lbl = lbl;
+        lbl = lbl.next;
+    }
+
+    free_mem(written_in_loop);
+    free_mem(read_in_loop);
+}
+
+// ----------------------------------------------------------------------------
+// 8. Tail Call Optimization (TCO) & Escape Analysis
+// ----------------------------------------------------------------------------
+
+fn opt_tco_get_call_arg(call_inst: IRInst, idx: i64) -> i64 {
+    if idx == 0 { return call_inst.src1; }
+    if idx == 1 { return call_inst.src2; }
+    if idx == 2 { return call_inst.offset; }
+    if idx == 3 { return call_inst.int_val; }
+    if idx == 4 { return call_inst.extra; }
+    if call_inst.extra_args != nil {
+        return call_inst.extra_args[idx];
+    }
+    return 0;
+}
+
+fn opt_tco_is_builtin(name: string) -> bool {
+    if str_eq(name, "print") || str_eq(name, "alloc_mem") || str_eq(name, "free_mem") ||
+       str_eq(name, "read_file") || str_eq(name, "write_file") || str_eq(name, "file_size") ||
+       str_eq(name, "time_now") || str_eq(name, "sleep") || str_eq(name, "get_cmd_arg") ||
+       str_eq(name, "strong_retain") || str_eq(name, "strong_release") ||
+       str_eq(name, "weak_retain") || str_eq(name, "weak_release") ||
+       str_eq(name, "weak_from") || str_eq(name, "weak_upgrade") ||
+       str_starts_with_prefix(name, "simd_") || str_starts_with_prefix(name, "__gat_") {
+        return true;
+    }
+    return false;
+}
+
+fn opt_tco(ir_ctx: IRContext, fn_obj: IRFunc) {
+    if fn_obj.inst_head == nil { return; }
+    if str_eq(fn_obj.name, "main") || str_eq(fn_obj.name, "__gat_entry") { return; }
+
+    let has_stack_obj = false;
+    let scan = fn_obj.inst_head;
+    while scan != nil {
+        if scan.op == IR_OP_ALLOC_STACK && scan.extra == 1 {
+            has_stack_obj = true;
+        }
+        scan = scan.next;
+    }
+
+    let tco_label = str_concat(".L_tco_", fn_obj.name);
+    let inserted_label = false;
+
+    let prev: IRInst = nil;
+    let inst = fn_obj.inst_head;
+    while inst != nil {
+        if inst.op == IR_OP_CALL {
+            let nxt = inst.next;
+            while nxt != nil && nxt.op == 0 { nxt = nxt.next; }
+
+            let copy_inst: IRInst = nil;
+            let ret_inst: IRInst = nil;
+            if nxt != nil && nxt.op == IR_OP_RETURN {
+                if (fn_obj.ret_type_kind == 0 && nxt.src1 == 0) || (nxt.src1 == inst.dest) {
+                    ret_inst = nxt;
+                }
+            } else if nxt != nil && nxt.op == IR_OP_COPY && nxt.src1 == inst.dest {
+                let nxt2 = nxt.next;
+                while nxt2 != nil && nxt2.op == 0 { nxt2 = nxt2.next; }
+                if nxt2 != nil && nxt2.op == IR_OP_RETURN && nxt2.src1 == nxt.dest {
+                    copy_inst = nxt;
+                    ret_inst = nxt2;
+                }
+            }
+
+            let did_tco = false;
+            if ret_inst != nil {
+                if str_eq(inst.str_val, fn_obj.name) &&
+                   inst.arg_count == fn_obj.param_count &&
+                   fn_obj.param_count <= 16 &&
+                   fn_obj.param_float_mask == 0 && fn_obj.param_extra_float_mask == 0 {
+                    // Self-tail recursion -> param copies + JUMP .L_tco_<fn>
+                    if !inserted_label {
+                        let lbl = opt_make_inst(IR_OP_LABEL, 0, 0);
+                        lbl.label = tco_label;
+                        lbl.next = fn_obj.inst_head;
+                        fn_obj.inst_head = lbl;
+                        inserted_label = true;
+                    }
+                    let base_tmp = fn_obj.max_local + 1;
+                    let pc = fn_obj.param_count;
+                    if pc > 0 {
+                        fn_obj.max_local = fn_obj.max_local + pc;
+                    }
+                    let tail_chain_head: IRInst = nil;
+                    let tail_chain_tail: IRInst = nil;
+                    let pi: i64 = 0;
+                    while pi < pc {
+                        let arg_reg = opt_tco_get_call_arg(inst, pi);
+                        let cp1 = opt_make_inst(IR_OP_COPY, base_tmp + pi, arg_reg);
+                        if tail_chain_head == nil {
+                            tail_chain_head = cp1; tail_chain_tail = cp1;
+                        } else {
+                            tail_chain_tail.next = cp1; tail_chain_tail = cp1;
+                        }
+                        pi = pi + 1;
+                    }
+                    pi = 0;
+                    while pi < pc {
+                        let cp2 = opt_make_inst(IR_OP_COPY, pi + 1, base_tmp + pi);
+                        tail_chain_tail.next = cp2; tail_chain_tail = cp2;
+                        pi = pi + 1;
+                    }
+                    let jmp = opt_make_inst(IR_OP_JUMP, 0, 0);
+                    jmp.label = tco_label;
+                    if tail_chain_head == nil {
+                        tail_chain_head = jmp; tail_chain_tail = jmp;
+                    } else {
+                        tail_chain_tail.next = jmp; tail_chain_tail = jmp;
+                    }
+                    if copy_inst != nil { copy_inst.op = 0; }
+                    ret_inst.op = 0;
+                    tail_chain_tail.next = inst.next;
+                    if prev == nil {
+                        if inserted_label && fn_obj.inst_head != nil && fn_obj.inst_head.op == IR_OP_LABEL {
+                            fn_obj.inst_head.next = tail_chain_head;
+                        } else {
+                            fn_obj.inst_head = tail_chain_head;
+                        }
+                    } else {
+                        prev.next = tail_chain_head;
+                    }
+                    if fn_obj.inst_tail == inst { fn_obj.inst_tail = tail_chain_tail; }
+                    inst = tail_chain_tail.next;
+                    prev = tail_chain_tail;
+                    did_tco = true;
+                } else if !has_stack_obj && opt_find_func(ir_ctx, inst.str_val) != nil &&
+                          inst.arg_count <= 4 && inst.float_mask == 0 && inst.extra_float_mask == 0 {
+                    // Sibling tail call (verified user IRFunc only)
+                    inst.op = 29; // IR_OP_TAIL_CALL
+                    if copy_inst != nil { copy_inst.op = 0; }
+                    ret_inst.op = 0;
+                }
+            }
+            if did_tco {
+                // inst and prev already advanced
+            } else {
+                prev = inst;
+                inst = inst.next;
+            }
+        } else {
+            prev = inst;
+            inst = inst.next;
+        }
+    }
+}
+
+fn opt_escape_analysis(fn_obj: IRFunc) {
+    let max_v = fn_obj.max_local + 64;
+    if max_v <= 1 { return; }
+    let escaped: raw i64 = alloc_mem(max_v * 8);
+    let has_release: raw i64 = alloc_mem(max_v * 8);
+    let i: i64 = 0;
+    while i < max_v {
+        escaped[i] = 0;
+        has_release[i] = 0;
+        i = i + 1;
+    }
+
+    let inst = fn_obj.inst_head;
+    while inst != nil {
+        let op = inst.op;
+        if op == IR_OP_RETURN && inst.src1 > 0 && inst.src1 < max_v {
+            escaped[inst.src1] = 1;
+        } else if op == IR_OP_STORE && inst.src1 > 0 && inst.src1 < max_v {
+            escaped[inst.src1] = 1;
+        } else if op == IR_OP_STORE_INDEX {
+            if inst.src1 > 0 && inst.src1 < max_v { escaped[inst.src1] = 1; }
+            if inst.extra > 0 && inst.extra < max_v { escaped[inst.extra] = 1; }
+        } else if op == IR_OP_PRINT && inst.src1 > 0 && inst.src1 < max_v {
+            escaped[inst.src1] = 1;
+        } else if op == IR_OP_CALL || op == 29 || op == 30 {
+            let ac = inst.arg_count;
+            let ai: i64 = 0;
+            while ai < ac {
+                let ar = opt_tco_get_call_arg(inst, ai);
+                if ar > 0 && ar < max_v { escaped[ar] = 1; }
+                ai = ai + 1;
+            }
+        } else if op == IR_OP_CALL_INDIRECT {
+            if inst.src1 > 0 && inst.src1 < max_v { escaped[inst.src1] = 1; }
+            if inst.src2 > 0 && inst.src2 < max_v { escaped[inst.src2] = 1; }
+            if inst.offset > 0 && inst.offset < max_v { escaped[inst.offset] = 1; }
+            if inst.int_val > 0 && inst.int_val < max_v { escaped[inst.int_val] = 1; }
+            if inst.extra > 0 && inst.extra < max_v { escaped[inst.extra] = 1; }
+        } else if op == 28 /* IR_OP_MAKE_CLOSURE */ {
+            if inst.src1 > 0 && inst.src1 < max_v { escaped[inst.src1] = 1; }
+            if inst.src2 > 0 && inst.src2 < max_v { escaped[inst.src2] = 1; }
+        } else if op == IR_OP_RELEASE || op == IR_OP_WEAK_RETAIN || op == IR_OP_WEAK_RELEASE {
+            if inst.src1 > 0 && inst.src1 < max_v { has_release[inst.src1] = 1; }
+        }
+        inst = inst.next;
+    }
+
+    // Propagate escape backward/forward across COPY chains
+    let pass: i64 = 0;
+    while pass < 4 {
+        inst = fn_obj.inst_head;
+        while inst != nil {
+            if inst.op == IR_OP_COPY && inst.dest > 0 && inst.dest < max_v && inst.src1 > 0 && inst.src1 < max_v {
+                if escaped[inst.dest] == 1 { escaped[inst.src1] = 1; }
+                if escaped[inst.src1] == 1 { escaped[inst.dest] = 1; }
+            }
+            inst = inst.next;
+        }
+        pass = pass + 1;
+    }
+
+    // Mark eligible non-escaping ALLOC_STACK & demote non-escaping ALLOC_HEAP (no deinit)
+    inst = fn_obj.inst_head;
+    while inst != nil {
+        if inst.op == IR_OP_ALLOC_STACK && inst.dest > 0 && inst.dest < max_v {
+            if escaped[inst.dest] == 0 && inst.offset <= 512 {
+                inst.extra = 1;
+            }
+        } else if inst.op == IR_OP_ALLOC_HEAP && inst.dest > 0 && inst.dest < max_v {
+            if escaped[inst.dest] == 0 && has_release[inst.dest] == 0 && inst.int_val == 0 && inst.offset <= 256 {
+                inst.op = IR_OP_ALLOC_STACK;
+                inst.extra = 1;
+                inst.type_is_ref = 0;
+            }
+        }
+        inst = inst.next;
+    }
+
+    free_mem(escaped);
+    free_mem(has_release);
+}
+
+// ----------------------------------------------------------------------------
+// 9. Function & Program Optimization Pipeline
 // ----------------------------------------------------------------------------
 
 fn opt_optimize_function(fn_obj: IRFunc) {
     opt_constant_fold(fn_obj);
     opt_copy_prop(fn_obj);
+    opt_cse(fn_obj);
+    opt_copy_prop(fn_obj);
+    opt_licm(fn_obj);
     opt_branch_fold(fn_obj);
     opt_dead_code_eliminate(fn_obj);
     opt_dead_store_eliminate(fn_obj);
@@ -1063,5 +1585,12 @@ fn opt_optimize_program(ir_ctx: IRContext) {
             fn_cur = fn_cur.next;
         }
         round = round + 1;
+    }
+    let fn_fin = ir_ctx.funcs_head;
+    while fn_fin != nil {
+        opt_escape_analysis(fn_fin);
+        opt_tco(ir_ctx, fn_fin);
+        opt_dead_code_eliminate(fn_fin);
+        fn_fin = fn_fin.next;
     }
 }

@@ -19,6 +19,7 @@ class TypeChecker {
     diags_head: DiagEntry;
     diags_tail: DiagEntry;
     cur_ret_type: string;
+    externs_head: Symbol;
 }
 
 fn tc_new() -> TypeChecker {
@@ -34,7 +35,8 @@ fn tc_new() -> TypeChecker {
         silent_mode: 0,
         diags_head: nil,
         diags_tail: nil,
-        cur_ret_type: ""
+        cur_ret_type: "",
+        externs_head: nil
     };
 
     tc_add_primitive(tc, "void", TYPE_VOID, 0);
@@ -192,6 +194,47 @@ fn tc_slice_elem_type(t_name: string) -> string {
         }
     }
     return "";
+}
+
+fn tc_fixed_arr_elem_type(t_name: string) -> string {
+    if str_len(t_name) <= 5 { return ""; }
+    if !str_eq(str_sub(t_name, 0, 5), "Arr__") { return ""; }
+    let len = str_len(t_name);
+    let i = len - 2;
+    while i >= 5 {
+        if str_eq(str_sub(t_name, i, 2), "__") {
+            return str_sub(t_name, 5, i - 5);
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+fn tc_fixed_arr_len(t_name: string) -> i64 {
+    if str_len(t_name) <= 5 { return 0; }
+    if !str_eq(str_sub(t_name, 0, 5), "Arr__") { return 0; }
+    let len = str_len(t_name);
+    let i = len - 2;
+    while i >= 5 {
+        if str_eq(str_sub(t_name, i, 2), "__") {
+            let ns = str_sub(t_name, i + 2, len - (i + 2));
+            let val: i64 = 0;
+            let k: i64 = 0;
+            let nlen = str_len(ns);
+            while k < nlen {
+                let c = str_char(ns, k);
+                if c >= 48 && c <= 57 {
+                    val = val * 10 + (c - 48);
+                } else {
+                    return 0;
+                }
+                k = k + 1;
+            }
+            return val;
+        }
+        i = i - 1;
+    }
+    return 0;
 }
 
 fn tc_is_option_type(t_name: string) -> bool {
@@ -374,14 +417,26 @@ fn tc_is_builtin(name: string) -> bool {
        str_eq(name, "__gat_net_bind") || str_eq(name, "__gat_net_listen") ||
        str_eq(name, "__gat_net_accept") || str_eq(name, "__gat_net_send") ||
        str_eq(name, "__gat_net_recv") || str_eq(name, "__gat_net_close") ||
-       str_eq(name, "simd_i32x4_add") || str_eq(name, "simd_i32x4_mul") ||
-       str_eq(name, "simd_i64x2_add") ||
+       str_eq(name, "simd_i32x4_add") || str_eq(name, "simd_i32x4_sub") || str_eq(name, "simd_i32x4_mul") ||
+       str_eq(name, "simd_i32x4_min") || str_eq(name, "simd_i32x4_max") || str_eq(name, "simd_i32x4_splat") ||
+       str_eq(name, "simd_i64x2_add") || str_eq(name, "simd_i64x2_sub") ||
        str_eq(name, "simd_i32x4_and") || str_eq(name, "simd_i32x4_or") || str_eq(name, "simd_i32x4_xor") ||
-       str_eq(name, "simd_f32x4_add") || str_eq(name, "simd_f64x2_add") ||
-       str_eq(name, "__gat_simd_i32x4_add") || str_eq(name, "__gat_simd_i32x4_mul") ||
-       str_eq(name, "__gat_simd_i64x2_add") ||
+       str_eq(name, "simd_f32x4_add") || str_eq(name, "simd_f32x4_sub") || str_eq(name, "simd_f32x4_mul") ||
+       str_eq(name, "simd_f32x4_div") || str_eq(name, "simd_f32x4_min") || str_eq(name, "simd_f32x4_max") ||
+       str_eq(name, "simd_f32x4_sqrt") ||
+       str_eq(name, "simd_f64x2_add") || str_eq(name, "simd_f64x2_sub") || str_eq(name, "simd_f64x2_mul") ||
+       str_eq(name, "simd_f64x2_div") || str_eq(name, "simd_f64x2_min") || str_eq(name, "simd_f64x2_max") ||
+       str_eq(name, "simd_f64x2_sqrt") || str_eq(name, "simd_f64x2_splat") || str_eq(name, "simd_f64x2_hadd") ||
+       str_eq(name, "__gat_simd_i32x4_add") || str_eq(name, "__gat_simd_i32x4_sub") || str_eq(name, "__gat_simd_i32x4_mul") ||
+       str_eq(name, "__gat_simd_i32x4_min") || str_eq(name, "__gat_simd_i32x4_max") || str_eq(name, "__gat_simd_i32x4_splat") ||
+       str_eq(name, "__gat_simd_i64x2_add") || str_eq(name, "__gat_simd_i64x2_sub") ||
        str_eq(name, "__gat_simd_i32x4_and") || str_eq(name, "__gat_simd_i32x4_or") || str_eq(name, "__gat_simd_i32x4_xor") ||
-       str_eq(name, "__gat_simd_f32x4_add") || str_eq(name, "__gat_simd_f64x2_add") ||
+       str_eq(name, "__gat_simd_f32x4_add") || str_eq(name, "__gat_simd_f32x4_sub") || str_eq(name, "__gat_simd_f32x4_mul") ||
+       str_eq(name, "__gat_simd_f32x4_div") || str_eq(name, "__gat_simd_f32x4_min") || str_eq(name, "__gat_simd_f32x4_max") ||
+       str_eq(name, "__gat_simd_f32x4_sqrt") ||
+       str_eq(name, "__gat_simd_f64x2_add") || str_eq(name, "__gat_simd_f64x2_sub") || str_eq(name, "__gat_simd_f64x2_mul") ||
+       str_eq(name, "__gat_simd_f64x2_div") || str_eq(name, "__gat_simd_f64x2_min") || str_eq(name, "__gat_simd_f64x2_max") ||
+       str_eq(name, "__gat_simd_f64x2_sqrt") || str_eq(name, "__gat_simd_f64x2_splat") || str_eq(name, "__gat_simd_f64x2_hadd") ||
        str_eq(name, "event_poll_create") || str_eq(name, "event_poll_wait") || str_eq(name, "event_poll_close") ||
        str_eq(name, "__gat_event_poll_create") || str_eq(name, "__gat_event_poll_wait") || str_eq(name, "__gat_event_poll_close") ||
        str_eq(name, "net_set_nonblock") || str_eq(name, "__gat_net_set_nonblock") ||
@@ -397,6 +452,17 @@ fn tc_is_builtin(name: string) -> bool {
        str_eq(name, "str_from_f64") || str_eq(name, "str_from_f32") ||
        str_eq(name, "__gat_str_from_f64") || str_eq(name, "__gat_str_from_f32") ||
        str_eq(name, "time_now") || str_eq(name, "__gat_time_now") ||
+       str_eq(name, "time_now_ms") || str_eq(name, "__gat_time_now_ms") ||
+       str_eq(name, "time_now_ns") || str_eq(name, "__gat_time_now_ns") ||
+       str_eq(name, "time_mono_ns") || str_eq(name, "__gat_time_mono_ns") ||
+       str_eq(name, "get_cmd_argc") || str_eq(name, "__gat_get_cmd_argc") ||
+       str_eq(name, "get_env") || str_eq(name, "__gat_get_env") ||
+       str_eq(name, "ffi_open") || str_eq(name, "__gat_ffi_open") ||
+       str_eq(name, "ffi_sym") || str_eq(name, "__gat_ffi_sym") ||
+       str_eq(name, "ffi_close") || str_eq(name, "__gat_ffi_close") ||
+       str_eq(name, "ffi_call0") || str_eq(name, "ffi_call1") ||
+       str_eq(name, "ffi_call2") || str_eq(name, "ffi_call3") ||
+       str_eq(name, "ffi_call4") ||
        str_eq(name, "__gat_closure_env") || str_eq(name, "__gat_make_closure") {
         return true;
     }
@@ -677,6 +743,45 @@ fn tc_register_decl(tc: TypeChecker, decl: ASTNode) {
         return;
     }
 
+    if decl.kind == 49 /* AST_EXTERN_DECL */ {
+        let lib_name = decl.str_val;
+        let f = decl.child;
+        while f != nil {
+            let pcount: i64 = 0;
+            let p = f.left;
+            while p != nil {
+                pcount = pcount + 1;
+                p = p.next;
+            }
+            let rtype = f.type_name;
+            if str_len(rtype) == 0 { rtype = "void"; }
+            let fsym = new Symbol {
+                name: f.str_val,
+                type_name: rtype,
+                type_kind: tc_type_kind_from_name(tc, rtype),
+                is_ref: 0,
+                size: 8,
+                offset: pcount,
+                next: nil
+            };
+            if tc.funcs_head == nil { tc.funcs_head = fsym; tc.funcs_tail = fsym; }
+            else { tc.funcs_tail.next = fsym; tc.funcs_tail = fsym; }
+
+            let esym = new Symbol {
+                name: f.str_val,
+                type_name: lib_name,
+                type_kind: TYPE_FN,
+                is_ref: 0,
+                size: 8,
+                offset: pcount,
+                next: tc.externs_head
+            };
+            tc.externs_head = esym;
+            f = f.next;
+        }
+        return;
+    }
+
     if decl.kind == AST_LET_STMT {
         let sym = new Symbol {
             name: decl.str_val,
@@ -760,13 +865,17 @@ fn tc_builtin_ret_type(name: string) -> string {
        str_eq(name, "str_from_int") || str_eq(name, "get_cmd_arg") ||
        str_eq(name, "read_file") || str_eq(name, "get_temp_dir") ||
        str_eq(name, "str_from_f64") || str_eq(name, "__gat_str_from_f64") ||
-       str_eq(name, "str_from_f32") || str_eq(name, "__gat_str_from_f32") {
+       str_eq(name, "str_from_f32") || str_eq(name, "__gat_str_from_f32") ||
+       str_eq(name, "get_env") || str_eq(name, "__gat_get_env") {
         return "string";
     }
     if str_eq(name, "str_eq") || str_eq(name, "delete_file") ||
        str_eq(name, "strong_retain_if_nonzero") || str_eq(name, "__gat_strong_retain_if_nonzero") {
         return "bool";
     }
+    if str_eq(name, "simd_f64x2_hadd") || str_eq(name, "__gat_simd_f64x2_hadd") { return "f64"; }
+    if str_eq(name, "ffi_open") || str_eq(name, "__gat_ffi_open") ||
+       str_eq(name, "ffi_sym") || str_eq(name, "__gat_ffi_sym") { return "raw i8"; }
     if str_eq(name, "__gat_closure_env") { return "raw i8"; }
     if str_eq(name, "__gat_make_closure") { return "i64"; }
     return "i64";
@@ -797,6 +906,19 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
             a = a.next;
         }
         return tc_set_expr_type(tc, expr, "void");
+    }
+
+    if expr.kind == 50 /* AST_FIXED_ARR_LIT */ {
+        let elem_t = tc_check_expr(tc, expr.left, locals);
+        if str_len(elem_t) == 0 { elem_t = "i64"; }
+        if expr.right != nil { tc_check_expr(tc, expr.right, locals); }
+        let n_val = expr.int_val;
+        if n_val <= 0 && expr.right != nil && expr.right.kind == AST_INT_LIT {
+            n_val = expr.right.int_val;
+            expr.int_val = n_val;
+        }
+        let arr_t = str_concat("Arr__", str_concat(elem_t, str_concat("__", str_from_int(n_val))));
+        return tc_set_expr_type(tc, expr, arr_t);
     }
 
     if expr.kind == AST_ARRAY_LIT {
@@ -1081,6 +1203,9 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
             }
         }
         let base_t = tc_check_expr(tc, expr.left, locals);
+        if str_eq(expr.str_val, "len") && str_len(tc_fixed_arr_elem_type(base_t)) > 0 {
+            return tc_set_expr_type(tc, expr, "i64");
+        }
         let ti = tc_find_type(tc, base_t);
         if ti != nil {
             let ft = tc_get_field_type(ti, expr.str_val);
@@ -1103,6 +1228,10 @@ fn tc_check_expr(tc: TypeChecker, expr: ASTNode, locals: Symbol) -> string {
         let sl_e = tc_slice_elem_type(base_t);
         if str_len(sl_e) > 0 {
             return tc_set_expr_type(tc, expr, sl_e);
+        }
+        let fa_e = tc_fixed_arr_elem_type(base_t);
+        if str_len(fa_e) > 0 {
+            return tc_set_expr_type(tc, expr, fa_e);
         }
         if str_len(base_t) > 4 {
             if str_eq(str_sub(base_t, 0, 4), "raw ") {

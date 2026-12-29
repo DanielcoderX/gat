@@ -72,6 +72,8 @@ let TOK_DYN: i64 = 70;
 let TOK_ILLEGAL: i64 = 71;
 let TOK_PUB: i64 = 72;
 let TOK_TYPE: i64 = 73;
+let TOK_CONST: i64 = 74;
+let TOK_EXTERN: i64 = 75;
 
 fn token_kind_name(kind: i64) -> string {
     if kind == TOK_EOF { return "end of file"; }
@@ -188,6 +190,10 @@ let AST_IMPL_DECL: i64 = 43;
 let AST_DESTRUCT_LET: i64 = 44;
 let AST_COMPILE_ERR: i64 = 45;
 let AST_ASSOC_TYPE_DECL: i64 = 46;
+let AST_FOR_STMT: i64 = 47;
+let AST_CONST_DECL: i64 = 48;
+let AST_EXTERN_DECL: i64 = 49;
+let AST_FIXED_ARR_LIT: i64 = 50;
 
 // IR Opcode Kinds
 let IR_OP_ALLOC_HEAP: i64 = 1;
@@ -218,6 +224,8 @@ let IR_OP_CONST_FLOAT: i64 = 25;
 let IR_OP_CAST: i64 = 26;
 let IR_OP_CLOSURE_ENV: i64 = 27;
 let IR_OP_MAKE_CLOSURE: i64 = 28;
+let IR_OP_TAIL_CALL: i64 = 29;
+let IR_OP_CALL_FFI: i64 = 30;
 
 // Type Kinds
 let TYPE_VOID: i64 = 0;

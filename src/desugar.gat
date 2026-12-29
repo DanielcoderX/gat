@@ -1377,13 +1377,57 @@ fn desugar_find_assoc_type(prog: ASTNode, qname: string) -> string {
     return "";
 }
 
+fn desugar_resolve_assoc_type_str(prog: ASTNode, tname: string) -> string {
+    if str_len(tname) == 0 || !desugar_has_dot(tname) { return tname; }
+    let direct = desugar_find_assoc_type(prog, tname);
+    if str_len(direct) > 0 { return direct; }
+    let len = str_len(tname);
+    let i: i64 = 0;
+    let out = "";
+    let changed = false;
+    while i < len {
+        let c = str_char(tname, i);
+        let is_id = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46;
+        if is_id {
+            let j = i;
+            let has_d = false;
+            let scanning = true;
+            while j < len && scanning {
+                let cj = str_char(tname, j);
+                let ok = (cj >= 48 && cj <= 57) || (cj >= 65 && cj <= 90) || (cj >= 97 && cj <= 122) || cj == 95 || cj == 46;
+                if ok {
+                    if cj == 46 { has_d = true; }
+                    j = j + 1;
+                } else {
+                    scanning = false;
+                }
+            }
+            let tok = str_sub(tname, i, j - i);
+            if has_d {
+                let mapped = desugar_find_assoc_type(prog, tok);
+                if str_len(mapped) > 0 {
+                    out = str_concat(out, mapped);
+                    changed = true;
+                } else {
+                    out = str_concat(out, tok);
+                }
+            } else {
+                out = str_concat(out, tok);
+            }
+            i = j;
+        } else {
+            out = str_concat(out, str_sub(tname, i, 1));
+            i = i + 1;
+        }
+    }
+    if changed { return out; }
+    return tname;
+}
+
 fn desugar_resolve_assoc_in_ast(prog: ASTNode, node: ASTNode) {
     if node == nil || node.kind == 46 /* AST_ASSOC_TYPE_DECL */ { return; }
     if str_len(node.type_name) > 0 && desugar_has_dot(node.type_name) {
-        let resolved = desugar_find_assoc_type(prog, node.type_name);
-        if str_len(resolved) > 0 {
-            node.type_name = resolved;
-        }
+        node.type_name = desugar_resolve_assoc_type_str(prog, node.type_name);
     }
     desugar_resolve_assoc_in_ast(prog, node.left);
     desugar_resolve_assoc_in_ast(prog, node.right);
@@ -2085,7 +2129,9 @@ fn desugar_lower_remaining_methods(prog: ASTNode, node: ASTNode, locals: Desugar
 fn monomorphize_program(prog: ASTNode) {
     if prog == nil { return; }
 
+    desugar_eval_consts(prog);
     desugar_ergonomics(prog);
+    desugar_for_loops(prog);
 
     monomorph_lower_nongeneric_methods(prog);
 
@@ -3040,7 +3086,23 @@ fn desugar_lower_async_fn(prog: ASTNode, async_rets: DesugarSym, fn_decl: ASTNod
     let orig_ret = fn_decl.type_name;
     if str_len(orig_ret) == 0 { orig_ret = "void"; }
 
-    let frame_class = str_concat("__AsyncFrame_", fn_name);
+    let safe_name = fn_name;
+    let sn_len = str_len(fn_name);
+    if desugar_has_dot(fn_name) {
+        let out_n = "";
+        let si: i64 = 0;
+        while si < sn_len {
+            let ch_s = str_sub(fn_name, si, 1);
+            if str_eq(ch_s, ".") {
+                out_n = str_concat(out_n, "__");
+            } else {
+                out_n = str_concat(out_n, ch_s);
+            }
+            si = si + 1;
+        }
+        safe_name = out_n;
+    }
+    let frame_class = str_concat("__AsyncFrame_", safe_name);
     let step_fn_name = str_concat("__async_step_", fn_name);
 
     // Build initial param sym table
@@ -3473,5 +3535,464 @@ fn desugar_coroutines(prog: ASTNode) {
             }
         }
         cur = cur.next;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// M3A: desugar_for_loops (Iterator trait + Vec<T> + Slice/Array lowering)
+// ----------------------------------------------------------------------------
+
+fn desugar_make_for_iter_block(var_name: string, coll_expr: ASTNode, body_block: ASTNode, seq_id: i64) -> ASTNode {
+    let sfx = str_concat("_", str_from_int(seq_id));
+    let it_var = str_concat(str_concat("__it_", var_name), sfx);
+    let done_var = str_concat(str_concat("__done_", var_name), sfx);
+    let opt_var = str_concat(str_concat("__opt_", var_name), sfx);
+
+    let init_it = new ASTNode {
+        kind: AST_LET_STMT, str_val: it_var, type_name: "",
+        left: coll_expr, right: nil, child: nil, next: nil
+    };
+    let init_done = new ASTNode {
+        kind: AST_LET_STMT, str_val: done_var, type_name: "bool",
+        left: new ASTNode { kind: AST_BOOL_LIT, str_val: "false", int_val: 0, left: nil, right: nil, child: nil, next: nil },
+        right: nil, child: nil, next: nil
+    };
+    // __opt = __it.next()
+    let call_next = new ASTNode {
+        kind: AST_METHOD_CALL, str_val: "next", int_val: 0,
+        left: desugar_make_ident(it_var),
+        right: nil, child: nil, next: nil
+    };
+    let let_opt = new ASTNode {
+        kind: AST_LET_STMT, str_val: opt_var, type_name: "",
+        left: call_next, right: nil, child: nil, next: nil
+    };
+    // if option_is_some(__opt) { let var_name = option_unwrap(__opt); body } else { __done = true; }
+    let is_some_call = new ASTNode {
+        kind: AST_CALL, str_val: "option_is_some", int_val: 0,
+        left: nil, right: nil,
+        child: desugar_make_ident(opt_var),
+        next: nil
+    };
+    let unwrap_call = new ASTNode {
+        kind: AST_CALL, str_val: "option_unwrap", int_val: 0,
+        left: nil, right: nil,
+        child: desugar_make_ident(opt_var),
+        next: nil
+    };
+    let bind_item = new ASTNode {
+        kind: AST_LET_STMT, str_val: var_name, type_name: "",
+        left: unwrap_call, right: nil, child: nil, next: body_block.child
+    };
+    body_block.child = bind_item;
+    let set_done = new ASTNode {
+        kind: AST_ASSIGN_STMT, str_val: "", int_val: 0,
+        left: desugar_make_ident(done_var),
+        right: new ASTNode { kind: AST_BOOL_LIT, str_val: "true", int_val: 1, left: nil, right: nil, child: nil, next: nil },
+        child: nil, next: nil
+    };
+    let else_blk = new ASTNode {
+        kind: AST_BLOCK, str_val: "", int_val: 0,
+        left: nil, right: nil, child: set_done, next: nil
+    };
+    let if_stmt = new ASTNode {
+        kind: AST_IF_STMT, str_val: "", int_val: 0,
+        left: is_some_call, right: body_block, child: else_blk, next: nil
+    };
+    let_opt.next = if_stmt;
+    let wbody = new ASTNode {
+        kind: AST_BLOCK, str_val: "", int_val: 0,
+        left: nil, right: nil, child: let_opt, next: nil
+    };
+    let cond = new ASTNode {
+        kind: AST_UN_OP, str_val: "!", int_val: 0,
+        left: desugar_make_ident(done_var), right: nil, child: nil, next: nil
+    };
+    let wstmt = new ASTNode {
+        kind: AST_WHILE_STMT, str_val: "", int_val: 0,
+        left: cond, right: wbody, child: nil, next: nil
+    };
+    init_it.next = init_done;
+    init_done.next = wstmt;
+    return new ASTNode {
+        kind: AST_BLOCK, str_val: "", int_val: 0,
+        left: nil, right: nil, child: init_it, next: nil
+    };
+}
+
+fn desugar_make_for_index_block(var_name: string, coll_expr: ASTNode, body_block: ASTNode, use_vec_methods: bool, seq_id: i64) -> ASTNode {
+    let sfx = str_concat("_", str_from_int(seq_id));
+    let idx_var = str_concat(str_concat("__idx_", var_name), sfx);
+    let coll_var = str_concat(str_concat("__coll_", var_name), sfx);
+
+    let init_coll = new ASTNode {
+        kind: AST_LET_STMT, str_val: coll_var, type_name: "",
+        left: coll_expr, right: nil, child: nil, next: nil
+    };
+    let init_idx = new ASTNode {
+        kind: AST_LET_STMT, str_val: idx_var, type_name: "i64",
+        left: desugar_make_int(0), right: nil, child: nil, next: nil
+    };
+    let len_expr: ASTNode = nil;
+    let item_expr: ASTNode = nil;
+    if use_vec_methods {
+        len_expr = new ASTNode {
+            kind: AST_METHOD_CALL, str_val: "len", int_val: 0,
+            left: desugar_make_ident(coll_var),
+            right: nil, child: nil, next: nil
+        };
+        let get_call = new ASTNode {
+            kind: AST_METHOD_CALL, str_val: "get", int_val: 0,
+            left: desugar_make_ident(coll_var),
+            right: nil, child: desugar_make_ident(idx_var), next: nil
+        };
+        item_expr = new ASTNode {
+            kind: AST_CALL, str_val: "option_unwrap", int_val: 0,
+            left: nil, right: nil,
+            child: get_call, next: nil
+        };
+    } else {
+        len_expr = new ASTNode {
+            kind: AST_MEMBER, str_val: "len", int_val: 0,
+            left: desugar_make_ident(coll_var), right: nil, child: nil, next: nil
+        };
+        item_expr = new ASTNode {
+            kind: AST_INDEX, str_val: "", int_val: 0,
+            left: desugar_make_ident(coll_var), right: desugar_make_ident(idx_var),
+            child: nil, next: nil
+        };
+    }
+    let cond = new ASTNode {
+        kind: AST_BIN_OP, str_val: "<", int_val: 0,
+        left: desugar_make_ident(idx_var), right: len_expr, child: nil, next: nil
+    };
+    let item_bind = new ASTNode {
+        kind: AST_LET_STMT, str_val: var_name, type_name: "",
+        left: item_expr, right: nil, child: nil, next: nil
+    };
+    let inc_stmt = new ASTNode {
+        kind: AST_ASSIGN_STMT, str_val: "", int_val: 0,
+        left: desugar_make_ident(idx_var),
+        right: new ASTNode {
+            kind: AST_BIN_OP, str_val: "+", int_val: 0,
+            left: desugar_make_ident(idx_var), right: desugar_make_int(1),
+            child: nil, next: nil
+        },
+        child: nil, next: nil
+    };
+    item_bind.next = body_block.child;
+    body_block.child = item_bind;
+    let cur = body_block.child;
+    while cur.next != nil { cur = cur.next; }
+    cur.next = inc_stmt;
+    let wstmt = new ASTNode {
+        kind: AST_WHILE_STMT, str_val: "", int_val: 0,
+        left: cond, right: body_block, child: nil, next: nil
+    };
+    init_coll.next = init_idx;
+    init_idx.next = wstmt;
+    return new ASTNode {
+        kind: AST_BLOCK, str_val: "", int_val: 0,
+        left: nil, right: nil, child: init_coll, next: nil
+    };
+}
+
+fn desugar_for_loops_block(prog: ASTNode, block: ASTNode, locals: DesugarSym, seq_box: ASTNode) {
+    if block == nil { return; }
+    let cur_locals = locals;
+    let s = block.child;
+    while s != nil {
+        if s.kind == 47 /* AST_FOR_STMT */ {
+            let ct = desugar_infer_expr_type(prog, s.left, cur_locals);
+            let is_iter = false;
+            let is_vec = false;
+            if str_len(ct) > 0 {
+                let nm = desugar_find_method_on_type(prog, ct, "next");
+                if nm != nil {
+                    is_iter = true;
+                } else if str_len(ct) >= 5 && str_eq(str_sub(ct, 0, 5), "Vec__") {
+                    is_vec = true;
+                } else if str_len(ct) >= 4 && str_eq(str_sub(ct, 0, 4), "Vec<") {
+                    is_vec = true;
+                }
+            }
+            // Recurse into body before wrapping
+            desugar_for_loops_block(prog, s.right, cur_locals, seq_box);
+            let sid = seq_box.int_val;
+            seq_box.int_val = sid + 1;
+            let repl: ASTNode = nil;
+            if is_iter {
+                repl = desugar_make_for_iter_block(s.str_val, s.left, s.right, sid);
+            } else {
+                repl = desugar_make_for_index_block(s.str_val, s.left, s.right, is_vec, sid);
+            }
+            s.kind = AST_BLOCK;
+            s.str_val = "";
+            s.left = nil;
+            s.right = nil;
+            s.child = repl.child;
+        } else if s.kind == AST_LET_STMT {
+            let lt = s.type_name;
+            if str_len(lt) == 0 && s.left != nil {
+                lt = desugar_infer_expr_type(prog, s.left, cur_locals);
+            }
+            if str_len(lt) > 0 {
+                cur_locals = desugar_sym_push(cur_locals, s.str_val, lt);
+            }
+        } else if s.kind == AST_IF_STMT {
+            desugar_for_loops_block(prog, s.right, cur_locals, seq_box);
+            if s.child != nil {
+                if s.child.kind == AST_BLOCK {
+                    desugar_for_loops_block(prog, s.child, cur_locals, seq_box);
+                } else if s.child.kind == AST_IF_STMT {
+                    let tmp_blk = new ASTNode { kind: AST_BLOCK, child: s.child, left: nil, right: nil, next: nil };
+                    desugar_for_loops_block(prog, tmp_blk, cur_locals, seq_box);
+                }
+            }
+        } else if s.kind == AST_WHILE_STMT || s.kind == AST_BLOCK {
+            if s.kind == AST_WHILE_STMT {
+                desugar_for_loops_block(prog, s.right, cur_locals, seq_box);
+            } else {
+                desugar_for_loops_block(prog, s, cur_locals, seq_box);
+            }
+        } else if s.kind == AST_MATCH_STMT {
+            let arm = s.child;
+            while arm != nil {
+                desugar_for_loops_block(prog, arm.right, cur_locals, seq_box);
+                arm = arm.next;
+            }
+        }
+        s = s.next;
+    }
+}
+
+fn desugar_for_loops(prog: ASTNode) {
+    if prog == nil { return; }
+    let seq_box = desugar_make_int(0);
+    let d = prog.child;
+    while d != nil {
+        if d.kind == AST_FN_DECL || d.kind == AST_ASYNC_FN_DECL {
+            let init_locals: DesugarSym = nil;
+            let p = d.left;
+            while p != nil {
+                init_locals = desugar_sym_push(init_locals, p.str_val, p.type_name);
+                p = p.next;
+            }
+            desugar_for_loops_block(prog, d.right, init_locals, seq_box);
+        } else if d.kind == AST_STRUCT_DECL || d.kind == AST_CLASS_DECL {
+            let m = d.child;
+            while m != nil {
+                if m.kind == AST_FN_DECL || m.kind == AST_ASYNC_FN_DECL {
+                    let init_locals: DesugarSym = nil;
+                    let p = m.left;
+                    while p != nil {
+                        init_locals = desugar_sym_push(init_locals, p.str_val, p.type_name);
+                        p = p.next;
+                    }
+                    desugar_for_loops_block(prog, m.right, init_locals, seq_box);
+                }
+                m = m.next;
+            }
+        }
+        d = d.next;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// M3B: desugar_eval_consts (compile-time const evaluation + Arr__T__N fixup)
+// ----------------------------------------------------------------------------
+
+class ConstEntry {
+    name: string;
+    kind: i64; // 1=int, 2=bool, 3=string
+    int_val: i64;
+    str_val: string;
+    next: ConstEntry;
+}
+
+fn const_env_find(env: ConstEntry, name: string) -> ConstEntry {
+    let cur = env;
+    while cur != nil {
+        if str_eq(cur.name, name) { return cur; }
+        cur = cur.next;
+    }
+    return nil;
+}
+
+fn const_eval_node(node: ASTNode, env: ConstEntry) -> ConstEntry {
+    if node == nil { return nil; }
+    if node.kind == AST_INT_LIT {
+        return new ConstEntry { name: "", kind: 1, int_val: node.int_val, str_val: "", next: nil };
+    }
+    if node.kind == AST_BOOL_LIT {
+        return new ConstEntry { name: "", kind: 2, int_val: node.int_val, str_val: "", next: nil };
+    }
+    if node.kind == AST_STR_LIT {
+        return new ConstEntry { name: "", kind: 3, int_val: 0, str_val: node.str_val, next: nil };
+    }
+    if node.kind == AST_IDENT {
+        let hit = const_env_find(env, node.str_val);
+        if hit != nil {
+            return new ConstEntry { name: "", kind: hit.kind, int_val: hit.int_val, str_val: hit.str_val, next: nil };
+        }
+        return nil;
+    }
+    if node.kind == AST_UN_OP {
+        let rv = const_eval_node(node.left, env);
+        if rv == nil { return nil; }
+        if str_eq(node.str_val, "-") && rv.kind == 1 {
+            rv.int_val = 0 - rv.int_val;
+            return rv;
+        }
+        if str_eq(node.str_val, "!") && rv.kind == 2 {
+            if rv.int_val != 0 { rv.int_val = 0; } else { rv.int_val = 1; }
+            return rv;
+        }
+        return nil;
+    }
+    if node.kind == AST_BIN_OP {
+        let lv = const_eval_node(node.left, env);
+        let rv = const_eval_node(node.right, env);
+        if lv == nil || rv == nil { return nil; }
+        let op = node.str_val;
+        if lv.kind == 1 && rv.kind == 1 {
+            if str_eq(op, "+") { return new ConstEntry { name: "", kind: 1, int_val: lv.int_val + rv.int_val, str_val: "", next: nil }; }
+            if str_eq(op, "-") { return new ConstEntry { name: "", kind: 1, int_val: lv.int_val - rv.int_val, str_val: "", next: nil }; }
+            if str_eq(op, "*") { return new ConstEntry { name: "", kind: 1, int_val: lv.int_val * rv.int_val, str_val: "", next: nil }; }
+            if str_eq(op, "/") && rv.int_val != 0 { return new ConstEntry { name: "", kind: 1, int_val: lv.int_val / rv.int_val, str_val: "", next: nil }; }
+            if str_eq(op, "%") && rv.int_val != 0 { return new ConstEntry { name: "", kind: 1, int_val: lv.int_val % rv.int_val, str_val: "", next: nil }; }
+            if str_eq(op, "==") { let b: i64 = 0; if lv.int_val == rv.int_val { b = 1; } return new ConstEntry { name: "", kind: 2, int_val: b, str_val: "", next: nil }; }
+            if str_eq(op, "!=") { let b: i64 = 0; if lv.int_val != rv.int_val { b = 1; } return new ConstEntry { name: "", kind: 2, int_val: b, str_val: "", next: nil }; }
+            if str_eq(op, "<") { let b: i64 = 0; if lv.int_val < rv.int_val { b = 1; } return new ConstEntry { name: "", kind: 2, int_val: b, str_val: "", next: nil }; }
+            if str_eq(op, "<=") { let b: i64 = 0; if lv.int_val <= rv.int_val { b = 1; } return new ConstEntry { name: "", kind: 2, int_val: b, str_val: "", next: nil }; }
+            if str_eq(op, ">") { let b: i64 = 0; if lv.int_val > rv.int_val { b = 1; } return new ConstEntry { name: "", kind: 2, int_val: b, str_val: "", next: nil }; }
+            if str_eq(op, ">=") { let b: i64 = 0; if lv.int_val >= rv.int_val { b = 1; } return new ConstEntry { name: "", kind: 2, int_val: b, str_val: "", next: nil }; }
+        }
+        if lv.kind == 2 && rv.kind == 2 {
+            if str_eq(op, "&&") { let b: i64 = 0; if lv.int_val != 0 && rv.int_val != 0 { b = 1; } return new ConstEntry { name: "", kind: 2, int_val: b, str_val: "", next: nil }; }
+            if str_eq(op, "||") { let b: i64 = 0; if lv.int_val != 0 || rv.int_val != 0 { b = 1; } return new ConstEntry { name: "", kind: 2, int_val: b, str_val: "", next: nil }; }
+        }
+        if lv.kind == 3 && rv.kind == 3 && str_eq(op, "+") {
+            return new ConstEntry { name: "", kind: 3, int_val: 0, str_val: str_concat(lv.str_val, rv.str_val), next: nil };
+        }
+    }
+    return nil;
+}
+
+fn const_subst_type_name(tname: string, env: ConstEntry) -> string {
+    if str_len(tname) <= 5 || env == nil { return tname; }
+    if !str_eq(str_sub(tname, 0, 5), "Arr__") { return tname; }
+    let len = str_len(tname);
+    let i = len - 2;
+    while i >= 5 {
+        if str_eq(str_sub(tname, i, 2), "__") {
+            let suffix = str_sub(tname, i + 2, len - (i + 2));
+            let hit = const_env_find(env, suffix);
+            if hit != nil && hit.kind == 1 {
+                return str_concat(str_sub(tname, 0, i + 2), str_from_int(hit.int_val));
+            }
+            return tname;
+        }
+        i = i - 1;
+    }
+    return tname;
+}
+
+fn const_replace_ast(node: ASTNode, env: ConstEntry) {
+    if node == nil || env == nil { return; }
+    if str_len(node.type_name) > 0 {
+        node.type_name = const_subst_type_name(node.type_name, env);
+    }
+    if node.kind == AST_IDENT {
+        let hit = const_env_find(env, node.str_val);
+        if hit != nil {
+            if hit.kind == 1 {
+                node.kind = AST_INT_LIT;
+                node.int_val = hit.int_val;
+                node.str_val = str_from_int(hit.int_val);
+            } else if hit.kind == 2 {
+                node.kind = AST_BOOL_LIT;
+                node.int_val = hit.int_val;
+                if hit.int_val != 0 { node.str_val = "true"; } else { node.str_val = "false"; }
+            } else if hit.kind == 3 {
+                node.kind = AST_STR_LIT;
+                node.str_val = hit.str_val;
+            }
+            return;
+        }
+    }
+    if node.kind == 50 /* AST_FIXED_ARR_LIT */ {
+        const_replace_ast(node.left, env);
+        const_replace_ast(node.right, env);
+        let nv = const_eval_node(node.right, env);
+        if nv != nil && nv.kind == 1 {
+            node.int_val = nv.int_val;
+            node.right = desugar_make_int(nv.int_val);
+        }
+        return;
+    }
+    // Do not overwrite LHS name of member access / field init / let decl
+    if node.kind == AST_MEMBER || node.kind == AST_METHOD_CALL {
+        const_replace_ast(node.left, env);
+        const_replace_ast(node.child, env);
+        const_replace_ast(node.next, env);
+        return;
+    }
+    const_replace_ast(node.left, env);
+    const_replace_ast(node.right, env);
+    const_replace_ast(node.child, env);
+    const_replace_ast(node.next, env);
+}
+
+fn desugar_eval_consts(prog: ASTNode) {
+    if prog == nil { return; }
+    let env: ConstEntry = nil;
+    let has_const = false;
+    let pass: i64 = 0;
+    while pass < 8 {
+        let progressed = false;
+        let d = prog.child;
+        while d != nil {
+            if d.kind == 48 /* AST_CONST_DECL */ {
+                has_const = true;
+                if const_env_find(env, d.str_val) == nil {
+                    let v = const_eval_node(d.left, env);
+                    if v != nil {
+                        v.name = d.str_val;
+                        v.next = env;
+                        env = v;
+                        progressed = true;
+                    }
+                }
+            }
+            d = d.next;
+        }
+        if !progressed { pass = 8; } else { pass = pass + 1; }
+    }
+    // Replace const refs & fold AST_FIXED_ARR_LIT lengths across all declarations
+    let d = prog.child;
+    let prev: ASTNode = nil;
+    while d != nil {
+        let nxt = d.next;
+        if d.kind == 48 /* AST_CONST_DECL */ {
+            // Remove const decl from AST so downstream passes don't see it
+            if prev == nil { prog.child = nxt; } else { prev.next = nxt; }
+        } else {
+            if has_const {
+                if str_len(d.type_name) > 0 {
+                    d.type_name = const_subst_type_name(d.type_name, env);
+                }
+                const_replace_ast(d.left, env);
+                const_replace_ast(d.right, env);
+                const_replace_ast(d.child, env);
+            } else {
+                // Still fold constant expressions like [0; 2 + 2]
+                const_replace_ast(d.left, new ConstEntry { name: "__none__", kind: 0, int_val: 0, str_val: "", next: nil });
+                const_replace_ast(d.right, new ConstEntry { name: "__none__", kind: 0, int_val: 0, str_val: "", next: nil });
+                const_replace_ast(d.child, new ConstEntry { name: "__none__", kind: 0, int_val: 0, str_val: "", next: nil });
+            }
+            prev = d;
+        }
+        d = nxt;
     }
 }

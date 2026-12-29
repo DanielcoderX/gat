@@ -15,6 +15,7 @@ import "src/target.gat";
 import "src/codegen.gat";
 import "src/arm64.gat";
 import "src/codegen_arm64.gat";
+import "src/pdb.gat";
 import "src/pe.gat";
 import "src/macho.gat";
 import "src/elf.gat";

@@ -1,0 +1,231 @@
+// ============================================================================
+// std/cli.gat - Declarative Command-Line Argument & Subcommand Parser
+// ============================================================================
+import "std/str.gat";
+import "std/vec.gat";
+import "std/map.gat";
+import "std/option.gat";
+import "std/result.gat";
+
+class CliSpec {
+    short_name: string;
+    long_name: string;
+    default_val: string;
+    desc: string;
+    takes_value: bool;
+}
+
+class CliMatches {
+    subcommand: string;
+    flags: HashMap<string, bool>;
+    values: HashMap<string, string>;
+    positionals: Vec<string>;
+
+    fn has_flag(self, name: string) -> bool {
+        return option_unwrap_or(self.flags.get(name), false);
+    }
+
+    fn get_value(self, name: string, fallback: string) -> string {
+        return option_unwrap_or(self.values.get(name), fallback);
+    }
+
+    fn positional_count(self) -> i64 {
+        return self.positionals.len();
+    }
+
+    fn positional(self, idx: i64) -> Option<string> {
+        return self.positionals.get(idx);
+    }
+}
+
+class CliApp {
+    name: string;
+    version: string;
+    desc: string;
+    specs: Vec<CliSpec>;
+    subcommands: Vec<string>;
+    sub_descs: Vec<string>;
+
+    fn flag(self, short_name: string, long_name: string, desc: string) -> CliApp {
+        self.specs.push(new CliSpec {
+            short_name: short_name, long_name: long_name,
+            default_val: "", desc: desc, takes_value: false
+        });
+        return self;
+    }
+
+    fn option(self, short_name: string, long_name: string, default_val: string, desc: string) -> CliApp {
+        self.specs.push(new CliSpec {
+            short_name: short_name, long_name: long_name,
+            default_val: default_val, desc: desc, takes_value: true
+        });
+        return self;
+    }
+
+    fn subcommand(self, name: string, desc: string) -> CliApp {
+        self.subcommands.push(name);
+        self.sub_descs.push(desc);
+        return self;
+    }
+
+    fn help_text(self) -> string {
+        let sb = sb_new(256);
+        sb_append(sb, self.name);
+        sb_append(sb, " ");
+        sb_append(sb, self.version);
+        sb_append(sb, "\n");
+        if str_len(self.desc) > 0 {
+            sb_append(sb, self.desc);
+            sb_append(sb, "\n\n");
+        }
+        sb_append(sb, "Options:\n");
+        let i: i64 = 0;
+        while i < self.specs.len() {
+            let sp = option_unwrap(self.specs.get(i));
+            sb_append(sb, "  ");
+            if str_len(sp.short_name) > 0 {
+                sb_append(sb, "-"); sb_append(sb, sp.short_name); sb_append(sb, ", ");
+            }
+            sb_append(sb, "--"); sb_append(sb, sp.long_name);
+            if sp.takes_value { sb_append(sb, " <VAL>"); }
+            sb_append(sb, "  "); sb_append(sb, sp.desc); sb_append(sb, "\n");
+            i = i + 1;
+        }
+        if self.subcommands.len() > 0 {
+            sb_append(sb, "\nCommands:\n");
+            let j: i64 = 0;
+            while j < self.subcommands.len() {
+                sb_append(sb, "  ");
+                sb_append(sb, option_unwrap(self.subcommands.get(j)));
+                sb_append(sb, "  ");
+                sb_append(sb, option_unwrap(self.sub_descs.get(j)));
+                sb_append(sb, "\n");
+                j = j + 1;
+            }
+        }
+        return sb_to_string(sb);
+    }
+
+    fn parse_args(self, args: Vec<string>) -> Result<CliMatches, string> {
+        let m = new CliMatches {
+            subcommand: "",
+            flags: hashmap_str<bool>(),
+            values: hashmap_str<string>(),
+            positionals: vec_with_capacity<string>(8)
+        };
+        // Seed defaults
+        let di: i64 = 0;
+        while di < self.specs.len() {
+            let sp = option_unwrap(self.specs.get(di));
+            if sp.takes_value && str_len(sp.default_val) > 0 {
+                m.values.insert(sp.long_name, sp.default_val);
+            }
+            di = di + 1;
+        }
+
+        let end_opts = false;
+        let i: i64 = 0;
+        while i < args.len() {
+            let arg = option_unwrap(args.get(i));
+            if !end_opts && str_eq(arg, "--") {
+                end_opts = true;
+                i = i + 1;
+            } else if !end_opts && str_starts_with(arg, "--") {
+                let body = str_sub(arg, 2, str_len(arg) - 2);
+                let eq_pos = str_index_of(body, 61); // '='
+                let key = body;
+                let has_inline = false;
+                let inline_val = "";
+                if eq_pos >= 0 {
+                    key = str_sub(body, 0, eq_pos);
+                    inline_val = str_sub(body, eq_pos + 1, str_len(body) - eq_pos - 1);
+                    has_inline = true;
+                }
+                let found: CliSpec = nil;
+                let si: i64 = 0;
+                while si < self.specs.len() {
+                    let sp = option_unwrap(self.specs.get(si));
+                    if str_eq(sp.long_name, key) { found = sp; }
+                    si = si + 1;
+                }
+                if found == nil {
+                    return Result.Err(str_concat("unknown option: --", key));
+                }
+                if found.takes_value {
+                    if has_inline {
+                        m.values.insert(found.long_name, inline_val);
+                    } else if i + 1 < args.len() {
+                        i = i + 1;
+                        m.values.insert(found.long_name, option_unwrap(args.get(i)));
+                    } else {
+                        return Result.Err(str_concat("missing value for --", key));
+                    }
+                } else {
+                    m.flags.insert(found.long_name, true);
+                }
+                i = i + 1;
+            } else if !end_opts && str_starts_with(arg, "-") && str_len(arg) == 2 {
+                let sh = str_sub(arg, 1, 1);
+                let found: CliSpec = nil;
+                let si: i64 = 0;
+                while si < self.specs.len() {
+                    let sp = option_unwrap(self.specs.get(si));
+                    if str_eq(sp.short_name, sh) { found = sp; }
+                    si = si + 1;
+                }
+                if found == nil {
+                    return Result.Err(str_concat("unknown flag: -", sh));
+                }
+                if found.takes_value {
+                    if i + 1 < args.len() {
+                        i = i + 1;
+                        m.values.insert(found.long_name, option_unwrap(args.get(i)));
+                    } else {
+                        return Result.Err(str_concat("missing value for -", sh));
+                    }
+                } else {
+                    m.flags.insert(found.long_name, true);
+                }
+                i = i + 1;
+            } else {
+                // Check subcommand if first positional
+                let is_sub = false;
+                if str_len(m.subcommand) == 0 && m.positionals.len() == 0 {
+                    let ci: i64 = 0;
+                    while ci < self.subcommands.len() {
+                        if str_eq(option_unwrap(self.subcommands.get(ci)), arg) {
+                            m.subcommand = arg;
+                            is_sub = true;
+                        }
+                        ci = ci + 1;
+                    }
+                }
+                if !is_sub {
+                    m.positionals.push(arg);
+                }
+                i = i + 1;
+            }
+        }
+        return Result.Ok(m);
+    }
+
+    fn parse(self) -> Result<CliMatches, string> {
+        let argc = get_cmd_argc();
+        let args = vec_with_capacity<string>(argc);
+        let i: i64 = 1;
+        while i < argc {
+            args.push(get_cmd_arg(i));
+            i = i + 1;
+        }
+        return self.parse_args(args);
+    }
+}
+
+fn cli_new(name: string, version: string, desc: string) -> CliApp {
+    return new CliApp {
+        name: name, version: version, desc: desc,
+        specs: vec_with_capacity<CliSpec>(8),
+        subcommands: vec_with_capacity<string>(4),
+        sub_descs: vec_with_capacity<string>(4)
+    };
+}

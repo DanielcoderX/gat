@@ -1,0 +1,52 @@
+import "std/ffi.gat";
+import "std/result.gat";
+
+extern "C" {
+    fn strlen(s: string) -> i64;
+    fn abs(x: i64) -> i64;
+}
+
+fn main() -> i64 {
+    let fails: i64 = 0;
+
+    // 1. Direct extern "C" calls via Mach-O chained fixups / ELF GOT / PE IAT
+    let l = strlen("hello_ffi");
+    if l != 9 { fails = fails + 1; }
+    let a = abs(0 - 42);
+    if a != 42 { fails = fails + 1; }
+
+    // 2. Dynamic shared library loading via std/ffi.gat (dlopen/dlsym)
+    let lib_res = ffi_load("/usr/lib/libSystem.B.dylib");
+    if !result_is_ok(lib_res) {
+        fails = fails + 1;
+    } else {
+        let lib = result_unwrap(lib_res);
+        let sym_res = lib.symbol("strlen");
+        if !result_is_ok(sym_res) {
+            fails = fails + 1;
+        } else {
+            let fp = result_unwrap(sym_res);
+            let dyn_len = ffi_call1(fp, "dynamic_call" as i64);
+            if dyn_len != 12 { fails = fails + 1; }
+        }
+        lib.close();
+    }
+
+    // 3. New OS intrinsics: time_now_ms, time_mono_ns, get_cmd_argc, get_env
+    let tms = time_now_ms();
+    if tms < 1700000000000 { fails = fails + 1; }
+    let m1 = time_mono_ns();
+    let m2 = time_mono_ns();
+    if m1 <= 0 || m2 < m1 { fails = fails + 1; }
+    let argc = get_cmd_argc();
+    if argc < 1 { fails = fails + 1; }
+    let path_env = get_env("PATH");
+    if str_len(path_env) == 0 { fails = fails + 1; }
+
+    if fails == 0 {
+        print("V15 FFI PASS\n");
+        return 0;
+    }
+    print("V15 FFI FAIL: ", fails, "\n");
+    return 1;
+}

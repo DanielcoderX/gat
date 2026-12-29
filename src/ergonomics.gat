@@ -752,14 +752,52 @@ fn erg_insert_trait_coercions_block(ctx: ErgCtx, block: ASTNode, locals: Desugar
     }
 }
 
+fn erg_subst_assoc_type_str(tname: string, assoc_map: DesugarSym) -> string {
+    if str_len(tname) == 0 || assoc_map == nil { return tname; }
+    if str_starts_with_prefix(tname, "Self.") {
+        let aname = str_sub(tname, 5, str_len(tname) - 5);
+        let mapped = desugar_sym_find(assoc_map, aname);
+        if str_len(mapped) > 0 { return mapped; }
+        return tname;
+    }
+    let len = str_len(tname);
+    let i: i64 = 0;
+    let out = "";
+    let changed = false;
+    while i < len {
+        let matched = false;
+        if i + 5 <= len && str_eq(str_sub(tname, i, 5), "Self.") {
+            let j = i + 5;
+            let scanning = true;
+            while j < len && scanning {
+                let c = str_char(tname, j);
+                let is_id = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+                if is_id { j = j + 1; } else { scanning = false; }
+            }
+            if j > i + 5 {
+                let aname = str_sub(tname, i + 5, j - (i + 5));
+                let mapped = desugar_sym_find(assoc_map, aname);
+                if str_len(mapped) > 0 {
+                    out = str_concat(out, mapped);
+                    i = j;
+                    changed = true;
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            out = str_concat(out, str_sub(tname, i, 1));
+            i = i + 1;
+        }
+    }
+    if changed { return out; }
+    return tname;
+}
+
 fn erg_subst_assoc_in_ast(node: ASTNode, assoc_map: DesugarSym) {
     if node == nil || assoc_map == nil { return; }
-    if str_starts_with_prefix(node.type_name, "Self.") {
-        let aname = str_sub(node.type_name, 5, str_len(node.type_name) - 5);
-        let mapped = desugar_sym_find(assoc_map, aname);
-        if str_len(mapped) > 0 {
-            node.type_name = mapped;
-        }
+    if str_len(node.type_name) > 0 {
+        node.type_name = erg_subst_assoc_type_str(node.type_name, assoc_map);
     }
     erg_subst_assoc_in_ast(node.left, assoc_map);
     erg_subst_assoc_in_ast(node.right, assoc_map);

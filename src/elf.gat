@@ -14,6 +14,9 @@ fn elf_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> boo
     let rdata_argv_off = rdata.size;
     bb_write_u64(rdata, 0); // _gat_argv
 
+    let rdata_envp_off = rdata.size;
+    bb_write_u64(rdata, 0); // _gat_envp
+
     let rdata_net_state_off = rdata.size;
     bb_write_u64(rdata, 0); // _gat_net_state
 
@@ -35,6 +38,114 @@ fn elf_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> boo
     }
     bb_align_up(rdata, 8);
 
+    // Optional Dynamic FFI tables (ONLY emitted when ir_ctx.has_ffi != 0; pure-Gat ELF stays 100% static!)
+    let has_ffi = ir_ctx.has_ffi != 0 && ir_ctx.ffi_imports_head != nil;
+    let ffi_got_off = rdata.size;
+    let ffi_count: i64 = 0;
+    let interp_off: i64 = 0;
+    let interp_len: i64 = 0;
+    let dynstr_off: i64 = 0;
+    let dynstr_len: i64 = 0;
+    let dynsym_off: i64 = 0;
+    let hash_off: i64 = 0;
+    let rela_off: i64 = 0;
+    let rela_len: i64 = 0;
+    let dynamic_off: i64 = 0;
+    let dynamic_len: i64 = 0;
+    let is_aarch64 = false;
+    if cg != nil && cg.target != nil && (cg.target.target_id == 3 || cg.target.arch_id == ARCH_AARCH64) {
+        is_aarch64 = true;
+    }
+    if has_ffi {
+        let fc = ir_ctx.ffi_imports_head;
+        while fc != nil {
+            bb_write_u64(rdata, 0); // GOT slot for fc.sym_name
+            ffi_count = ffi_count + 1;
+            fc = fc.next;
+        }
+        // .interp
+        interp_off = rdata.size;
+        let interp_str = "/lib64/ld-linux-x86-64.so.2";
+        if is_aarch64 { interp_str = "/lib/ld-linux-aarch64.so.1"; }
+        bb_write_str(rdata, interp_str); bb_write_u8(rdata, 0);
+        interp_len = rdata.size - interp_off;
+        bb_align_up(rdata, 8);
+
+        // .dynstr
+        dynstr_off = rdata.size;
+        bb_write_u8(rdata, 0);
+        let libc_str_off = rdata.size - dynstr_off;
+        bb_write_str(rdata, "libc.so.6"); bb_write_u8(rdata, 0);
+        let sym_str_offs: raw i64 = alloc_mem((ffi_count + 1) * 8);
+        let lib_str_offs: raw i64 = alloc_mem((ffi_count + 1) * 8);
+        let extra_lib_cnt: i64 = 0;
+        fc = ir_ctx.ffi_imports_head;
+        let fi: i64 = 0;
+        while fc != nil {
+            sym_str_offs[fi] = rdata.size - dynstr_off;
+            bb_write_str(rdata, fc.sym_name); bb_write_u8(rdata, 0);
+            if str_len(fc.lib_name) > 0 && !str_eq(fc.lib_name, "libc.so.6") {
+                lib_str_offs[extra_lib_cnt] = rdata.size - dynstr_off;
+                bb_write_str(rdata, fc.lib_name); bb_write_u8(rdata, 0);
+                extra_lib_cnt = extra_lib_cnt + 1;
+            }
+            fi = fi + 1;
+            fc = fc.next;
+        }
+        dynstr_len = rdata.size - dynstr_off;
+        bb_align_up(rdata, 8);
+
+        // .dynsym (null sym 0 + ffi_count UND GLOBAL FUNC syms, 24B each)
+        dynsym_off = rdata.size;
+        bb_write_zeros(rdata, 24);
+        fi = 0;
+        while fi < ffi_count {
+            bb_write_u32(rdata, sym_str_offs[fi]); // st_name
+            bb_write_u8(rdata, 18);  // STB_GLOBAL(1)<<4 | STT_FUNC(2)
+            bb_write_u8(rdata, 0);   // st_other
+            bb_write_u16(rdata, 0);  // SHN_UNDEF
+            bb_write_u64(rdata, 0);  // st_value
+            bb_write_u64(rdata, 0);  // st_size
+            fi = fi + 1;
+        }
+
+        // .hash (SysV hash: nbucket=1, nchain=ffi_count+1)
+        hash_off = rdata.size;
+        bb_write_u32(rdata, 1);
+        bb_write_u32(rdata, ffi_count + 1);
+        bb_write_u32(rdata, 0); // bucket[0]
+        fi = 0;
+        while fi <= ffi_count { bb_write_u32(rdata, 0); fi = fi + 1; }
+        bb_align_up(rdata, 8);
+
+        // .rela.dyn placeholder (24B * ffi_count)
+        rela_off = rdata.size;
+        rela_len = ffi_count * 24;
+        bb_write_zeros(rdata, rela_len);
+
+        // .dynamic placeholder ((10 + extra_lib_cnt) * 16B)
+        dynamic_off = rdata.size;
+        dynamic_len = (10 + extra_lib_cnt) * 16;
+        bb_write_zeros(rdata, dynamic_len);
+
+        // Store libc_str_off and extra_lib_cnt in rdata temporarily? No, patch below after data_vaddr known!
+        // Save extra_lib_cnt & lib_str_offs via dynamic_off patching right after data_vaddr is computed.
+        free_mem(sym_str_offs);
+        // Write DT_NEEDED tags now with relative dynstr offsets (don't depend on data_vaddr!)
+        let dpos = dynamic_off;
+        bb_patch_u32(rdata, dpos + 0, 1); bb_patch_u32(rdata, dpos + 4, 0); // DT_NEEDED
+        bb_patch_u32(rdata, dpos + 8, libc_str_off); bb_patch_u32(rdata, dpos + 12, 0);
+        dpos = dpos + 16;
+        let li: i64 = 0;
+        while li < extra_lib_cnt {
+            bb_patch_u32(rdata, dpos + 0, 1); bb_patch_u32(rdata, dpos + 4, 0);
+            bb_patch_u32(rdata, dpos + 8, lib_str_offs[li]); bb_patch_u32(rdata, dpos + 12, 0);
+            dpos = dpos + 16;
+            li = li + 1;
+        }
+        free_mem(lib_str_offs);
+    }
+
     // Layout constants
     let page_size: i64 = 4096;
     let text_vaddr: i64 = 4194304; // 0x400000
@@ -46,16 +157,46 @@ fn elf_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> boo
         data_vaddr = align_val(code_vaddr + text_raw_size + page_size, 1048576);
     }
 
+    if has_ffi {
+        let rtype: i64 = 6; // R_X86_64_GLOB_DAT
+        if is_aarch64 { rtype = 1025; } // R_AARCH64_GLOB_DAT
+        let fi: i64 = 0;
+        while fi < ffi_count {
+            let rp = rela_off + fi * 24;
+            let got_va = data_vaddr + ffi_got_off + fi * 8;
+            bb_patch_u32(rdata, rp + 0, got_va % 4294967296);
+            bb_patch_u32(rdata, rp + 4, got_va / 4294967296);
+            bb_patch_u32(rdata, rp + 8, rtype);
+            bb_patch_u32(rdata, rp + 12, fi + 1); // sym index (1-based)
+            fi = fi + 1;
+        }
+        // Patch remaining .dynamic entries after DT_NEEDED entries
+        let n_need = (dynamic_len / 16) - 9;
+        let dp = dynamic_off + n_need * 16;
+        // DT_HASH (4)
+        bb_patch_u32(rdata, dp + 0, 4); bb_patch_u32(rdata, dp + 8, (data_vaddr + hash_off) % 4294967296); bb_patch_u32(rdata, dp + 12, (data_vaddr + hash_off) / 4294967296); dp = dp + 16;
+        // DT_STRTAB (5)
+        bb_patch_u32(rdata, dp + 0, 5); bb_patch_u32(rdata, dp + 8, (data_vaddr + dynstr_off) % 4294967296); bb_patch_u32(rdata, dp + 12, (data_vaddr + dynstr_off) / 4294967296); dp = dp + 16;
+        // DT_SYMTAB (6)
+        bb_patch_u32(rdata, dp + 0, 6); bb_patch_u32(rdata, dp + 8, (data_vaddr + dynsym_off) % 4294967296); bb_patch_u32(rdata, dp + 12, (data_vaddr + dynsym_off) / 4294967296); dp = dp + 16;
+        // DT_STRSZ (10)
+        bb_patch_u32(rdata, dp + 0, 10); bb_patch_u32(rdata, dp + 8, dynstr_len); dp = dp + 16;
+        // DT_SYMENT (11)
+        bb_patch_u32(rdata, dp + 0, 11); bb_patch_u32(rdata, dp + 8, 24); dp = dp + 16;
+        // DT_RELA (7)
+        bb_patch_u32(rdata, dp + 0, 7); bb_patch_u32(rdata, dp + 8, (data_vaddr + rela_off) % 4294967296); bb_patch_u32(rdata, dp + 12, (data_vaddr + rela_off) / 4294967296); dp = dp + 16;
+        // DT_RELASZ (8)
+        bb_patch_u32(rdata, dp + 0, 8); bb_patch_u32(rdata, dp + 8, rela_len); dp = dp + 16;
+        // DT_RELAENT (9)
+        bb_patch_u32(rdata, dp + 0, 9); bb_patch_u32(rdata, dp + 8, 24); dp = dp + 16;
+        // DT_NULL (0) already zero
+    }
+
     let rdata_size = rdata.size;
     let rdata_raw_size = align_val(rdata_size, page_size);
 
     let code_file_off: i64 = page_size; // 0x1000
     let rdata_file_off: i64 = code_file_off + text_raw_size;
-
-    let is_aarch64 = false;
-    if cg != nil && cg.target != nil && (cg.target.target_id == 3 || cg.target.arch_id == ARCH_AARCH64) {
-        is_aarch64 = true;
-    }
 
     // Resolve Relocations
     let rel = cg.relocs_head;
@@ -67,6 +208,19 @@ fn elf_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> boo
             target_vaddr = data_vaddr + rdata_argc_off;
         } else if str_eq(rel.sym, "_gat_argv") {
             target_vaddr = data_vaddr + rdata_argv_off;
+        } else if str_eq(rel.sym, "_gat_envp") {
+            target_vaddr = data_vaddr + rdata_envp_off;
+        } else if str_starts_with_prefix(rel.sym, "__gat_got_") {
+            let want_sym = str_sub(rel.sym, 10, str_len(rel.sym) - 10);
+            let fc = ir_ctx.ffi_imports_head;
+            let fi: i64 = 0;
+            while fc != nil {
+                if str_eq(fc.sym_name, want_sym) {
+                    target_vaddr = data_vaddr + ffi_got_off + fi * 8;
+                }
+                fi = fi + 1;
+                fc = fc.next;
+            }
         } else if str_eq(rel.sym, "str_true_const") {
             target_vaddr = data_vaddr + rdata_str_true_off;
         } else if str_eq(rel.sym, "str_false_const") {
@@ -277,7 +431,9 @@ fn elf_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> boo
     bb_write_u32(out_buf, 0);          // e_flags
     bb_write_u16(out_buf, 64);         // e_ehsize
     bb_write_u16(out_buf, 56);         // e_phentsize (Elf64_Phdr size)
-    bb_write_u16(out_buf, 2);          // e_phnum (2 load segments: RX code, RW data)
+    let phnum: i64 = 2;
+    if has_ffi { phnum = 4; }
+    bb_write_u16(out_buf, phnum);      // e_phnum
     bb_write_u16(out_buf, shentsize);  // e_shentsize
     bb_write_u16(out_buf, shnum);      // e_shnum
     bb_write_u16(out_buf, shstrndx);   // e_shstrndx
@@ -301,6 +457,28 @@ fn elf_build_executable(ir_ctx: IRContext, cg: CodeGen, out_path: string) -> boo
     bb_write_u64(out_buf, rdata_size);     // p_filesz
     bb_write_u64(out_buf, rdata_raw_size); // p_memsz
     bb_write_u64(out_buf, page_size);      // p_align = 4096
+
+    if has_ffi {
+        // Program Header 3: PT_INTERP (3)
+        bb_write_u32(out_buf, 3);
+        bb_write_u32(out_buf, 4); // PF_R
+        bb_write_u64(out_buf, rdata_file_off + interp_off);
+        bb_write_u64(out_buf, data_vaddr + interp_off);
+        bb_write_u64(out_buf, data_vaddr + interp_off);
+        bb_write_u64(out_buf, interp_len);
+        bb_write_u64(out_buf, interp_len);
+        bb_write_u64(out_buf, 1);
+
+        // Program Header 4: PT_DYNAMIC (2)
+        bb_write_u32(out_buf, 2);
+        bb_write_u32(out_buf, 6); // PF_R | PF_W
+        bb_write_u64(out_buf, rdata_file_off + dynamic_off);
+        bb_write_u64(out_buf, data_vaddr + dynamic_off);
+        bb_write_u64(out_buf, data_vaddr + dynamic_off);
+        bb_write_u64(out_buf, dynamic_len);
+        bb_write_u64(out_buf, dynamic_len);
+        bb_write_u64(out_buf, 8);
+    }
 
     // Pad file until code_file_off (0x1000)
     while out_buf.size < code_file_off {

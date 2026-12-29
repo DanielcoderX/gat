@@ -288,6 +288,27 @@ fn ca_load_os_pem() -> string {
     return read_file(tmp_pem);
 }
 
+fn ca_find_marker_from(hay: string, start: i64, needle: string) -> i64 {
+    let hlen = str_len(hay);
+    let nlen = str_len(needle);
+    if nlen == 0 || start + nlen > hlen { return 0 - 1; }
+    let first = str_char(needle, 0);
+    let i = start;
+    while i + nlen <= hlen {
+        if str_char(hay, i) == first {
+            let j: i64 = 1;
+            let ok = true;
+            while j < nlen && ok {
+                if str_char(hay, i + j) != str_char(needle, j) { ok = false; }
+                j = j + 1;
+            }
+            if ok { return i; }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
 fn ca_store_load_os() -> CaStore {
     let store = new CaStore { head: nil, count: 0 };
     let pem = ca_load_os_pem();
@@ -302,18 +323,16 @@ fn ca_store_load_os() -> CaStore {
     let pos: i64 = 0;
 
     while pos < plen {
-        let rest = str_sub(pem, pos, plen - pos);
-        let b_idx = str_find(rest, begin_marker);
-        if b_idx < 0 {
+        let b_pos = ca_find_marker_from(pem, pos, begin_marker);
+        if b_pos < 0 {
             pos = plen;
         } else {
-            let content_start = pos + b_idx + b_len;
-            let after_b = str_sub(pem, content_start, plen - content_start);
-            let e_idx = str_find(after_b, end_marker);
-            if e_idx < 0 {
+            let content_start = b_pos + b_len;
+            let e_pos = ca_find_marker_from(pem, content_start, end_marker);
+            if e_pos < 0 {
                 pos = plen;
             } else {
-                let der_len = ca_b64_decode_pem_block(pem, content_start, content_start + e_idx, der_buf, 16384);
+                let der_len = ca_b64_decode_pem_block(pem, content_start, e_pos, der_buf, 16384);
                 if der_len > 0 {
                     let ent = ca_parse_cert_entry(der_buf, der_len);
                     if ent != nil {
@@ -322,7 +341,7 @@ fn ca_store_load_os() -> CaStore {
                         store.count = store.count + 1;
                     }
                 }
-                pos = content_start + e_idx + e_len;
+                pos = e_pos + e_len;
             }
         }
     }

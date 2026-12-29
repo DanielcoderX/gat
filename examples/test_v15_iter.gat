@@ -1,0 +1,56 @@
+import "std/iter.gat";
+import "std/vec.gat";
+
+class Counter {
+    cur: i64;
+    limit: i64;
+}
+
+impl Iterator for Counter {
+    type Item = i64;
+    fn next(self) -> Option<Self.Item> {
+        if self.cur < self.limit {
+            let v = self.cur;
+            self.cur = self.cur + 1;
+            return Option.Some(v);
+        }
+        return Option.None;
+    }
+}
+
+fn main() -> i64 {
+    let fails: i64 = 0;
+
+    // 1. Custom Iterator with `for x in iter`
+    let c = new Counter { cur: 1, limit: 6 };
+    let sum_c: i64 = 0;
+    for x in c {
+        sum_c = sum_c + x;
+    }
+    if sum_c != 15 { fails = fails + 1; }
+
+    // 2. RangeIter + step
+    let s1 = iter_sum_i64(iter_range(0, 10));
+    if s1 != 45 { fails = fails + 1; }
+
+    let cnt = iter_count_i64(iter_range_step(0, 10, 2));
+    if cnt != 5 { fails = fails + 1; }
+
+    // 3. `for x in vec`
+    let v = vec_with_capacity<i64>(4);
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    let sum_v: i64 = 0;
+    for item in v {
+        sum_v = sum_v + item;
+    }
+    if sum_v != 60 { fails = fails + 1; }
+
+    if fails == 0 {
+        print("V15 ITER PASS\n");
+        return 0;
+    }
+    print("V15 ITER FAIL: ", fails, "\n");
+    return 1;
+}

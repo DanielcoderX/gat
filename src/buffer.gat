@@ -118,6 +118,17 @@ fn bb_align_up(bb: ByteBuffer, align: i64) {
     }
 }
 
+fn bb_patch_u32(bb: ByteBuffer, pos: i64, dw: i64) {
+    let u = dw;
+    if u < 0 {
+        u = u + 4294967296;
+    }
+    bb.data[pos + 0] = u % 256;
+    bb.data[pos + 1] = (u / 256) % 256;
+    bb.data[pos + 2] = (u / 65536) % 256;
+    bb.data[pos + 3] = (u / 16777216) % 256;
+}
+
 fn align_val(val: i64, align: i64) -> i64 {
     let rem = val % align;
     if rem == 0 {

@@ -1,0 +1,55 @@
+struct Vec2 {
+    x: i64;
+    y: i64;
+}
+
+// Self-tail recursion (deep recursion would overflow without TCO)
+fn tail_sum(n: i64, acc: i64) -> i64 {
+    if n <= 0 {
+        return acc;
+    }
+    return tail_sum(n - 1, acc + n);
+}
+
+// Sibling tail call
+fn sibling_helper(x: i64) -> i64 {
+    return x * 3 + 1;
+}
+
+fn sibling_caller(x: i64) -> i64 {
+    return sibling_helper(x + 2);
+}
+
+// CSE + LICM + DSE + non-escaping stack struct in hot loop
+fn compute_loop(n: i64, a: i64, b: i64) -> i64 {
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        let inv = (a * 3 + b * 7);
+        let cse1 = inv + i;
+        let cse2 = inv + i;
+        let v = new Vec2 { x: cse1, y: cse2 };
+        v.x = v.x + 1;
+        v.x = cse1;
+        total = total + v.x + v.y;
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main() -> i64 {
+    let fails: i64 = 0;
+    let s = tail_sum(100000, 0);
+    if s != 5000050000 { fails = fails + 1; }
+    if sibling_caller(10) != 37 { fails = fails + 1; }
+    let cl = compute_loop(1000, 4, 5);
+    // inv = 47; per i: (47+i)*2 = 94 + 2i -> sum_{0..999} = 94000 + 999000 = 1093000
+    if cl != 1093000 { fails = fails + 1; }
+
+    if fails == 0 {
+        print("V15 OPT ESCAPE PASS\n");
+        return 0;
+    }
+    print("V15 OPT ESCAPE FAIL: ", fails, "\n");
+    return 1;
+}

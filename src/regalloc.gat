@@ -61,7 +61,7 @@ fn ra_set_bit(mask: i64, bit: i64) -> i64 {
 }
 
 fn ra_is_call_op(op: i64) -> bool {
-    if op == IR_OP_CALL || op == IR_OP_CALL_INDIRECT || op == IR_OP_PRINT ||
+    if op == IR_OP_CALL || op == IR_OP_CALL_INDIRECT || op == 29 || op == 30 || op == IR_OP_PRINT ||
        op == IR_OP_ALLOC_HEAP || op == IR_OP_ALLOC_STACK ||
        op == IR_OP_RETAIN || op == IR_OP_RELEASE ||
        op == IR_OP_WEAK_RETAIN || op == IR_OP_WEAK_RELEASE || op == 28 {
@@ -128,7 +128,7 @@ fn ra_allocate_impl(fn_obj: IRFunc, pool_mode: i64) -> RegAllocResult {
                 }
             }
 
-            if inst.op == IR_OP_CALL {
+            if inst.op == IR_OP_CALL || inst.op == 29 || inst.op == 30 {
                 if inst.arg_count >= 3 && inst.offset > 0 && inst.offset < max_v {
                     if start_idx[inst.offset] == (0 - 1) { start_idx[inst.offset] = cur_idx; }
                     end_idx[inst.offset] = cur_idx;
@@ -158,7 +158,7 @@ fn ra_allocate_impl(fn_obj: IRFunc, pool_mode: i64) -> RegAllocResult {
                 }
             }
 
-            if (inst.op == IR_OP_CALL || inst.op == IR_OP_CALL_INDIRECT) && inst.extra_args != nil {
+            if (inst.op == IR_OP_CALL || inst.op == 29 || inst.op == 30 || inst.op == IR_OP_CALL_INDIRECT) && inst.extra_args != nil {
                 let ea_i: i64 = 0;
                 while ea_i < inst.arg_count {
                     let ea_v = inst.extra_args[ea_i];

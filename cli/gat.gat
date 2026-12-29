@@ -15,6 +15,7 @@ import "src/target.gat";
 import "src/codegen.gat";
 import "src/arm64.gat";
 import "src/codegen_arm64.gat";
+import "src/pdb.gat";
 import "src/pe.gat";
 import "src/elf.gat";
 import "src/macho.gat";
@@ -83,6 +84,7 @@ fn compile_to_binary_target_opts(src_path: string, out_path: string, target_back
         let cg: CodeGen = cg_new_target(target_backend);
         cg.debug_info = is_debug;
         cg.source_file = src_path;
+        cg.has_ffi = ir_ctx.has_ffi;
         if is_aarch64 {
             cg_arm64_emit_runtime(cg);
         } else {

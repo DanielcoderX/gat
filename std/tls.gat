@@ -1201,8 +1201,16 @@ fn tls_build_client_hello_13(host: string, client_pub32: raw i8, out_hs: TlsBuff
     tls_buf_write_u16(ext, 2);
     tls_buf_write_u16(ext, 0x001D);
 
-    // signature_algorithms (0x000D): Ed25519 (0x0807), ECDSA-P256 (0x0403), RSA-PSS (0x0804), RSA-PKCS1 (0x0401)
+    // signature_algorithms (0x000D): Ed25519 (0x0807), ECDSA-P256 (0x0403), RSA-PSS-SHA256 (0x0804)
     tls_buf_write_u16(ext, 0x000D);
+    tls_buf_write_u16(ext, 8);
+    tls_buf_write_u16(ext, 6);
+    tls_buf_write_u16(ext, 0x0807);
+    tls_buf_write_u16(ext, 0x0403);
+    tls_buf_write_u16(ext, 0x0804);
+
+    // signature_algorithms_cert (0x0032): allow RSA-PKCS1-SHA256 (0x0401) in X.509 cert chains
+    tls_buf_write_u16(ext, 0x0032);
     tls_buf_write_u16(ext, 10);
     tls_buf_write_u16(ext, 8);
     tls_buf_write_u16(ext, 0x0807);

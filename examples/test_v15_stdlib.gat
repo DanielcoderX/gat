@@ -1,0 +1,96 @@
+import "std/time.gat";
+import "std/regex.gat";
+import "std/cli.gat";
+import "std/ws.gat";
+import "std/http2.gat";
+import "std/http.gat";
+import "std/crypto.gat";
+
+fn main() -> i64 {
+    let fails: i64 = 0;
+
+    // 1. std/time.gat
+    let t0 = instant_now();
+    let d_ms = duration_from_ms(250);
+    if duration_as_nanos(d_ms) != 250000000 { fails = fails + 1; }
+    let dt = datetime_from_unix_ms(1700000000000); // 2023-11-14T22:13:20Z
+    let iso = datetime_format_iso8601(dt);
+    if !str_eq(iso, "2023-11-14T22:13:20Z") { fails = fails + 1; }
+    let parsed_res = datetime_parse_iso8601(iso);
+    if !result_is_ok(parsed_res) { fails = fails + 1; }
+    else {
+        let p = result_unwrap(parsed_res);
+        if p.year != 2023 || p.month != 11 || p.day != 14 { fails = fails + 1; }
+    }
+    let elapsed = instant_elapsed(t0);
+    if duration_as_nanos(elapsed) < 0 { fails = fails + 1; }
+
+    // 2. std/regex.gat
+    let r1 = result_unwrap(regex_compile("^gat-[0-9]+\\.[0-9]+$"));
+    if !regex_is_match(r1, "gat-1.5") { fails = fails + 1; }
+    if regex_is_match(r1, "gat-x.5") { fails = fails + 1; }
+
+    let r2 = result_unwrap(regex_compile("(\\w+)=(\\d+)"));
+    let caps_opt = regex_captures(r2, "foo=42 bar=99");
+    if !option_is_some(caps_opt) { fails = fails + 1; }
+    else {
+        let caps = option_unwrap(caps_opt);
+        if !str_eq(option_unwrap(caps.get(1)), "foo") { fails = fails + 1; }
+        if !str_eq(option_unwrap(caps.get(2)), "42") { fails = fails + 1; }
+    }
+    let rep = regex_replace(r2, "a=1 b=2", "X");
+    if !str_eq(rep, "X X") { fails = fails + 1; }
+
+    // 3. std/cli.gat
+    let app = cli_new("demo", "1.5.0", "Demo CLI")
+        .flag("v", "verbose", "Enable verbose output")
+        .option("o", "output", "out.bin", "Output path")
+        .subcommand("build", "Build project");
+    let fake_args = vec_with_capacity<string>(8);
+    fake_args.push("build");
+    fake_args.push("-v");
+    fake_args.push("--output=app.exe");
+    fake_args.push("main.gat");
+    let m_res = app.parse_args(fake_args);
+    if !result_is_ok(m_res) { fails = fails + 1; }
+    else {
+        let m = result_unwrap(m_res);
+        if !str_eq(m.subcommand, "build") { fails = fails + 1; }
+        if !m.has_flag("verbose") { fails = fails + 1; }
+        if !str_eq(m.get_value("output", ""), "app.exe") { fails = fails + 1; }
+        if m.positional_count() != 1 || !str_eq(option_unwrap(m.positional(0)), "main.gat") { fails = fails + 1; }
+    }
+
+    // 4. WebSocket RFC 6455 Sec-WebSocket-Accept vector (RFC 6455 §1.3)
+    let ws_acc = ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+    if !str_eq(ws_acc, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") { fails = fails + 1; }
+
+    // 5. HTTP/2 frame & HPACK encoding + HTTP/1.1 chunked decode
+    let olen: raw i64 = alloc_mem(8);
+    let h2f = h2_encode_frame(1, 5, 3, "hi", olen);
+    if olen[0] != 11 || crypto_get_u8(h2f, 3) != 1 || crypto_get_u8(h2f, 8) != 3 { fails = fails + 1; }
+    free_mem(h2f); free_mem(olen);
+
+    let chunked = http_decode_chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    if !str_eq(chunked, "hello world") { fails = fails + 1; }
+
+    // 6. BigInt bn_mul_mod large 32-bit limb (previously overflowed signed i64!)
+    // (0xFFFFFFFF * 0xFFFFFFFF) mod (0xFFFFFFFF + 2) = (-2)*(-2) = 4
+    let ba: raw i64 = alloc_mem(16);
+    let bb: raw i64 = alloc_mem(16);
+    let bm: raw i64 = alloc_mem(16);
+    let bo: raw i64 = alloc_mem(16);
+    ba[0] = 4294967295; ba[1] = 0;
+    bb[0] = 4294967295; bb[1] = 0;
+    bm[0] = 1; bm[1] = 1; // 2^32 + 1 = 0xFFFFFFFF + 2
+    bn_mul_mod(bo, ba, bb, bm, 2);
+    if bo[0] != 4 || bo[1] != 0 { fails = fails + 1; }
+    free_mem(ba); free_mem(bb); free_mem(bm); free_mem(bo);
+
+    if fails == 0 {
+        print("V15 STDLIB PASS\n");
+        return 0;
+    }
+    print("V15 STDLIB FAIL: ", fails, "\n");
+    return 1;
+}

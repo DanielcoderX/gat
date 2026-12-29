@@ -1,0 +1,42 @@
+// ============================================================================
+// std/ffi.gat - Dynamic Shared Library Loading & C FFI Helpers
+// ============================================================================
+import "std/result.gat";
+
+class DynLib {
+    handle: raw i8;
+    path: string;
+
+    deinit {
+        if self.handle != nil {
+            ffi_close(self.handle);
+            self.handle = nil;
+        }
+    }
+
+    fn symbol(self, name: string) -> Result<raw i8, string> {
+        if self.handle == nil {
+            return Result.Err("DynLib is closed");
+        }
+        let ptr = ffi_sym(self.handle, name);
+        if ptr == nil {
+            return Result.Err(str_concat("symbol not found: ", name));
+        }
+        return Result.Ok(ptr);
+    }
+
+    fn close(self) {
+        if self.handle != nil {
+            ffi_close(self.handle);
+            self.handle = nil;
+        }
+    }
+}
+
+fn ffi_load(path: string) -> Result<DynLib, string> {
+    let h = ffi_open(path);
+    if h == nil {
+        return Result.Err(str_concat("failed to load library: ", path));
+    }
+    return Result.Ok(new DynLib { handle: h, path: path });
+}

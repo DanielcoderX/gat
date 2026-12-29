@@ -1,0 +1,410 @@
+// ============================================================================
+// std/regex.gat - Pure-Gat Thompson NFA / PikeVM Regular Expression Engine
+// ============================================================================
+import "std/str.gat";
+import "std/vec.gat";
+import "std/option.gat";
+import "std/result.gat";
+
+// Opcodes:
+// 1 = CHAR (arg1=ch), 2 = ANY (.), 3 = CLASS (arg1=neg, str_val=ranges),
+// 4 = SPLIT (out1=arg1, out2=arg2), 5 = JMP (out=arg1),
+// 6 = BOL (^), 7 = EOL ($), 8 = SAVE (slot=arg1), 9 = MATCH
+class ReInst {
+    op: i64;
+    arg1: i64;
+    arg2: i64;
+    cls: string;
+}
+
+class Regex {
+    pattern: string;
+    prog: Vec<ReInst>;
+    num_groups: i64;
+}
+
+class RegexMatch {
+    start: i64;
+    end: i64;
+    text: string;
+}
+
+class ReCompiler {
+    pat: string;
+    pos: i64;
+    len: i64;
+    prog: Vec<ReInst>;
+    groups: i64;
+    err: string;
+}
+
+fn re_emit(rc: ReCompiler, op: i64, a1: i64, a2: i64, cls: string) -> i64 {
+    let idx = rc.prog.len();
+    rc.prog.push(new ReInst { op: op, arg1: a1, arg2: a2, cls: cls });
+    return idx;
+}
+
+fn re_parse_alt(rc: ReCompiler) {
+    let start = rc.prog.len();
+    re_parse_concat(rc);
+    if str_len(rc.err) > 0 { return; }
+    while rc.pos < rc.len && str_char(rc.pat, rc.pos) == 124 { // '|'
+        rc.pos = rc.pos + 1;
+        // Shift [start..end) by 1 to insert SPLIT at start
+        let cur_len = rc.prog.len();
+        rc.prog.push(new ReInst { op: 0, arg1: 0, arg2: 0, cls: "" });
+        let k = cur_len;
+        while k > start {
+            let prev_opt = rc.prog.get(k - 1);
+            if option_is_some(prev_opt) {
+                let pi = option_unwrap(prev_opt);
+                if pi.op == 4 || pi.op == 5 {
+                    if pi.arg1 >= start { pi.arg1 = pi.arg1 + 1; }
+                }
+                if pi.op == 4 {
+                    if pi.arg2 >= start { pi.arg2 = pi.arg2 + 1; }
+                }
+                rc.prog.set(k, pi);
+            }
+            k = k - 1;
+        }
+        let jmp_idx = re_emit(rc, 5, 0, 0, "");
+        let right_start = rc.prog.len();
+        rc.prog.set(start, new ReInst { op: 4, arg1: start + 1, arg2: right_start, cls: "" });
+        re_parse_concat(rc);
+        if str_len(rc.err) > 0 { return; }
+        let after_right = rc.prog.len();
+        let j_opt = rc.prog.get(jmp_idx);
+        if option_is_some(j_opt) {
+            let ji = option_unwrap(j_opt);
+            ji.arg1 = after_right;
+        }
+    }
+}
+
+fn re_parse_concat(rc: ReCompiler) {
+    while rc.pos < rc.len {
+        let ch = str_char(rc.pat, rc.pos);
+        if ch == 124 || ch == 41 { return; } // '|' or ')'
+        re_parse_quant(rc);
+        if str_len(rc.err) > 0 { return; }
+    }
+}
+
+fn re_parse_quant(rc: ReCompiler) {
+    let atom_start = rc.prog.len();
+    re_parse_atom(rc);
+    if str_len(rc.err) > 0 { return; }
+    if rc.pos < rc.len {
+        let q = str_char(rc.pat, rc.pos);
+        if q == 42 || q == 43 || q == 63 { // '*', '+', '?'
+            rc.pos = rc.pos + 1;
+            if q == 43 { // '+' -> atom; SPLIT atom_start, next
+                let next_pc = rc.prog.len() + 1;
+                re_emit(rc, 4, atom_start, next_pc, "");
+            } else {
+                // Insert SPLIT at atom_start
+                let cur_len = rc.prog.len();
+                rc.prog.push(new ReInst { op: 0, arg1: 0, arg2: 0, cls: "" });
+                let k = cur_len;
+                while k > atom_start {
+                    let prev_opt = rc.prog.get(k - 1);
+                    if option_is_some(prev_opt) {
+                        let pi = option_unwrap(prev_opt);
+                        if pi.op == 4 || pi.op == 5 {
+                            if pi.arg1 >= atom_start { pi.arg1 = pi.arg1 + 1; }
+                        }
+                        if pi.op == 4 {
+                            if pi.arg2 >= atom_start { pi.arg2 = pi.arg2 + 1; }
+                        }
+                        rc.prog.set(k, pi);
+                    }
+                    k = k - 1;
+                }
+                if q == 42 { // '*'
+                    let jmp_pc = re_emit(rc, 5, atom_start, 0, "");
+                    rc.prog.set(atom_start, new ReInst { op: 4, arg1: atom_start + 1, arg2: jmp_pc + 1, cls: "" });
+                } else { // '?'
+                    let after_pc = rc.prog.len();
+                    rc.prog.set(atom_start, new ReInst { op: 4, arg1: atom_start + 1, arg2: after_pc, cls: "" });
+                }
+            }
+        }
+    }
+}
+
+fn re_parse_atom(rc: ReCompiler) {
+    if rc.pos >= rc.len { return; }
+    let ch = str_char(rc.pat, rc.pos);
+    if ch == 46 { // '.'
+        rc.pos = rc.pos + 1;
+        re_emit(rc, 2, 0, 0, "");
+    } else if ch == 94 { // '^'
+        rc.pos = rc.pos + 1;
+        re_emit(rc, 6, 0, 0, "");
+    } else if ch == 36 { // '$'
+        rc.pos = rc.pos + 1;
+        re_emit(rc, 7, 0, 0, "");
+    } else if ch == 40 { // '('
+        rc.pos = rc.pos + 1;
+        let grp = rc.groups + 1;
+        rc.groups = grp;
+        re_emit(rc, 8, grp * 2, 0, "");
+        re_parse_alt(rc);
+        if rc.pos >= rc.len || str_char(rc.pat, rc.pos) != 41 {
+            rc.err = "unclosed '(' in regex";
+            return;
+        }
+        rc.pos = rc.pos + 1;
+        re_emit(rc, 8, grp * 2 + 1, 0, "");
+    } else if ch == 91 { // '['
+        rc.pos = rc.pos + 1;
+        let neg: i64 = 0;
+        if rc.pos < rc.len && str_char(rc.pat, rc.pos) == 94 {
+            neg = 1;
+            rc.pos = rc.pos + 1;
+        }
+        let sb = sb_new(32);
+        while rc.pos < rc.len && str_char(rc.pat, rc.pos) != 93 {
+            let c1 = str_char(rc.pat, rc.pos);
+            rc.pos = rc.pos + 1;
+            if c1 == 92 && rc.pos < rc.len {
+                c1 = str_char(rc.pat, rc.pos);
+                rc.pos = rc.pos + 1;
+            }
+            if rc.pos + 1 < rc.len && str_char(rc.pat, rc.pos) == 45 && str_char(rc.pat, rc.pos + 1) != 93 {
+                rc.pos = rc.pos + 1;
+                let c2 = str_char(rc.pat, rc.pos);
+                rc.pos = rc.pos + 1;
+                sb_append_char(sb, c1);
+                sb_append_char(sb, c2);
+            } else {
+                sb_append_char(sb, c1);
+                sb_append_char(sb, c1);
+            }
+        }
+        if rc.pos >= rc.len || str_char(rc.pat, rc.pos) != 93 {
+            rc.err = "unclosed '[' in regex";
+            return;
+        }
+        rc.pos = rc.pos + 1;
+        re_emit(rc, 3, neg, 0, sb_to_string(sb));
+    } else if ch == 92 { // '\'
+        rc.pos = rc.pos + 1;
+        if rc.pos >= rc.len { rc.err = "trailing backslash"; return; }
+        let e = str_char(rc.pat, rc.pos);
+        rc.pos = rc.pos + 1;
+        if e == 100 { re_emit(rc, 3, 0, 0, "09"); }                     // \d
+        else if e == 68 { re_emit(rc, 3, 1, 0, "09"); }                // \D
+        else if e == 119 { re_emit(rc, 3, 0, 0, "azAZ09__"); }         // \w
+        else if e == 87 { re_emit(rc, 3, 1, 0, "azAZ09__"); }          // \W
+        else if e == 115 { re_emit(rc, 3, 0, 0, "  \t\t\n\n\r\r"); }   // \s
+        else if e == 83 { re_emit(rc, 3, 1, 0, "  \t\t\n\n\r\r"); }    // \S
+        else if e == 110 { re_emit(rc, 1, 10, 0, ""); }                // \n
+        else if e == 116 { re_emit(rc, 1, 9, 0, ""); }                 // \t
+        else { re_emit(rc, 1, e, 0, ""); }
+    } else {
+        rc.pos = rc.pos + 1;
+        re_emit(rc, 1, ch, 0, "");
+    }
+}
+
+fn regex_compile(pattern: string) -> Result<Regex, string> {
+    let rc = new ReCompiler {
+        pat: pattern, pos: 0, len: str_len(pattern),
+        prog: vec_with_capacity<ReInst>(32), groups: 0, err: ""
+    };
+    re_emit(rc, 8, 0, 0, "");
+    re_parse_alt(rc);
+    if str_len(rc.err) > 0 { return Result.Err(rc.err); }
+    re_emit(rc, 8, 1, 0, "");
+    re_emit(rc, 9, 0, 0, "");
+    return Result.Ok(new Regex { pattern: pattern, prog: rc.prog, num_groups: rc.groups });
+}
+
+fn re_class_match(cls: string, neg: i64, ch: i64) -> bool {
+    let clen = str_len(cls);
+    let i: i64 = 0;
+    let hit = false;
+    while i + 1 < clen {
+        let lo = str_char(cls, i);
+        let hi = str_char(cls, i + 1);
+        if ch >= lo && ch <= hi { hit = true; }
+        i = i + 2;
+    }
+    if neg != 0 { return !hit; }
+    return hit;
+}
+
+class ReState {
+    re: Regex;
+    text: string;
+    tlen: i64;
+    slots: raw i64;
+    nslots: i64;
+    vis: raw i8;
+    stride: i64;
+}
+
+fn re_exec_at(re: Regex, text: string, start_pos: i64, out_slots: raw i64, nslots: i64) -> bool {
+    let n = re.prog.len();
+    let tlen = str_len(text);
+    let stride = tlen + 1;
+    let vis_sz = n * stride;
+    let vis: raw i8 = alloc_mem(vis_sz + 8);
+    let zi: i64 = 0;
+    while zi < vis_sz { vis[zi] = 0; zi = zi + 1; }
+    let st = new ReState {
+        re: re, text: text, tlen: tlen,
+        slots: out_slots, nslots: nslots, vis: vis, stride: stride
+    };
+    let ok = re_dfs(st, 0, start_pos);
+    free_mem(vis);
+    return ok;
+}
+
+fn re_dfs(st: ReState, pc: i64, pos: i64) -> bool {
+    let n = st.re.prog.len();
+    if pc < 0 || pc >= n { return false; }
+    let v_idx = pc * st.stride + pos;
+    if st.vis[v_idx] != 0 { return false; }
+    st.vis[v_idx] = 1;
+
+    let i_opt = st.re.prog.get(pc);
+    if !option_is_some(i_opt) { return false; }
+    let inst: ReInst = option_unwrap(i_opt);
+
+    if inst.op == 9 { return true; }
+    if inst.op == 5 { return re_dfs(st, inst.arg1, pos); }
+    if inst.op == 4 {
+        if re_dfs(st, inst.arg1, pos) { return true; }
+        return re_dfs(st, inst.arg2, pos);
+    }
+    if inst.op == 6 {
+        if pos == 0 { return re_dfs(st, pc + 1, pos); }
+        return false;
+    }
+    if inst.op == 7 {
+        if pos == st.tlen { return re_dfs(st, pc + 1, pos); }
+        return false;
+    }
+    if inst.op == 8 {
+        let s = inst.arg1;
+        let old: i64 = -1;
+        if s >= 0 && s < st.nslots { old = st.slots[s]; st.slots[s] = pos; }
+        if re_dfs(st, pc + 1, pos) { return true; }
+        if s >= 0 && s < st.nslots { st.slots[s] = old; }
+        return false;
+    }
+    if pos >= st.tlen { return false; }
+    let ch = str_char(st.text, pos);
+    if inst.op == 1 {
+        if ch == inst.arg1 { return re_dfs(st, pc + 1, pos + 1); }
+        return false;
+    }
+    if inst.op == 2 {
+        if ch != 10 { return re_dfs(st, pc + 1, pos + 1); }
+        return false;
+    }
+    if inst.op == 3 {
+        if re_class_match(inst.cls, inst.arg1, ch) {
+            return re_dfs(st, pc + 1, pos + 1);
+        }
+        return false;
+    }
+    return false;
+}
+
+fn regex_find(re: Regex, text: string) -> Option<RegexMatch> {
+    let tlen = str_len(text);
+    let nslots = (re.num_groups + 1) * 2;
+    let slots: raw i64 = alloc_mem(nslots * 8);
+    let pos: i64 = 0;
+    while pos <= tlen {
+        let k: i64 = 0;
+        while k < nslots { slots[k] = -1; k = k + 1; }
+        if re_exec_at(re, text, pos, slots, nslots) {
+            let ms = slots[0];
+            let me = slots[1];
+            free_mem(slots);
+            return Option.Some(new RegexMatch { start: ms, end: me, text: str_sub(text, ms, me - ms) });
+        }
+        pos = pos + 1;
+    }
+    free_mem(slots);
+    return Option.None;
+}
+
+fn regex_is_match(re: Regex, text: string) -> bool {
+    return option_is_some(regex_find(re, text));
+}
+
+fn regex_captures(re: Regex, text: string) -> Option<Vec<string>> {
+    let tlen = str_len(text);
+    let nslots = (re.num_groups + 1) * 2;
+    let slots: raw i64 = alloc_mem(nslots * 8);
+    let pos: i64 = 0;
+    while pos <= tlen {
+        let k: i64 = 0;
+        while k < nslots { slots[k] = -1; k = k + 1; }
+        if re_exec_at(re, text, pos, slots, nslots) {
+            let caps = vec_with_capacity<string>(re.num_groups + 1);
+            let g: i64 = 0;
+            while g <= re.num_groups {
+                let s = slots[g * 2];
+                let e = slots[g * 2 + 1];
+                if s >= 0 && e >= s { caps.push(str_sub(text, s, e - s)); }
+                else { caps.push(""); }
+                g = g + 1;
+            }
+            free_mem(slots);
+            return Option.Some(caps);
+        }
+        pos = pos + 1;
+    }
+    free_mem(slots);
+    return Option.None;
+}
+
+fn regex_find_all(re: Regex, text: string) -> Vec<RegexMatch> {
+    let out = vec_with_capacity<RegexMatch>(8);
+    let tlen = str_len(text);
+    let nslots = (re.num_groups + 1) * 2;
+    let slots: raw i64 = alloc_mem(nslots * 8);
+    let pos: i64 = 0;
+    while pos <= tlen {
+        let k: i64 = 0;
+        while k < nslots { slots[k] = -1; k = k + 1; }
+        if re_exec_at(re, text, pos, slots, nslots) {
+            let ms = slots[0];
+            let me = slots[1];
+            out.push(new RegexMatch { start: ms, end: me, text: str_sub(text, ms, me - ms) });
+            if me > pos { pos = me; } else { pos = pos + 1; }
+        } else {
+            pos = pos + 1;
+        }
+    }
+    free_mem(slots);
+    return out;
+}
+
+fn regex_replace(re: Regex, text: string, repl: string) -> string {
+    let matches = regex_find_all(re, text);
+    let sb = sb_new(str_len(text) + 32);
+    let cur: i64 = 0;
+    let i: i64 = 0;
+    while i < matches.len() {
+        let m_opt = matches.get(i);
+        if option_is_some(m_opt) {
+            let m = option_unwrap(m_opt);
+            if m.start > cur { sb_append(sb, str_sub(text, cur, m.start - cur)); }
+            sb_append(sb, repl);
+            cur = m.end;
+        }
+        i = i + 1;
+    }
+    if cur < str_len(text) {
+        sb_append(sb, str_sub(text, cur, str_len(text) - cur));
+    }
+    return sb_to_string(sb);
+}
