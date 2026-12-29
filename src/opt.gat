@@ -605,25 +605,36 @@ fn opt_dead_store_eliminate(fn_obj: IRFunc) {
             let sop = s_inst.op;
             if sop == IR_OP_LABEL || sop == IR_OP_JUMP || sop == IR_OP_BRANCH ||
                sop == IR_OP_RETURN || sop == IR_OP_CALL || sop == IR_OP_CALL_INDIRECT ||
-               sop == 29 || sop == 30 || sop == IR_OP_LOAD || sop == IR_OP_LOAD_INDEX || sop == IR_OP_STORE_INDEX {
+               sop == 29 || sop == 30 || sop == IR_OP_LOAD || sop == IR_OP_LOAD_INDEX ||
+               sop == IR_OP_STORE_INDEX || sop == IR_OP_RELEASE || sop == IR_OP_PRINT {
                 st_cnt = 0;
             } else if sop == IR_OP_STORE {
-                let matched: i64 = -1;
+                if s_inst.dest > 0 {
+                    let matched: i64 = -1;
+                    let si: i64 = 0;
+                    while si < st_cnt {
+                        if st_base[si] == s_inst.dest && st_off[si] == s_inst.offset {
+                            matched = si;
+                        }
+                        si = si + 1;
+                    }
+                    if matched >= 0 {
+                        dead_flag[st_inst[matched]] = 1;
+                        st_inst[matched] = st_idx;
+                    } else if st_cnt < st_cap {
+                        st_base[st_cnt] = s_inst.dest;
+                        st_off[st_cnt] = s_inst.offset;
+                        st_inst[st_cnt] = st_idx;
+                        st_cnt = st_cnt + 1;
+                    }
+                }
+            } else if opt_writes_dest_reg(sop) && s_inst.dest > 0 {
                 let si: i64 = 0;
                 while si < st_cnt {
-                    if st_base[si] == s_inst.src1 && st_off[si] == s_inst.offset {
-                        matched = si;
+                    if st_base[si] == s_inst.dest {
+                        st_base[si] = 0;
                     }
                     si = si + 1;
-                }
-                if matched >= 0 {
-                    dead_flag[st_inst[matched]] = 1;
-                    st_inst[matched] = st_idx;
-                } else if st_cnt < st_cap {
-                    st_base[st_cnt] = s_inst.src1;
-                    st_off[st_cnt] = s_inst.offset;
-                    st_inst[st_cnt] = st_idx;
-                    st_cnt = st_cnt + 1;
                 }
             }
             s_inst = s_inst.next;
@@ -1140,8 +1151,8 @@ fn opt_cse(fn_obj: IRFunc) {
                   op == IR_OP_CALL || op == IR_OP_CALL_INDIRECT || op == 29 || op == 30 || op == IR_OP_RETURN {
             cnt = 0;
         } else {
-            if op == IR_OP_STORE || op == IR_OP_STORE_INDEX {
-                // Invalidate cached IR_OP_LOAD entries on any memory write
+            if op == IR_OP_STORE || op == IR_OP_STORE_INDEX || op == IR_OP_RELEASE {
+                // Invalidate cached IR_OP_LOAD entries on any memory write or deinit
                 let k: i64 = 0;
                 while k < cnt {
                     if t_op[k] == IR_OP_LOAD { t_op[k] = 0; }
@@ -1167,7 +1178,6 @@ fn opt_cse(fn_obj: IRFunc) {
                     if opt_writes_dest_reg(inst.op) && inst.dest > 0 && inst.dest < max_v {
                         ver[inst.dest] = ver[inst.dest] + 1;
                     }
-                    inst = inst.next;
                 } else {
                 let v1: i64 = 0;
                 let v2: i64 = 0;
@@ -1270,19 +1280,19 @@ fn opt_licm(fn_obj: IRFunc) {
                     read_in_loop[z] = 0;
                     z = z + 1;
                 }
-                // Count writes & reads in [lbl.next .. back_jump]
+                // Count writes in [lbl.next .. back_jump]
                 let scan = lbl.next;
                 while scan != nil && scan != back_jump {
                     if scan.op != 0 {
                         if opt_writes_dest_reg(scan.op) && scan.dest > 0 && scan.dest < max_v {
                             written_in_loop[scan.dest] = written_in_loop[scan.dest] + 1;
                         }
-                        if scan.src1 > 0 && scan.src1 < max_v { read_in_loop[scan.src1] = read_in_loop[scan.src1] + 1; }
-                        if scan.src2 > 0 && scan.src2 < max_v { read_in_loop[scan.src2] = read_in_loop[scan.src2] + 1; }
                     }
                     scan = scan.next;
                 }
-                // Only hoist instructions in the loop header/pre-branch region so dominance is guaranteed
+                // Only hoist instructions in the loop header/pre-branch region so dominance is guaranteed.
+                // Track vregs read by earlier non-hoisted header instructions in read_in_loop so we
+                // never hoist a write to v above an earlier read of v.
                 let prev_c = lbl;
                 let c = lbl.next;
                 let stop_hoist = false;
@@ -1294,7 +1304,8 @@ fn opt_licm(fn_obj: IRFunc) {
                         if (c.op == IR_OP_CONST_INT || c.op == IR_OP_CONST_BOOL ||
                             c.op == IR_OP_BIN_OP || c.op == IR_OP_UN_OP) &&
                            c.type_kind != 9 && c.type_kind != 10 &&
-                           c.dest > 0 && c.dest < max_v && written_in_loop[c.dest] == 1 {
+                           c.dest > 0 && c.dest < max_v && written_in_loop[c.dest] == 1 &&
+                           read_in_loop[c.dest] == 0 {
                             let safe_op = true;
                             if c.op == IR_OP_BIN_OP && (str_eq(c.str_val, "/") || str_eq(c.str_val, "%")) {
                                 safe_op = false;
@@ -1312,6 +1323,11 @@ fn opt_licm(fn_obj: IRFunc) {
                             c.next = lbl;
                             prev_lbl = c;
                         } else {
+                            if c.op != 0 {
+                                if c.src1 > 0 && c.src1 < max_v { read_in_loop[c.src1] = 1; }
+                                if c.src2 > 0 && c.src2 < max_v { read_in_loop[c.src2] = 1; }
+                                if !opt_writes_dest_reg(c.op) && c.dest > 0 && c.dest < max_v { read_in_loop[c.dest] = 1; }
+                            }
                             prev_c = c;
                         }
                         c = nxt;
